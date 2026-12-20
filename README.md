@@ -1,0 +1,133 @@
+# Tgbot
+
+Tgbot is a small Go service for running independent, private, single-lane Telegram project assistants. Each configured Telegram bot owns one workspace, one SQLite database, one memory file, one provider session per provider, and one FIFO task queue. Multiple bot runtimes run independently in one process.
+
+![Tgbot single-Bot architecture](tgbot-bot-design.svg)
+
+Installation and service setup are documented in [INSTALL.md](INSTALL.md).
+
+## Features
+
+- Owner-only private chats, with group messages ignored.
+- Durable FIFO jobs keyed by Telegram update ID. Queued work survives restarts. A turn interrupted during execution is recorded and is never replayed automatically.
+- SQLite transcript, provider cursors, a persisted reply/file outbox with reported token/cost usage, bounded conversation history, and a durable extractive summary of older messages.
+- Codex CLI, Claude Code CLI, Pi RPC, and Antigravity ACP provider adapters. /provider accepts codex, claude, pi, and agy while retaining bounded application-level history. A clearly rejected native session falls back to a fresh session seeded from that history. Native vendor sessions remain provider-specific.
+- Telegram document and photo downloads into the bot's private uploads directory. During a task, the Agent can call the tgbot-send <workspace-relative-path> terminal tool to send a workspace file directly to the owner.
+- A unified, Bot-private Skill library shared across Codex, Claude Code, Pi, and Antigravity. Tgbot links each Bot's Skills into the active workspace's native Skill directories and exposes CRUD through `tgbot-skill`.
+- Markdown links to local files are shown as their labels, followed by up to 10 distinct files attached as Telegram rich-message document blocks. Each Bot uploads its own private copy to the conversation. If a reply references more than 10 files, Tgbot attaches the first 10 and notes that the rest were omitted.
+- /status, /stop, /provider, /model, /clear, /reset, and /memory commands.
+- CGO-free builds for Linux and macOS on amd64 and arm64.
+- Telegram account and Managed Bot foundations are included for in-product Bot creation. The account session uses MTProto and the Manager Bot obtains each created Bot Token through the official Bot API.
+
+The current process starts healthy bot configurations independently. A bot with a missing token, provider binary, or invalid workspace logs an initialization error and does not block other configured bots.
+
+## Configure
+
+Tgbot manages only project Bots created by the current instance. The configuration file selects a data directory. The encrypted creation registry in that directory supplies all project identities and settings. Use a different data directory for each instance.
+
+Supported provider names are codex, claude, pi, and agy. antigravity remains accepted as a configuration alias for agy. Install and authenticate the selected provider CLI (codex, claude, pi, or agy) for the operating-system user running Tgbot. Each bot's dataDir/bots/<id> directory contains its SQLite database, MEMORY.md, downloaded uploads, and provider session data.
+
+From the repository root, initialize the local profile and start the supervisor. For installed macOS profiles, use the wrappers below.
+
+    go run ./cmd/tgbot login --app-file "/path/to/Telegram API.md"
+    go run ./cmd/tgbot manager
+    go run ./cmd/tgbot --config config/bots.json --allow-empty
+
+Build the current platform binary with:
+
+    CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o tgbot ./cmd/tgbot
+
+The GitHub Actions workflow builds Linux and macOS binaries for amd64 and arm64 when manually triggered. Pushing a tgbot-v* tag builds those binaries and publishes them as GitHub Release assets using the repository GITHUB_TOKEN. Local stripped builds are about 22–25 MB across the supported platforms.
+
+## Telegram commands
+
+- /status shows the selected provider, model, and workspace.
+- /stop cancels the active provider turn and records it as cancelled.
+- /start opens a persistent Telegram button menu. Its Provider button lists adapters whose CLI is installed for the running service, and its Model button queries the selected adapter's current catalog with pagination. The menu also shows the active provider and model.
+- /provider opens the provider selector. /provider <name> still selects a provider directly. The selector only lists installed provider CLIs.
+- /model opens the model selector. /model <name> still selects a model directly, and /model default clears that provider's override. Model selections remain separate per provider. Codex and Pi models come from their CLI catalogs, and agy models come from ACP session configuration. Claude Code has no model-list command, so Tgbot reads its configured availableModels/model settings and accepts a model ID entered by the owner when no list is configured.
+- /clear cancels the active turn and queued turns, then clears the transcript, conversation summary, and provider sessions while retaining workspace files and MEMORY.md. /reset also restores MEMORY.md to its initial template. Neither command deletes project files.
+- /memory shows the memory file path. /memory add <text> appends a durable fact or preference.
+- Each Bot stores Skills under `dataDir/bots/<id>/skills/<skill-name>/SKILL.md`. The shared Skill format uses YAML frontmatter with a matching `name` and a non-empty `description`, followed by Markdown instructions and supported optional native fields. Before every turn, Tgbot links its Bot-specific skill folders into the workspace's `.agents/skills` and `.claude/skills` directories. Codex and Pi use `.agents/skills`, while Claude Code uses `.claude/skills`. Antigravity ACP receives the `.agents/skills` links and direct Skill file paths because discovery depends on the ACP runtime. Tgbot preserves pre-existing project entries and removes only links that point to that Bot's own Skill store. The Agent gets a compact name/description index with direct file paths as a fallback. Changes to the canonical Skill files are visible through the links, and additions or deletions are synchronized before the next turn.
+- Agents manage Skills with `tgbot-skill list`, `tgbot-skill create <name>`, `tgbot-skill update <name>`, and `tgbot-skill delete <name>`. Agents read Skill content directly from the native workspace Skill path. Create and update read a complete `SKILL.md` from stdin, for example `printf '%s\n' '---' 'name: summarize' 'description: Summarize decisions' '---' '' '# Summarize' 'Capture decisions and actions.' | tgbot-skill create summarize`. The command is available to the Agent during an active turn, and its socket is removed when that turn ends.
+- A Bot can be enabled as an Agent Manager with `tgbot update --bot <id> --manager`, or disabled with `--no-manager`. Only Agent Managers receive the `tgbot-manager` tool. They can create Tgbot-managed Bots, delete those Bots through BotFather and remove their local Tgbot records, and manage target-Bot MCP servers and Skills. These actions use the Tgbot instance's existing Telegram account and BotFather Manager credentials.
+- Agent Managers can add stdio MCP servers to another Bot with `tgbot-manager mcp add <bot-id> --name <name> --command <command> [--arg <arg> ...] [--env KEY=VALUE ...]`. Each target Bot stores its own server definitions in its private data directory. Environment values written as `@env:VARIABLE_NAME` are resolved from the Tgbot service environment when that Bot starts a turn. They can use `tgbot-manager skill add <bot-id> <name>` and `skill update <bot-id> <name>` with a complete `SKILL.md` document on stdin, and `skill list` or `skill delete` for the target Bot's private Skill library.
+- Agents can call `tgbot-send <workspace-relative-path>` while handling a task. Tgbot sends the file directly to the owner and returns success or a validation error to the Agent. Only regular files under the configured workspace are accepted, symbolic links resolving outside it are rejected, and the Telegram file-size limit is enforced. The tool is exposed to all configured providers through their terminal environment and exists only during the active task.
+- A local Unix-socket control interface lists, stops, restarts, and reloads bot profiles.
+
+Providers are instructed to use `tgbot-send` to deliver requested files during the task. The legacy TGBOT_FILE: workspace-relative/path final-answer marker is still accepted as a fallback, with up to five marked files attached after the reply.
+
+## In-product Bot creation
+
+Authorize the Telegram account via QR or phone with `tgbot login`. Login, `tgbot list` and its alias `tgbot owned` show only the current instance's registered projects. Telegram Bot Management Mode is used by BotFather to create Telegram Bots and retrieve their tokens. The separate Tgbot Agent Manager switch controls whether an Agent receives cross-Bot management tools.
+
+Run `tgbot manager` to provide an already enabled Telegram Bot Management Mode token through hidden input. Tgbot validates and stores the credential locally for Bot creation and token refresh. Enable the Agent Manager role on a project Bot separately with `tgbot update --bot <id> --manager`. Tgbot leaves the Manager Bot's Telegram settings under the owner's control.
+
+After Telegram confirms `bots.createBot`, Tgbot saves the returned numeric Bot ID, account and Manager ID in `dataDir/credentials/created-projects.enc` before requesting the child token. If that fetch fails, retry with `tgbot refresh --bot <project-id>`. An existing username always blocks creation. If Telegram returns no confirmed ID, Tgbot cannot claim the Bot by name.
+
+On upgrade, static `bots.json` entries and the legacy `projects.enc` stay on disk and are excluded from startup, reload and management. Earlier versions could adopt existing Bots in the creation path, so even a legacy Manager ID cannot establish origin. Importing external Bots is disabled. Local removal also removes the creation record, so use `--control stop` to pause a project temporarily.
+
+Create a managed project bot with `tgbot create --bot project_assistant --name "Project assistant" --username project_assistant_bot --provider codex`. Remove a project from Tgbot with `tgbot delete --bot project_assistant`. This stops its runtime and removes its encrypted registry entry while preserving the workspace and local runtime data. To also permanently delete the Telegram Bot through BotFather, add `--telegram --confirm @project_assistant_bot`. The username must match the registered project and BotFather must confirm deletion before Tgbot removes its local registration.
+
+Manage registered project Bots with `tgbot list` and `tgbot show --bot project_assistant`. Update runtime settings with `tgbot update --bot project_assistant --provider pi --model <model> --soul "Project-specific instructions" --workspace /path/to/project`. Update the actual Telegram Bot profile with `--telegram-name`, `--about`, and `--description`. Fields omitted from an update retain their current values. Explicitly pass an empty value such as `--model=""` or `--about=""` to clear a field. Successful updates are saved to the encrypted project registry and applied through the Supervisor.
+
+Telegram account setup, encrypted credential storage, Manager Bot setup, Managed Bot creation, and automatic runtime registration are integrated in the local CLI. The Telegram API application credentials are application identifiers. They are not a user login and cannot replace the one-time account authorization.
+
+Documents and photos are limited to 20 MiB each. Long-running turns refresh their Telegram progress message every second. Responses are split at Unicode boundaries within Telegram's UTF-16 message limit. Unsupported media inputs receive an explicit error.
+
+## Operations
+
+See [INSTALL.md](INSTALL.md) for complete Linux and macOS installation steps, including provider login, Telegram account setup, service startup, and updates. The Linux installer creates and enables the systemd unit without starting it, so credentials and the first Bot can be prepared as the service user. Use absolute dataDir and workspace paths in a service deployment. Keep the data directory private (0700) and use the service account for all project commands.
+
+The control socket uses mode 0600. It is stored under dataDir when the path fits the operating system's Unix socket limit, otherwise it uses the current operating-system user's private cache directory. Run these commands as the same user as the service:
+
+    tgbot --config /etc/tgbot/bots.json --control list
+    tgbot --config /etc/tgbot/bots.json --control status
+    tgbot --config /etc/tgbot/bots.json --control stop --bot project-dev
+    tgbot --config /etc/tgbot/bots.json --control restart --bot project-dev
+    tgbot --config /etc/tgbot/bots.json --control reload
+
+## Separate production and test instances on macOS
+
+Install the production and test instances under separate directories in `~/Library/Application Support/Tgbot`. Each instance has its own binary, `bots.json`, `dataDir`, credential vault, bot workspaces, logs, CLI wrapper, and LaunchAgent. The test instance also runs with a dedicated `HOME`, which gives it a separate Tgbot master key, macOS user cache, and CLI configuration for providers other than Codex. Codex is configured to use the existing local `~/.codex` login. Keep the test and production Telegram Bot usernames and workspaces distinct.
+
+The production instance uses the normal macOS account and its existing provider CLI logins. The test instance uses `~/Library/Application Support/Tgbot/test-home` for its isolated Tgbot environment, while Codex uses the existing `~/.codex` login through `CODEX_HOME`. This lets a test Bot use the local Codex CLI without another OAuth login. Codex authentication and usage belong to the same local account in both profiles. The test instance still requires its own Telegram account login and Manager Bot setup. A test Bot created or deleted under the test profile does not change the production registry.
+
+Build and install both binaries from the repository root. The installer builds the CGO-free Darwin binary, creates the isolated profile directories, installs the CLI wrapper and LaunchAgent, and reloads that profile's service:
+
+    TGBOT_GO=/opt/homebrew/bin/go python3 scripts/install-macos.py production
+    TGBOT_GO=/opt/homebrew/bin/go python3 scripts/install-macos.py test
+
+Use absolute paths in each instance's `bots.json` and keep the data directories separate:
+
+    production dataDir: ~/Library/Application Support/Tgbot/production/data
+    test dataDir:       ~/Library/Application Support/Tgbot/test/data
+
+The CLI wrappers are `~/bin/tgbot-production` and `~/bin/tgbot-test`. The test wrapper sets its isolated `HOME` before running the test binary and points Codex at the existing local `~/.codex` directory. Other provider CLI configuration directories remain isolated under the test HOME. For example:
+
+    tgbot-production list
+    tgbot-test list
+    tgbot-test login --app-file "/path/to/Telegram API.md"
+    tgbot-test manager
+    tgbot-test create --name "Test assistant" --username my_test_assistant_bot --provider codex
+
+Separate LaunchAgent definitions are installed at `~/Library/LaunchAgents/com.tgbot.production.plist` and `com.tgbot.test.plist`. Both services can run with zero configured Bots because they start with `--allow-empty`, so the CLI can create the first Bot and reload the running instance automatically. Start either instance manually with `launchctl bootstrap gui/$(id -u) <plist-path>` and stop it with `launchctl bootout gui/$(id -u)/<label>`. Use `launchctl kickstart -k gui/$(id -u)/<label>` to restart it. The labels are `com.tgbot.production` and `com.tgbot.test`.
+
+The macOS installer should preserve the current Telegram account session and Manager Bot credential only in the production vault. Never copy the production `dataDir`, Tgbot credential files, or master key into the test profile. Set up the test Telegram account session and Manager Bot independently. Codex is the exception for provider CLI configuration because the test wrapper explicitly uses the existing `~/.codex` login.
+
+Configuration reload adds and removes bots and restarts profiles whose settings changed. Provider/model default changes clear persisted selection overrides and native provider sessions. Workspace changes clear native provider sessions. Changing dataDir requires restarting the service.
+
+For a consistent backup, stop Tgbot and copy the configured data directory, including each conversation.sqlite, MEMORY.md, uploads, and provider session directory. Restore by stopping the service, restoring the same directory structure and ownership, then starting Tgbot. SQLite migrations run at startup and preserve the existing database.
+
+## Delivery semantics and limits
+
+Inbound updates are idempotent by Telegram update ID. Queued jobs remain persisted and resume in order after restart. Completed answers and file paths are persisted before sending and retried from an outbox after restart. Telegram does not provide an idempotency key for sendMessage or sendDocument, so a crash after Telegram accepts a reply or attachment but before Tgbot records delivery can result in duplicate delivery. Running provider work is marked interrupted after restart and is not replayed automatically because it may already have modified project files.
+
+Live Telegram tests requiring a test token and deployment workspace must be run in the deployment environment. A local Bot API-compatible test covers private Owner handling, group rejection, Update deduplication, queued execution, and reply delivery. Optional authenticated adapter smoke tests can be run with TGBOT_LIVE_CLAUDE_TEST=1, TGBOT_LIVE_CODEX_TEST=1, TGBOT_LIVE_PI_TEST=1, or TGBOT_LIVE_ANTIGRAVITY_TEST=1. They use OpenRouter's free recursive/flint-v1.1 model for Pi. TGBOT_LIVE_PROVIDER_SWITCH_TEST=1 runs the full live Codex → Pi → Antigravity → Codex context-handoff chain. Local unit tests also cover persistence, context compaction, configuration, Codex/Claude/Pi event parsing, Claude and Codex session fallback, Pi cancellation, ACP resume rejection fallback, and the control socket.
+
+Run the authenticated adapter smoke tests individually with:
+
+    TGBOT_LIVE_CODEX_TEST=1 go test ./internal/provider/codex -run '^TestLiveAuthenticatedTurn$' -count=1
+    TGBOT_LIVE_PI_TEST=1 go test ./internal/provider/pi -run '^TestLiveAuthenticatedTurn$' -count=1
+    TGBOT_LIVE_ANTIGRAVITY_TEST=1 go test ./internal/provider/antigravity -run '^TestLiveAuthenticatedTurn$' -count=1
+    TGBOT_LIVE_PROVIDER_SWITCH_TEST=1 go test ./internal/bot -run '^TestLiveProviderSwitchRetainsApplicationTranscript$' -count=1

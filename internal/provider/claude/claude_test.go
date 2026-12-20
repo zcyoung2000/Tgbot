@@ -1,0 +1,121 @@
+package claude
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"tgbot/internal/provider"
+)
+
+func TestTurnParsesStreamJSONAndUsage(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test installs a shell script as the fake CLI")
+	}
+	binDir := t.TempDir()
+	cli := filepath.Join(binDir, "claude")
+	script := "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"session-123\"}' '{\"type\":\"assistant\",\"session_id\":\"session-123\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{}},{\"type\":\"text\",\"text\":\"partial answer\"}],\"usage\":{\"input_tokens\":120,\"cache_read_input_tokens\":30,\"cache_creation_input_tokens\":20,\"output_tokens\":12}}}' '{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"session-123\",\"result\":\"final answer\",\"usage\":{\"input_tokens\":120,\"cache_read_input_tokens\":30,\"cache_creation_input_tokens\":20,\"output_tokens\":12},\"total_cost_usd\":0.125}'\n"
+	if err := os.WriteFile(cli, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	var events []provider.Event
+	result, err := New().Turn(context.Background(), provider.TurnInput{Prompt: "hi", Model: "sonnet", System: "be concise", CWD: t.TempDir()}, func(event provider.Event) {
+		events = append(events, event)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Text != "final answer" || string(result.Cursor) != "\"session-123\"" {
+		t.Fatalf("result = %+v", result)
+	}
+	if result.Usage == nil || result.Usage.InputTokens != 120 || result.Usage.CachedInputTokens != 30 || result.Usage.CacheWriteTokens != 20 || result.Usage.OutputTokens != 12 || result.Usage.Cost != 0.125 {
+		t.Fatalf("usage = %+v", result.Usage)
+	}
+	var sawTool, sawText bool
+	for _, event := range events {
+		sawTool = sawTool || event.Kind == "tool" && event.Tool == "Bash"
+		sawText = sawText || event.Kind == "text" && event.Text == "partial answer"
+	}
+	if !sawTool || !sawText {
+		t.Fatalf("events = %+v", events)
+	}
+}
+
+func TestTurnFallsBackWhenSessionIsUnavailable(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test installs a shell script as the fake CLI")
+	}
+	binDir := t.TempDir()
+	cli := filepath.Join(binDir, "claude")
+	script := "#!/bin/sh\ncase \" $* \" in\n  *\" --resume old-session \"*) echo 'Error: session not found' >&2; exit 1 ;;\nesac\nprintf '%s\\n' '{\"type\":\"system\",\"session_id\":\"fresh-session\"}' '{\"type\":\"result\",\"result\":\"recovered\"}'\n"
+	if err := os.WriteFile(cli, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	result, err := New().Turn(context.Background(), provider.TurnInput{Prompt: "continue", History: "earlier context", Cursor: []byte("\"old-session\""), CWD: t.TempDir()}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Text != "recovered" || string(result.Cursor) != "\"fresh-session\"" {
+		t.Fatalf("result = %+v", result)
+	}
+}
+
+func TestSessionUnavailableRecognizesClaudeErrors(t *testing.T) {
+	for _, message := range []string{"session not found", "conversation not found", "invalid session id", "No conversation found with session ID: abc"} {
+		if !sessionUnavailable(strings.ToUpper(message)) {
+			t.Errorf("did not recognize %q", message)
+		}
+	}
+}
+
+func TestWriteMCPConfigUsesClaudeSchemaAndPrivateFile(t *testing.T) {
+	path, cleanup, err := writeMCPConfig([]provider.MCPServer{{Name: "filesystem", Command: "npx", Args: []string{"-y", "server-filesystem"}, Env: map[string]string{"MODE": "read-only"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, expected := range []string{"mcpServers", "filesystem", "stdio", "server-filesystem", "read-only"} {
+		if !strings.Contains(string(data), expected) {
+			t.Errorf("MCP config %s does not contain %q", data, expected)
+		}
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("MCP config permissions = %v, error = %v", info.Mode().Perm(), err)
+	}
+}
+
+func TestLiveAuthenticatedTurn(t *testing.T) {
+	if os.Getenv("TGBOT_LIVE_CLAUDE_TEST") != "1" {
+		t.Skip("set TGBOT_LIVE_CLAUDE_TEST=1 for a two-turn Claude Code test")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	in := provider.TurnInput{CWD: t.TempDir(), Model: "sonnet", System: "Do not use tools or modify files.", Prompt: "Remember cedar-731 and reply only READY."}
+	first, err := New().Turn(ctx, in, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first.Cursor) <= 2 || first.Usage == nil {
+		t.Fatal("missing Claude session or usage")
+	}
+	in.Cursor = first.Cursor
+	in.Prompt = "What word and number did I ask you to remember? Reply only with that codeword."
+	second, err := New().Turn(ctx, in, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(second.Cursor) != string(first.Cursor) || !strings.Contains(strings.ToLower(second.Text), "cedar-731") {
+		t.Fatal("Claude did not retain the native session")
+	}
+}

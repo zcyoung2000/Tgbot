@@ -1,0 +1,23 @@
+[Unit]
+Description=Tgbot Telegram project assistants
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tgbot
+Group=tgbot
+WorkingDirectory=/var/lib/tgbot
+Environment=HOME=/var/lib/tgbot
+Environment=PATH=/var/lib/tgbot/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/local/bin/tgbot --config /etc/tgbot/bots.json --allow-empty
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths=/var/lib/tgbot /srv/projects
+
+[Install]
+WantedBy=multi-user.target

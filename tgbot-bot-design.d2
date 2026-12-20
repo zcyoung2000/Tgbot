@@ -1,0 +1,114 @@
+vars: {
+  d2-config: {
+    layout-engine: tala
+    theme: "Neutral Grey"
+  }
+}
+
+direction: down
+style.fill: "#ffffff"
+
+classes: {
+  panel: {
+    style: {
+      fill: "#f4f6f8"
+      stroke: "#d5dde5"
+      stroke-width: 1.5
+      font-color: "#153951"
+      border-radius: 12
+    }
+    grid-gap: 12
+  }
+  blue: {
+    style.fill: "#dff0ff"
+    style.stroke: "#a5d4fa"
+  }
+  green: {
+    style.fill: "#e7f6ea"
+    style.stroke: "#aedeb8"
+  }
+  lilac: {
+    style.fill: "#f0eafa"
+    style.stroke: "#d1c2eb"
+  }
+  amber: {
+    style.fill: "#fff1df"
+    style.stroke: "#f2c58b"
+  }
+  item: {
+    style: {
+      fill: "#ffffff"
+      stroke: "#c8dae5"
+      font-color: "#153951"
+      border-radius: 8
+    }
+  }
+}
+
+board: "" {
+  direction: down
+  grid-columns: 1
+  style.fill: transparent
+
+  title: "Tgbot · 一个 Telegram Bot 对应一个单线程项目助手" {
+    shape: text
+    style: {font-size: 27; bold: true; font-color: "#103450"}
+  }
+
+  entry: "私聊入口 · owner 校验" {
+    direction: right
+    class: panel
+    owner: "Bot Owner" {class: item}
+    telegram: "Telegram Bot API\n仅处理 owner 私聊" {class: blue}
+    ingress: "Bot Runtime\n校验身份并接收 Update" {class: green}
+    owner -> telegram -> ingress
+  }
+
+  management: "多 Bot 生命周期管理" {
+    direction: right
+    grid-columns: 2
+    class: panel
+    supervisor: "Supervisor\n每个配置 Bot 独立启动与隔离" {class: green}
+    control: "本机 Control Socket\nlist · stop · restart · reload" {class: blue}
+  }
+
+  turn: "单 Bot · 每次只运行一个 Turn" {
+    direction: right
+    class: panel
+    inbox: "Update 去重\nSQLite 入站队列" {class: blue}
+    context: "上下文组装\nSoul · Memory · 摘要 · 近期消息" {class: green}
+    provider: "Provider Adapter\n每次选择一个原生会话" {class: lilac}
+    delivery: "持久化结果\n回复 · 文件 · Outbox" {class: amber}
+    inbox -> context -> provider -> delivery
+  }
+
+  providers: "可切换的 Provider" {
+    direction: right
+    grid-columns: 3
+    class: panel
+    codex: "Codex CLI\nexec / resume" {class: item}
+    claude: "Claude Code CLI\nprint / resume" {class: item}
+    pi: "Pi RPC\nstdio JSON-RPC" {class: item}
+    agy: "Antigravity\nACP over stdio" {class: item}
+  }
+
+  data: "每个 Bot 独立的数据边界" {
+    direction: right
+    grid-columns: 4
+    class: panel
+    sqlite: "conversation.sqlite\n消息 · 队列 · Provider 游标" {class: item}
+    memory: "MEMORY.md\n长期记忆" {class: item}
+    uploads: "uploads/\nTelegram 文档与照片" {class: item}
+    workspace: "workspace/\n项目文件与工作目录" {class: item}
+  }
+
+  capabilities: "Owner 可用能力" {
+    direction: right
+    grid-columns: 2
+    class: panel
+    commands: "/status · /stop\n/provider · /model" {class: blue}
+    context: "/clear · /reset\n/memory add" {class: green}
+    files: "收取文档与照片\n发送生成文件或 /send" {class: amber}
+    recovery: "队列恢复 · 中断标记\n回答 Outbox 重投" {class: lilac}
+  }
+}

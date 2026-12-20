@@ -1,0 +1,105 @@
+# Tgbot roadmap
+
+## Product boundary
+
+One Telegram Bot Token maps to one project Bot, one private owner conversation, one workspace, one persistent queue, and one active provider turn at a time. Configured bots are independent and may run concurrently. Group chat, Telegram Topics, multi-thread sessions, Bot-to-Bot communication, and approval UI are out of scope.
+
+Status markers use [x] for implemented and locally verified, [~] for partial or missing an environment-dependent verification, and [ ] for work still open.
+
+## Phase 0 — Tgbot foundation
+
+- [x] Name the service and executable Tgbot / tgbot.
+- [x] Load project Bots from the encrypted creation registry for the configured data directory.
+- [x] Restrict each bot to its configured owner and private chat.
+- [x] Give each bot a workspace, data directory, SQLite database, memory file, provider session, and FIFO lane.
+- [x] Persist user and assistant messages in SQLite.
+- [x] Include Bot Soul and editable MEMORY.md in provider instructions.
+- [x] Build with CGO disabled.
+
+## Phase 1 — Reliable single-bot operation
+
+- [x] Persist inbound update IDs and job records transactionally. Telegram retries do not enqueue duplicate turns.
+- [x] Track queued, running, completed, failed, cancelled, and interrupted task states.
+- [x] Recover queued tasks at startup and mark in-flight tasks interrupted without replaying them. Remove stale progress messages and notify the owner.
+- [x] Persist completed answers before Telegram delivery and retry pending deliveries after restart.
+- [x] Cancel provider work on process shutdown and leave it recoverable as interrupted. /stop cancels an owner-requested turn and records it as cancelled.
+- [x] Send an initial working indicator, refresh long-running Telegram progress every 15 seconds, and split replies at Unicode scalar boundaries within Telegram's UTF-16 limit.
+- [x] Return clear errors for unsupported audio/video, file-size rejection, provider startup, provider turn, and Telegram delivery failures.
+- [x] Exercise owner-only private-message handling, Update deduplication, FIFO job execution, and Telegram reply delivery through a local Bot API-compatible test server.
+- [x] Bound the provider prompt and deterministically retain recent messages with a durable extractive summary of older messages.
+- [~] Run a real private-chat test with a test token and a disposable workspace. The local Bot API integration test passes. A private test-token request timed out before a token was provided.
+
+**Exit status** Local crash, deduplication, persistence, and context tests pass. Live Telegram delivery and interrupted-turn behavior still need a deployed smoke test.
+
+## Phase 2 — Multiple bot lifecycle and configuration
+
+- [x] Start bot runtimes independently so one bot's missing token, CLI, or invalid local setup does not block healthy bot runtimes.
+- [x] Reject duplicate configured IDs, duplicate Telegram tokens/identities, unsupported providers, and shared data paths.
+- [x] Add an example with separate developer and research bots.
+- [x] Check workspace read/write access and provider executable presence at startup.
+- [x] Check provider authentication. Codex, Claude Code, and Antigravity login status run at startup and provider switch. Pi checks readiness when a model is configured. On this host, Codex, Claude Code login status, Antigravity login status, and Pi's configured OpenRouter free model are available. The Anthropic API returned HTTP 503 during the latest Claude live-turn check.
+- [x] Add an administrative CLI/control socket to list, inspect, stop, and restart individual running bots.
+- [x] Reload bot configuration while running. Provider/model default changes clear saved overrides and sessions. Workspace changes clear sessions. Changing dataDir requires a full process restart.
+
+**Exit status** Several bots can run concurrently with isolated runtime state, and the local control socket can manage their lifecycle.
+
+## Phase 3 — Provider adapters and switching
+
+- [x] Implement Codex CLI, Claude Code CLI, Pi RPC, and Antigravity ACP adapters behind one Provider interface.
+- [x] Use the ACP Go SDK for Antigravity protocol messages.
+- [x] Normalize generated text and tool activity into common provider events.
+- [x] Persist provider-native cursors per bot and provider.
+- [x] Add /provider and /model commands. Provider CLI presence is checked before switching.
+- [x] Start a provider-native session on switch and seed it with bounded application transcript and summary when the adapter supports it.
+- [x] Test Codex and Claude expired-session fallback, ACP resume rejection fallback, Pi handled responses/cancellation, and token usage with fake CLIs.
+- [x] Run authenticated turns against Codex, Pi, and Antigravity. A live Codex → Pi (OpenRouter free model) → Antigravity → Codex chain retained a randomly chosen codeword through application-level transcript handoff.
+- [x] Verify live provider turn processes exit after completion. Cancellation and non-zero process exits are additionally covered by fake CLI tests.
+
+**Exit status** Codex, Pi, and Antigravity each passed a real authenticated turn. The live cross-provider context handoff passed across those three adapters. Claude Code CLI parsing, session fallback, and authentication checks pass locally. A real Claude turn remains environment-dependent because the upstream API returned HTTP 503.
+
+## Phase 4 — Files and long-running context
+
+- [x] Receive Telegram documents and photos, enforce a 20 MiB bound, and store them under the bot data directory.
+- [x] Pass stable local file paths to the Provider.
+- [x] Let the owner return regular workspace files with /send, with path traversal and Telegram size checks.
+- [x] Compact older transcript entries into a bounded durable extractive summary while keeping recent turns verbatim.
+- [x] Bound retrieved MEMORY.md and support explicit memory updates with /memory add.
+- [x] Add /clear and /reset with documented transcript, summary, provider-session, memory, and project-file behavior. Both cancel active and queued work before clearing.
+- [x] Log per-turn duration, provider, model, and reported usage. Persist provider-reported token counts and cost in the job record. ACP cost is reported as cumulative session cost when the agent supplies it.
+- [x] Automatically attach provider-created files when the final answer includes a TGBOT_FILE: workspace-relative/path line. Attachments are persisted in the delivery outbox.
+
+**Exit status** Text, document, and photo inputs, bounded conversation state, marker-based generated-file attachments, and available provider usage reporting are implemented.
+
+## Phase 5 — Installation and operations
+
+- [x] Add reproducible CGO-free build jobs for Linux amd64/arm64 and macOS amd64/arm64.
+- [x] Run tests, vet, module verification, and shell syntax checks for pull requests and main-branch pushes.
+- [x] Add a systemd service example.
+- [x] Use structured logs with bot and job identifiers. Keep Bot tokens in the encrypted credential vault and out of logs.
+- [x] Add status output, executable startup checks, data permissions, backup/restore, token rotation, and migration guidance.
+- [~] Measure binary size, idle memory, startup time, and first-response latency on the target cloud host. Local stripped builds are 11–12 MiB across the four targets. Idle memory, startup, and first-response measurements need the target host.
+- [~] Publish tagged release assets. The workflow now publishes all four binaries on tgbot-v* tags using GITHUB_TOKEN. The checkout has no Git remote, so a tagged release could not be triggered here.
+- [ ] Replace the temporary Go module path tgbot with the repository module path after a Git remote is established.
+- [x] Add Linux systemd install and update commands with prior-binary rollback on failed restart.
+
+**Exit status** Local build and service deployment materials exist. Cloud measurements, public releases, and repository-specific installation remain open.
+
+## Deferred product scope
+
+- Group chat, Telegram Forum Topics, and Bot-to-Bot communication.
+- Human approval UI or per-tool approval policies.
+- Multiple owners or separate conversations per Telegram user.
+- Web dashboard, task board, schedules, and remote administration.
+
+## Phase 6 — In-product Telegram account and Bot lifecycle
+
+- [x] Add a Go MTProto account-session foundation using github.com/gotd/td.
+- [x] Add Managed Bot creation through bots.checkUsername and bots.createBot.
+- [x] Add Manager Bot token retrieval through the official getManagedBotToken Bot API method.
+- [x] Add an interactive QR/phone account-login command that collects login data locally without logging it.
+- [x] Add an encrypted private credential store for Telegram account sessions and Manager Bot Tokens.
+- [x] Validate an explicitly supplied Manager credential with Bot Management Mode already enabled.
+- [x] Register confirmed creation IDs before fetching tokens. Limit the Supervisor, owned/list, and all mutations to the current instance’s creation registry.
+- [x] Add CLI CRUD operations for creating, listing, viewing, updating local runtime settings and Telegram profile info, and refreshing project Bot tokens.
+- [x] Remove a project registration and stop its runtime while preserving workspace data. Support permanent Telegram deletion through a username-confirmed BotFather flow, then verify the account bot list before clearing local registration.
+- [~] Account login and Manager Bot setup passed live Telegram checks. Real Managed Bot creation remains unverified until explicitly requested with a Bot name and username.

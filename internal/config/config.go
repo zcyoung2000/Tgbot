@@ -1,0 +1,251 @@
+package config
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+
+	"tgbot/internal/credentials"
+	"tgbot/internal/provider"
+)
+
+type Config struct {
+	DataDir string      `json:"dataDir"`
+	Bots    []BotConfig `json:"bots"`
+}
+
+type BotConfig struct {
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	Soul         string `json:"soul"`
+	Manager      bool   `json:"manager,omitempty"`
+	TelegramID   int64  `json:"telegramId,omitempty"`
+	managedToken string
+	OwnerID      int64  `json:"ownerUserId"`
+	Provider     string `json:"provider"`
+	Model        string `json:"model"`
+	Workspace    string `json:"workspace"`
+}
+
+var botIDPattern = regexp.MustCompile("^[a-zA-Z0-9_-]{1,64}$")
+
+func Init(path string) error {
+	if _, err := os.Stat(path); err == nil {
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	root, err := filepath.Abs("data")
+	if err != nil {
+		return err
+	}
+	if profile := os.Getenv("TGBOT_PROFILE_DIR"); profile != "" {
+		root = filepath.Join(profile, "data")
+	}
+	f, err := os.CreateTemp(dir, ".bots-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	err = json.NewEncoder(f).Encode(Config{DataDir: root, Bots: []BotConfig{}})
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if err := os.Link(f.Name(), path); !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	return nil
+}
+
+func Load(path string) (Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return Config{}, fmt.Errorf("read config: %w", err)
+	}
+	var cfg Config
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return Config{}, fmt.Errorf("parse config: %w", err)
+	}
+	if cfg.DataDir == "" {
+		cfg.DataDir = "./data"
+	}
+	if profile := os.Getenv("TGBOT_PROFILE_DIR"); profile != "" {
+		if path != filepath.Join(profile, "bots.json") || cfg.DataDir != filepath.Join(profile, "data") {
+			return Config{}, errors.New("configuration or dataDir belongs to a different Tgbot profile")
+		}
+	}
+	// Legacy JSON entries have no creation receipt, even if they specify a Telegram ID.
+	cfg.Bots = nil
+	if _, err := os.Stat(filepath.Join(cfg.DataDir, "credentials", createdRegistry+".enc")); err == nil {
+		vault, err := credentials.Open(cfg.DataDir)
+		if err != nil {
+			return Config{}, err
+		}
+		registry, err := Projects(vault)
+		if err != nil {
+			return Config{}, err
+		}
+		for _, project := range registry {
+			item := project.Profile
+			item.managedToken = project.Token
+			cfg.Bots = append(cfg.Bots, item)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return Config{}, err
+	}
+	seen := make(map[string]struct{}, len(cfg.Bots))
+	dataPaths := make(map[string]string, len(cfg.Bots))
+	for i := range cfg.Bots {
+		if err := cfg.Bots[i].ValidateStructure(); err != nil {
+			return Config{}, fmt.Errorf("bot %q: %w", cfg.Bots[i].ID, err)
+		}
+		if _, exists := seen[cfg.Bots[i].ID]; exists {
+			return Config{}, fmt.Errorf("duplicate bot id %q", cfg.Bots[i].ID)
+		}
+		seen[cfg.Bots[i].ID] = struct{}{}
+		dataPath, err := filepath.Abs(cfg.Bots[i].DataPath(cfg.DataDir))
+		if err != nil {
+			return Config{}, fmt.Errorf("bot %q data path: %w", cfg.Bots[i].ID, err)
+		}
+		if other, exists := dataPaths[dataPath]; exists {
+			return Config{}, fmt.Errorf("bots %q and %q share data path %q", other, cfg.Bots[i].ID, dataPath)
+		}
+		dataPaths[dataPath] = cfg.Bots[i].ID
+	}
+	return cfg, nil
+}
+
+// The old projects.enc mixed imports, same-name adoptions and actual creates.
+// Only confirmed bots.createBot results enter this separate encrypted registry.
+const createdRegistry = "created-projects"
+
+type Project struct {
+	Profile   BotConfig
+	Username  string
+	ManagerID int64
+	Token     string
+}
+
+func Projects(v *credentials.Vault) ([]Project, error) {
+	var projects []Project
+	err := v.Load(createdRegistry, &projects)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := normalizeRegistry(v, projects); err != nil {
+		return nil, err
+	}
+	return projects, nil
+}
+
+func SaveProjects(v *credentials.Vault, projects []Project) error {
+	if err := normalizeRegistry(v, projects); err != nil {
+		return err
+	}
+	return v.Save(createdRegistry, projects)
+}
+
+func normalizeRegistry(v *credentials.Vault, projects []Project) error {
+	if len(projects) == 0 {
+		return nil
+	}
+	var owner int64
+	if err := v.Load("account-owner", &owner); err != nil {
+		return fmt.Errorf("verify project owner: %w", err)
+	}
+	for i, p := range projects {
+		name := provider.CanonicalName(p.Profile.Provider)
+		if name == "" {
+			return fmt.Errorf("bot %q: unsupported provider %q", p.Profile.ID, p.Profile.Provider)
+		}
+		projects[i].Profile.Provider = name
+		id := p.Profile.TelegramID
+		if owner <= 0 || p.Profile.OwnerID != owner || id <= 0 || p.ManagerID <= 0 || id == p.ManagerID || p.Username == "" {
+			return fmt.Errorf("invalid Tgbot creation record for %q", p.Profile.ID)
+		}
+	}
+	return nil
+}
+
+func (b BotConfig) Token() string { return b.managedToken }
+
+func (b BotConfig) Validate() error {
+	if err := b.ValidateStructure(); err != nil {
+		return err
+	}
+	if b.Token() == "" {
+		return errors.New("missing project credential, run refresh --bot " + b.ID)
+	}
+	return nil
+}
+
+func (b BotConfig) ValidateStructure() error {
+	if b.TelegramID <= 0 {
+		return errors.New("registered Telegram ID is required")
+	}
+	return b.ValidateProject()
+}
+
+func (b BotConfig) ValidateProject() error {
+	if !botIDPattern.MatchString(b.ID) {
+		return fmt.Errorf("id must contain only letters, numbers, underscores, and hyphens")
+	}
+	if b.OwnerID <= 0 {
+		return fmt.Errorf("ownerUserId must be a positive Telegram user ID")
+	}
+	if b.Provider == "" {
+		return fmt.Errorf("provider is required")
+	}
+	if provider.CanonicalName(b.Provider) == "" {
+		return fmt.Errorf("unsupported provider %q", b.Provider)
+	}
+	if b.Workspace == "" {
+		return fmt.Errorf("workspace is required")
+	}
+	if profile := os.Getenv("TGBOT_PROFILE_DIR"); profile != "" && filepath.Base(profile) == "test" {
+		return checkTestWorkspace(profile, b.Workspace)
+	}
+	return nil
+}
+
+// Workspaces may be created later. Check every existing component before
+// creating files or registering a bot with Telegram.
+func checkTestWorkspace(profile, workspace string) error {
+	root := filepath.Join(profile, "data", "workspaces")
+	rel, err := filepath.Rel(root, workspace)
+	if err != nil || !filepath.IsLocal(rel) || rel == "." {
+		return fmt.Errorf("test workspace must be a subdirectory of %s", root)
+	}
+	dir := profile
+	for _, part := range strings.Split(filepath.Join("data", "workspaces", rel), string(filepath.Separator)) {
+		dir = filepath.Join(dir, part)
+		info, err := os.Lstat(dir)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("test workspace requires a directory without symlinks: %s", dir)
+		}
+	}
+	return nil
+}
+
+func (b BotConfig) DataPath(root string) string { return filepath.Join(root, "bots", b.ID) }

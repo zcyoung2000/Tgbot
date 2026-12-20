@@ -1,0 +1,399 @@
+package supervisor
+
+import (
+	"bufio"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"tgbot/internal/bot"
+	"tgbot/internal/config"
+	"tgbot/internal/store"
+)
+
+type Status struct{ ID, Name, State, Error string }
+type request struct{ Command, BotID string }
+type response struct {
+	OK      bool
+	Message string
+	Bots    []Status
+}
+type managedBot struct {
+	config         config.BotConfig
+	runtime        *bot.Runtime
+	cancel         context.CancelFunc
+	done           chan struct{}
+	state, errText string
+}
+type Manager struct {
+	ctx                             context.Context
+	configPath, dataDir, socketPath string
+	mu                              sync.Mutex
+	operationMu                     sync.Mutex
+	connections                     sync.WaitGroup
+	bots                            map[string]*managedBot
+	wg                              sync.WaitGroup
+}
+
+func New(ctx context.Context, configPath string, cfg config.Config) (*Manager, error) {
+	dataDir, err := filepath.Abs(cfg.DataDir)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return nil, fmt.Errorf("create data directory: %w", err)
+	}
+	socketPath, err := controlSocketPath(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	return &Manager{ctx: ctx, configPath: configPath, dataDir: dataDir, socketPath: socketPath, bots: make(map[string]*managedBot)}, nil
+}
+
+func controlSocketPath(dataDir string) (string, error) {
+	localPath := filepath.Join(dataDir, "tgbot.sock")
+	if len(localPath) < 90 {
+		return localPath, nil
+	}
+	cacheDir, err := os.UserCacheDir()
+	if err != nil {
+		return "", err
+	}
+	directory := filepath.Join(cacheDir, "tgbot", "control")
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		return "", err
+	}
+	if err := os.Chmod(directory, 0o700); err != nil {
+		return "", err
+	}
+	digest := sha256.Sum256([]byte(dataDir))
+	return filepath.Join(directory, hex.EncodeToString(digest[:12])+".sock"), nil
+}
+
+func (m *Manager) Run(ctx context.Context, cfg config.Config) error {
+	listener, err := m.listen()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = listener.Close()
+		m.connections.Wait()
+		_ = os.Remove(m.socketPath)
+		m.stopAll()
+	}()
+	for _, item := range cfg.Bots {
+		m.start(item)
+	}
+	go func() { <-ctx.Done(); _ = listener.Close() }()
+	for {
+		connection, err := listener.Accept()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		m.connections.Add(1)
+		go func() {
+			defer m.connections.Done()
+			m.handleConnection(connection)
+		}()
+	}
+}
+
+func (m *Manager) listen() (net.Listener, error) {
+	if existing, err := os.Lstat(m.socketPath); err == nil {
+		if existing.Mode()&os.ModeSocket == 0 {
+			return nil, fmt.Errorf("control path exists and is not a socket: %s", m.socketPath)
+		}
+		if connection, dialErr := net.DialTimeout("unix", m.socketPath, 200*time.Millisecond); dialErr == nil {
+			_ = connection.Close()
+			return nil, errors.New("Tgbot is already running for this data directory")
+		}
+		if err := os.Remove(m.socketPath); err != nil {
+			return nil, err
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+	listener, err := net.Listen("unix", m.socketPath)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(m.socketPath, 0o600); err != nil {
+		_ = listener.Close()
+		return nil, err
+	}
+	return listener, nil
+}
+
+func (m *Manager) handleConnection(connection net.Conn) {
+	defer connection.Close()
+	var input request
+	if err := json.NewDecoder(bufio.NewReader(connection)).Decode(&input); err != nil {
+		_ = json.NewEncoder(connection).Encode(response{Message: "invalid request"})
+		return
+	}
+	_ = json.NewEncoder(connection).Encode(m.handle(input))
+}
+
+func (m *Manager) handle(input request) response {
+	m.operationMu.Lock()
+	defer m.operationMu.Unlock()
+	switch input.Command {
+	case "list", "status":
+		return response{OK: true, Bots: m.statuses()}
+	case "stop":
+		if err := m.stop(input.BotID); err != nil {
+			return response{Message: err.Error()}
+		}
+		return response{OK: true, Message: "bot stopped"}
+	case "restart":
+		if err := m.restart(input.BotID); err != nil {
+			return response{Message: err.Error()}
+		}
+		return response{OK: true, Message: "bot restarted"}
+	case "reload":
+		if err := m.reload(); err != nil {
+			return response{Message: err.Error()}
+		}
+		return response{OK: true, Message: "configuration reloaded", Bots: m.statuses()}
+	default:
+		return response{Message: "commands: list, status, stop, restart, reload"}
+	}
+}
+
+func (m *Manager) start(cfg config.BotConfig) {
+	if err := cfg.Validate(); err != nil {
+		m.setFailure(cfg, err)
+		return
+	}
+	m.mu.Lock()
+	for id, other := range m.bots {
+		if id != cfg.ID && other.state == "running" && other.config.Token() == cfg.Token() {
+			m.mu.Unlock()
+			m.setFailure(cfg, fmt.Errorf("Telegram token is already assigned to bot %s", id))
+			return
+		}
+	}
+	m.mu.Unlock()
+	runtime, err := bot.NewRuntime(cfg, m.dataDir, m.configPath)
+	if err != nil {
+		m.setFailure(cfg, err)
+		return
+	}
+	m.mu.Lock()
+	for id, other := range m.bots {
+		if id != cfg.ID && other.state == "running" && other.runtime.TelegramID() == runtime.TelegramID() {
+			m.mu.Unlock()
+			runtime.Close()
+			m.setFailure(cfg, fmt.Errorf("Telegram identity is already assigned to bot %s", id))
+			return
+		}
+	}
+	child, cancel := context.WithCancel(m.ctx)
+	entry := &managedBot{config: cfg, runtime: runtime, cancel: cancel, done: make(chan struct{}), state: "running"}
+	m.bots[cfg.ID] = entry
+	m.wg.Add(1)
+	m.mu.Unlock()
+	go func() {
+		defer m.wg.Done()
+		runtime.Run(child)
+		close(entry.done)
+		m.mu.Lock()
+		if m.bots[cfg.ID] == entry && entry.state == "running" {
+			entry.state = "stopped"
+		}
+		m.mu.Unlock()
+	}()
+}
+
+func (m *Manager) setFailure(cfg config.BotConfig, err error) {
+	m.mu.Lock()
+	message := err.Error()
+	if token := cfg.Token(); token != "" {
+		message = strings.ReplaceAll(message, token, "[redacted]")
+	}
+	m.bots[cfg.ID] = &managedBot{config: cfg, state: "failed", errText: message}
+	m.mu.Unlock()
+	slog.Error("initialize bot", "id", cfg.ID, "error", message)
+}
+
+func (m *Manager) stop(id string) error {
+	m.mu.Lock()
+	entry := m.bots[id]
+	if entry == nil {
+		m.mu.Unlock()
+		return fmt.Errorf("unknown bot %q", id)
+	}
+	if entry.state != "running" {
+		entry.state, entry.errText = "stopped", ""
+		m.mu.Unlock()
+		return nil
+	}
+	entry.state = "stopping"
+	entry.cancel()
+	done := entry.done
+	m.mu.Unlock()
+	<-done
+	m.mu.Lock()
+	if m.bots[id] == entry {
+		entry.runtime, entry.cancel, entry.done, entry.state = nil, nil, nil, "stopped"
+	}
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *Manager) restart(id string) error {
+	m.mu.Lock()
+	entry := m.bots[id]
+	if entry == nil {
+		m.mu.Unlock()
+		return fmt.Errorf("unknown bot %q", id)
+	}
+	cfg := entry.config
+	m.mu.Unlock()
+	if err := m.stop(id); err != nil {
+		return err
+	}
+	m.start(cfg)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if entry := m.bots[id]; entry.state != "running" {
+		return errors.New(entry.errText)
+	}
+	return nil
+}
+
+func (m *Manager) reload() error {
+	cfg, err := config.Load(m.configPath)
+	if err != nil {
+		return err
+	}
+	dataDir, err := filepath.Abs(cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	if dataDir != m.dataDir {
+		return errors.New("changing dataDir requires a full service restart")
+	}
+	updated := make(map[string]config.BotConfig, len(cfg.Bots))
+	for _, item := range cfg.Bots {
+		updated[item.ID] = item
+	}
+	m.mu.Lock()
+	old := make(map[string]*managedBot, len(m.bots))
+	for id, item := range m.bots {
+		old[id] = item
+	}
+	m.mu.Unlock()
+	for id, prior := range old {
+		item, exists := updated[id]
+		if !exists {
+			_ = m.stop(id)
+			m.mu.Lock()
+			delete(m.bots, id)
+			m.mu.Unlock()
+			continue
+		}
+		if item == prior.config && (prior.state == "running" || prior.state == "stopped") {
+			delete(updated, id)
+			continue
+		}
+		providerDefaultsChanged := item.Provider != prior.config.Provider || item.Model != prior.config.Model
+		workspaceChanged := item.Workspace != prior.config.Workspace
+		_ = m.stop(id)
+		if providerDefaultsChanged || workspaceChanged {
+			persistence, openErr := store.Open(item.DataPath(m.dataDir))
+			if openErr != nil {
+				return fmt.Errorf("open bot %s to apply provider defaults: %w", id, openErr)
+			}
+			var clearErr error
+			if providerDefaultsChanged {
+				clearErr = persistence.ClearProviderSelection(context.Background())
+			} else {
+				clearErr = persistence.ClearProviderSessions(context.Background())
+			}
+			_ = persistence.Close()
+			if clearErr != nil {
+				return fmt.Errorf("apply provider defaults for bot %s: %w", id, clearErr)
+			}
+			if err := os.RemoveAll(filepath.Join(item.DataPath(m.dataDir), "sessions")); err != nil {
+				return fmt.Errorf("clear provider sessions for bot %s: %w", id, err)
+			}
+		}
+		m.mu.Lock()
+		delete(m.bots, id)
+		m.mu.Unlock()
+		m.start(item)
+		delete(updated, id)
+	}
+	for _, item := range updated {
+		m.start(item)
+	}
+	return nil
+}
+
+func (m *Manager) statuses() []Status {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	result := make([]Status, 0, len(m.bots))
+	for id, item := range m.bots {
+		result = append(result, Status{ID: id, Name: item.config.Name, State: item.state, Error: item.errText})
+	}
+	sort.Slice(result, func(i, j int) bool { return result[i].ID < result[j].ID })
+	return result
+}
+
+func (m *Manager) stopAll() {
+	m.mu.Lock()
+	ids := make([]string, 0, len(m.bots))
+	for id, item := range m.bots {
+		if item.state == "running" {
+			ids = append(ids, id)
+		}
+	}
+	m.mu.Unlock()
+	for _, id := range ids {
+		_ = m.stop(id)
+	}
+	m.wg.Wait()
+}
+
+func Control(dataDir, command, botID string) (response, error) {
+	dataDir, err := filepath.Abs(dataDir)
+	if err != nil {
+		return response{}, err
+	}
+	socketPath, err := controlSocketPath(dataDir)
+	if err != nil {
+		return response{}, err
+	}
+	connection, err := net.Dial("unix", socketPath)
+	if err != nil {
+		return response{}, fmt.Errorf("connect to Tgbot control socket: %w", err)
+	}
+	defer connection.Close()
+	if err := json.NewEncoder(connection).Encode(request{Command: command, BotID: botID}); err != nil {
+		return response{}, err
+	}
+	var result response
+	if err := json.NewDecoder(connection).Decode(&result); err != nil {
+		return response{}, err
+	}
+	if !result.OK {
+		return result, errors.New(result.Message)
+	}
+	return result, nil
+}
