@@ -127,6 +127,35 @@ func TestRenderTelegramMarkdown(t *testing.T) {
 	if !ok || strings.Contains(paragraphs, "\n\n\n") {
 		t.Fatalf("paragraph spacing = %q", paragraphs)
 	}
+	list, ok := renderTelegramMarkdown("Summary:\n\n- First item\n\n- Second item")
+	if !ok {
+		t.Fatal("list conversion failed")
+	}
+	if want := "Summary:\n\n• First item\n• Second item"; list != want {
+		t.Fatalf("list spacing = %q, want %q", list, want)
+	}
+	nested, ok := renderTelegramMarkdown("- First\n  - Nested\n  - Nested again\n- Second")
+	if !ok {
+		t.Fatal("nested list conversion failed")
+	}
+	if want := "• First\n• Nested\n• Nested again\n• Second"; nested != want {
+		t.Fatalf("nested list spacing = %q, want %q", nested, want)
+	}
+	rule, ok := renderTelegramMarkdown("Before\n\n---\n\nAfter")
+	if !ok {
+		t.Fatal("horizontal rule conversion failed")
+	}
+	if want := "Before\n\n────────\n\nAfter"; rule != want {
+		t.Fatalf("horizontal rule rendering = %q, want %q", rule, want)
+	}
+	codeInput := string([]byte{96, 96, 96}) + "text\nline 1\n\n\nline 4\n" + string([]byte{96, 96, 96})
+	code, ok := renderTelegramMarkdown(codeInput)
+	if !ok {
+		t.Fatal("code block conversion failed")
+	}
+	if !strings.Contains(code, "line 1\n\n\nline 4") {
+		t.Fatalf("code block blank lines were changed = %q", code)
+	}
 }
 
 func TestExtractWorkspaceFileReferencesCreatesRichDocumentAttachments(t *testing.T) {
