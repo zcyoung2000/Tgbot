@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"tgbot/internal/provider"
+	"tgbot/internal/provider/antigravity"
 
 	tg "github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
@@ -30,16 +31,22 @@ const (
 
 type controlMenuState struct {
 	mode            string
-	providerChoices map[string]string
+	providerChoices map[string]providerChoice
 	modelChoices    map[string]string
 	models          []provider.Model
 	modelPage       int
 	modelProvider   string
+	modelAccountID  string
+}
+
+type providerChoice struct {
+	name      string
+	accountID string
 }
 
 func (r *Runtime) mainKeyboard(ctx context.Context) models.ReplyKeyboardMarkup {
 	selected, model := r.selection(ctx)
-	selected = displayProviderName(selected)
+	selected = r.providerDisplayName(ctx, selected)
 	if model == "" {
 		model = "default"
 	}
@@ -74,7 +81,7 @@ func (r *Runtime) handleControlText(ctx context.Context, chatID int64, text stri
 			model = "provider default"
 		}
 		_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{
-			ChatID: chatID, Text: fmt.Sprintf("Currently using %s · %s", displayProviderName(selected), model), ReplyMarkup: r.mainKeyboard(ctx),
+			ChatID: chatID, Text: fmt.Sprintf("Currently using %s · %s", r.providerDisplayName(ctx, selected), model), ReplyMarkup: r.mainKeyboard(ctx),
 		})
 		return true
 	case text == hideMenuButton:
@@ -89,23 +96,23 @@ func (r *Runtime) handleControlText(ctx context.Context, chatID int64, text stri
 		if target, ok := state.providerChoices[text]; ok {
 			r.control = controlMenuState{}
 			r.controlMu.Unlock()
-			r.applyMenuProvider(ctx, chatID, target)
+			r.applyMenuProvider(ctx, chatID, target.name, target.accountID)
 			return true
 		}
 	}
 	if state.mode == "models" {
 		if modelID, ok := state.modelChoices[text]; ok {
-			targetProvider := state.modelProvider
+			targetProvider, accountID := state.modelProvider, state.modelAccountID
 			r.control = controlMenuState{}
 			r.controlMu.Unlock()
-			r.applyMenuModel(ctx, chatID, targetProvider, modelID)
+			r.applyMenuModel(ctx, chatID, targetProvider, accountID, modelID)
 			return true
 		}
 		if text == defaultModelButton {
-			targetProvider := state.modelProvider
+			targetProvider, accountID := state.modelProvider, state.modelAccountID
 			r.control = controlMenuState{}
 			r.controlMu.Unlock()
-			r.applyMenuModel(ctx, chatID, targetProvider, "")
+			r.applyMenuModel(ctx, chatID, targetProvider, accountID, "")
 			return true
 		}
 		if text == enterModelButton {
@@ -134,10 +141,10 @@ func (r *Runtime) handleControlText(ctx context.Context, chatID int64, text stri
 		}
 	}
 	if state.mode == "custom-model" && text == defaultModelButton {
-		targetProvider := state.modelProvider
+		targetProvider, accountID := state.modelProvider, state.modelAccountID
 		r.control = controlMenuState{}
 		r.controlMu.Unlock()
-		r.applyMenuModel(ctx, chatID, targetProvider, "")
+		r.applyMenuModel(ctx, chatID, targetProvider, accountID, "")
 		return true
 	}
 	if text == backButton || text == cancelButton {
@@ -147,10 +154,10 @@ func (r *Runtime) handleControlText(ctx context.Context, chatID int64, text stri
 		return true
 	}
 	if state.mode == "custom-model" && !strings.HasPrefix(text, "/") {
-		targetProvider := state.modelProvider
+		targetProvider, accountID := state.modelProvider, state.modelAccountID
 		r.control = controlMenuState{}
 		r.controlMu.Unlock()
-		r.applyMenuModel(ctx, chatID, targetProvider, strings.TrimSpace(text))
+		r.applyMenuModel(ctx, chatID, targetProvider, accountID, strings.TrimSpace(text))
 		return true
 	}
 	if state.mode != "" {
@@ -162,23 +169,49 @@ func (r *Runtime) handleControlText(ctx context.Context, chatID int64, text stri
 
 func (r *Runtime) showProviderMenu(ctx context.Context, chatID int64) {
 	selected, _ := r.selection(ctx)
-	providers := make([]string, 0, len(provider.SupportedNames()))
-	choices := make(map[string]string)
+	selectedAccountID := ""
+	if selected == "antigravity" {
+		selectedAccountID = selectedAntigravityAccount(ctx, r.store)
+	}
+	providers := make([]providerChoice, 0, len(provider.SupportedNames()))
+	choices := make(map[string]providerChoice)
 	for _, name := range provider.SupportedNames() {
+		canonical := provider.CanonicalName(name)
+		if canonical == "antigravity" {
+			continue
+		}
 		if _, err := newProvider(name, r.dataDir); err != nil {
 			continue
 		}
-		providers = append(providers, name)
+		providers = append(providers, providerChoice{name: canonical})
+	}
+	agyAccounts, err := antigravity.Accounts(r.serviceDataDir)
+	if err != nil {
+		r.sendProviderError(ctx, chatID, "Could not load Antigravity accounts: "+err.Error())
+		return
+	}
+	if _, err := newProvider("agy", r.dataDir); err == nil {
+		for _, account := range agyAccounts {
+			providers = append(providers, providerChoice{name: "antigravity", accountID: account.ID})
+		}
 	}
 	keyboard := make([][]models.KeyboardButton, 0, (len(providers)+1)/2+1)
 	for index := 0; index < len(providers); index += 2 {
 		row := make([]models.KeyboardButton, 0, 2)
-		for _, name := range providers[index:min(index+2, len(providers))] {
-			label := name
-			if provider.CanonicalName(name) == provider.CanonicalName(selected) {
+		for _, choice := range providers[index:min(index+2, len(providers))] {
+			label := displayProviderName(choice.name)
+			if choice.name == "antigravity" {
+				for _, account := range agyAccounts {
+					if account.ID == choice.accountID {
+						label = "agy · " + account.Name
+						break
+					}
+				}
+			}
+			if choice.name == selected && choice.accountID == selectedAccountID {
 				label = "✓ " + label
 			}
-			choices[label] = provider.CanonicalName(name)
+			choices[label] = choice
 			row = append(row, models.KeyboardButton{Text: label})
 		}
 		keyboard = append(keyboard, row)
@@ -193,41 +226,45 @@ func (r *Runtime) showProviderMenu(ctx context.Context, chatID int64) {
 		return
 	}
 	markup := models.ReplyKeyboardMarkup{Keyboard: keyboard, OneTimeKeyboard: true, ResizeKeyboard: true}
-	_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: chatID, Text: "Choose an installed provider.", ReplyMarkup: markup})
+	_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: chatID, Text: "Choose a provider and, for agy, the Google account.", ReplyMarkup: markup})
 }
 
 func (r *Runtime) showModelMenu(ctx context.Context, chatID int64) {
 	selected, _ := r.selection(ctx)
-	adapter, err := newProvider(selected, r.dataDir)
+	agyAccountID := ""
+	if selected == "antigravity" {
+		agyAccountID = selectedAntigravityAccount(ctx, r.store)
+	}
+	adapter, err := newProviderForAccount(selected, r.dataDir, r.serviceDataDir, agyAccountID)
 	if err != nil {
-		r.showCustomModelInput(ctx, chatID, selected, "The selected provider is unavailable. Enter a model ID or choose the provider default.")
+		r.showCustomModelInput(ctx, chatID, selected, agyAccountID, "The selected provider is unavailable. Enter a model ID or choose the provider default.")
 		return
 	}
 	catalog, ok := adapter.(provider.ModelCatalog)
 	if !ok {
-		r.showCustomModelInput(ctx, chatID, selected, "This provider does not expose a model catalog. Enter a model ID or choose the provider default.")
+		r.showCustomModelInput(ctx, chatID, selected, agyAccountID, "This provider does not expose a model catalog. Enter a model ID or choose the provider default.")
 		return
 	}
 	lookupCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	available, err := catalog.Models(lookupCtx, r.config.Workspace)
 	if err != nil {
-		r.showCustomModelInput(ctx, chatID, selected, "Could not load the provider model catalog. Enter a model ID or choose the provider default.")
+		r.showCustomModelInput(ctx, chatID, selected, agyAccountID, "Could not load the provider model catalog. Enter a model ID or choose the provider default.")
 		return
 	}
 	r.controlMu.Lock()
-	r.control = controlMenuState{mode: "models", models: available, modelProvider: selected}
+	r.control = controlMenuState{mode: "models", models: available, modelProvider: selected, modelAccountID: agyAccountID}
 	r.controlMu.Unlock()
 	if len(available) == 0 {
-		r.showCustomModelInput(ctx, chatID, selected, "No model catalog was returned. Enter a model ID or choose the provider default.")
+		r.showCustomModelInput(ctx, chatID, selected, agyAccountID, "No model catalog was returned. Enter a model ID or choose the provider default.")
 		return
 	}
 	r.showModelPage(ctx, chatID, 0)
 }
 
-func (r *Runtime) showCustomModelInput(ctx context.Context, chatID int64, selected, message string) {
+func (r *Runtime) showCustomModelInput(ctx context.Context, chatID int64, selected, accountID, message string) {
 	r.controlMu.Lock()
-	r.control = controlMenuState{mode: "models", modelProvider: selected}
+	r.control = controlMenuState{mode: "models", modelProvider: selected, modelAccountID: accountID}
 	r.controlMu.Unlock()
 	markup := models.ReplyKeyboardMarkup{
 		Keyboard:        [][]models.KeyboardButton{{{Text: enterModelButton}, {Text: defaultModelButton}}, {{Text: backButton}}},
@@ -255,7 +292,7 @@ func (r *Runtime) showModelPage(ctx context.Context, chatID int64, page int) {
 	r.control = state
 	r.controlMu.Unlock()
 
-	selectedModel, _ := r.modelForProvider(ctx, state.modelProvider)
+	selectedModel, _ := r.modelForProvider(ctx, state.modelProvider, state.modelAccountID)
 	start := page * modelsPerPage
 	end := min(start+modelsPerPage, len(state.models))
 	keyboard := make([][]models.KeyboardButton, 0, (end-start+1)/2+3)
@@ -293,26 +330,39 @@ func (r *Runtime) showModelPage(ctx context.Context, chatID int64, page int) {
 	r.controlMu.Unlock()
 	markup := models.ReplyKeyboardMarkup{Keyboard: keyboard, OneTimeKeyboard: true, ResizeKeyboard: true}
 	_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{
-		ChatID: chatID, Text: fmt.Sprintf("Choose a model reported by %s · page %d of %d.", displayProviderName(state.modelProvider), page+1, maxPage+1), ReplyMarkup: markup,
+		ChatID: chatID, Text: fmt.Sprintf("Choose a model reported by %s · page %d of %d.", r.providerDisplayName(ctx, state.modelProvider), page+1, maxPage+1), ReplyMarkup: markup,
 	})
 }
 
-func (r *Runtime) applyMenuProvider(ctx context.Context, chatID int64, target string) {
+func (r *Runtime) applyMenuProvider(ctx context.Context, chatID int64, target, accountID string) {
 	current, _ := r.selection(ctx)
-	if current == target {
-		_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: chatID, Text: "Provider is already " + current + ".", ReplyMarkup: r.mainKeyboard(ctx)})
+	currentAccountID := ""
+	if current == "antigravity" {
+		currentAccountID = selectedAntigravityAccount(ctx, r.store)
+	}
+	if current == target && currentAccountID == accountID {
+		_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: chatID, Text: "Provider is already " + r.providerDisplayName(ctx, current) + ".", ReplyMarkup: r.mainKeyboard(ctx)})
 		return
 	}
-	if _, err := newProvider(target, r.dataDir); err != nil {
+	if _, err := newProviderForAccount(target, r.dataDir, r.serviceDataDir, accountID); err != nil {
 		r.sendProviderError(ctx, chatID, "Provider unavailable: "+err.Error())
 		return
 	}
-	model, err := r.modelForProvider(ctx, target)
+	model, err := r.modelForProvider(ctx, target, accountID)
 	if err != nil {
 		r.sendProviderError(ctx, chatID, "Could not load model selection.")
 		return
 	}
-	if err := checkProviderAuthentication(target, model); err != nil {
+	agyHome, err := antigravity.ProfileDirectory(r.serviceDataDir, accountID)
+	if target != "antigravity" {
+		agyHome = ""
+		err = nil
+	}
+	if err != nil {
+		r.sendProviderError(ctx, chatID, "Could not load the selected Antigravity account.")
+		return
+	}
+	if err := checkProviderAuthentication(target, model, agyHome); err != nil {
 		r.sendProviderError(ctx, chatID, "Provider authentication check failed: "+r.redact(err.Error()))
 		return
 	}
@@ -322,11 +372,16 @@ func (r *Runtime) applyMenuProvider(ctx context.Context, chatID int64, target st
 			return
 		}
 	}
-	if err := r.store.SwitchProvider(ctx, target); err != nil {
+	if target == "antigravity" {
+		err = r.store.SwitchAntigravityAccount(ctx, accountID)
+	} else {
+		err = r.store.SwitchProvider(ctx, target)
+	}
+	if err != nil {
 		r.sendProviderError(ctx, chatID, "Could not save provider selection.")
 		return
 	}
-	_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: chatID, Text: "Provider switched to " + displayProviderName(target) + ". The next task will use the saved conversation history.", ReplyMarkup: r.mainKeyboard(ctx)})
+	_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: chatID, Text: "Provider switched to " + r.providerDisplayNameForAccount(target, accountID) + ". The next task will use the saved conversation history.", ReplyMarkup: r.mainKeyboard(ctx)})
 }
 
 func removePiSession(dataDir string) error {
@@ -337,13 +392,13 @@ func removePiSession(dataDir string) error {
 	return nil
 }
 
-func (r *Runtime) applyMenuModel(ctx context.Context, chatID int64, providerName, model string) {
+func (r *Runtime) applyMenuModel(ctx context.Context, chatID int64, providerName, accountID, model string) {
 	if len([]rune(model)) > 128 || strings.ContainsAny(model, "\r\n") {
 		_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: chatID, Text: "Model ID must be at most 128 characters on one line. Try again.", ReplyMarkup: r.mainKeyboard(ctx)})
 		return
 	}
 	var err error
-	key := "selected_model_" + providerName
+	key := modelStateKey(providerName, accountID)
 	if model == "" {
 		err = r.store.DeleteState(ctx, key)
 	} else {
@@ -356,7 +411,31 @@ func (r *Runtime) applyMenuModel(ctx context.Context, chatID int64, providerName
 	if model == "" {
 		model = "provider default"
 	}
-	_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: chatID, Text: fmt.Sprintf("Using %s · %s for the next task.", providerName, model), ReplyMarkup: r.mainKeyboard(ctx)})
+	_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: chatID, Text: fmt.Sprintf("Using %s · %s for the next task.", r.providerDisplayNameForAccount(providerName, accountID), model), ReplyMarkup: r.mainKeyboard(ctx)})
+}
+
+func (r *Runtime) providerDisplayName(ctx context.Context, name string) string {
+	if name != "antigravity" {
+		return displayProviderName(name)
+	}
+	accountID := selectedAntigravityAccount(ctx, r.store)
+	return r.providerDisplayNameForAccount(name, accountID)
+}
+
+func (r *Runtime) providerDisplayNameForAccount(name, accountID string) string {
+	if name != "antigravity" {
+		return displayProviderName(name)
+	}
+	accounts, err := antigravity.Accounts(r.serviceDataDir)
+	if err != nil {
+		return "agy"
+	}
+	for _, account := range accounts {
+		if account.ID == accountID {
+			return "agy · " + account.Name
+		}
+	}
+	return "agy"
 }
 
 func (r *Runtime) sendProviderError(ctx context.Context, chatID int64, message string) {

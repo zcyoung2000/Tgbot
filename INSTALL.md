@@ -16,6 +16,16 @@ The installer verifies the release bundle with SHA-256 and installs Tgbot under 
 
 Tgbot runs as the account that invoked the installer. Install and authenticate the chosen Provider CLI with that same account. The service PATH includes ~/.local/bin, ~/bin, /usr/local/bin, and standard system directories. Set up the provider's normal login before creating a Bot.
 
+To connect multiple Antigravity Google accounts, use the installed agy CLI with the Tgbot profile. Each named account is stored in a private, separate GEMINI_HOME and can be selected later from each Bot's Provider menu:
+
+~~~sh
+tgbot agy --config "$HOME/.local/share/tgbot/bots.json" add work
+tgbot agy --config "$HOME/.local/share/tgbot/bots.json" add personal
+tgbot agy --config "$HOME/.local/share/tgbot/bots.json" list
+~~~
+
+Each add command runs Google's official agy login --no-browser sign-in flow in the terminal. If sign-in needs to be repeated, run tgbot agy --config "$HOME/.local/share/tgbot/bots.json" login work. The CLI default option in the Provider menu uses the agy login already available to the Tgbot service account. Bot account selection, model, and ACP conversation session are stored separately for each Bot.
+
 The installer starts the supervisor with an empty Bot registry. Complete Telegram account and Manager Bot setup in an interactive terminal, then create the first Bot. Login accepts a Telegram API application note or TGBOT_API_ID and TGBOT_API_HASH. For a headless host, scan the QR shown in the SSH terminal or use --phone.
 
 ~~~sh

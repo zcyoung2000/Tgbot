@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
 	"os/exec"
 	"sort"
 	"strings"
@@ -69,12 +70,13 @@ func (c *client) SessionUpdate(_ context.Context, n acp.SessionNotification) err
 }
 
 type Provider struct {
-	mu      sync.Mutex
-	current *exec.Cmd
+	mu         sync.Mutex
+	current    *exec.Cmd
+	geminiHome string
 }
 
-func New() *Provider           { return &Provider{} }
-func (*Provider) Name() string { return "antigravity" }
+func New(geminiHome string) *Provider { return &Provider{geminiHome: geminiHome} }
+func (*Provider) Name() string        { return "antigravity" }
 func (p *Provider) Stop() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -88,7 +90,7 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 	args := []string{"acp", "--stdio", "--dangerously-skip-permissions"}
 	cmd := exec.CommandContext(ctx, "agy", args...)
 	cmd.Dir = in.CWD
-	cmd.Env = in.CommandEnv()
+	cmd.Env = WithGeminiHome(in.CommandEnv(), p.geminiHome)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return provider.TurnResult{}, err
@@ -229,6 +231,7 @@ func acpMCPServers(servers []provider.MCPServer) ([]acp.McpServer, error) {
 func (p *Provider) Models(ctx context.Context, cwd string) ([]provider.Model, error) {
 	cmd := exec.CommandContext(ctx, "agy", "acp", "--stdio", "--dangerously-skip-permissions")
 	cmd.Dir = cwd
+	cmd.Env = WithGeminiHome(os.Environ(), p.geminiHome)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -271,6 +274,20 @@ func (p *Provider) Models(ctx context.Context, cwd string) ([]provider.Model, er
 		return nil, errors.New("Antigravity ACP did not provide model choices")
 	}
 	return models, nil
+}
+
+// WithGeminiHome overrides an inherited profile only when a named account has its own directory.
+func WithGeminiHome(environment []string, directory string) []string {
+	if directory == "" {
+		return environment
+	}
+	result := make([]string, 0, len(environment)+1)
+	for _, value := range environment {
+		if !strings.HasPrefix(value, "GEMINI_HOME=") {
+			result = append(result, value)
+		}
+	}
+	return append(result, "GEMINI_HOME="+directory)
 }
 
 func modelOptions(options []acp.SessionConfigOption) []provider.Model {

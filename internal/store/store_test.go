@@ -243,6 +243,49 @@ func TestSwitchProviderClearsThatProvidersNativeCursor(t *testing.T) {
 	}
 }
 
+func TestSwitchAntigravityAccountStoresSelectionAndPreservesAccountCursors(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	accountID := "8f028003e37a44d6b43b10319ea37f16"
+	if err := s.SetState(ctx, "provider_cursor_antigravity_"+accountID, "old-account-session"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetState(ctx, "provider_cursor_antigravity_other", "other-account-session"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SwitchAntigravityAccount(ctx, accountID); err != nil {
+		t.Fatal(err)
+	}
+	var selected, selectedAccount, cursor string
+	found, err := s.GetState(ctx, "selected_provider", &selected)
+	if err != nil || !found || selected != "antigravity" {
+		t.Fatalf("provider selection = %q, %v, %v", selected, found, err)
+	}
+	found, err = s.GetState(ctx, "selected_antigravity_account", &selectedAccount)
+	if err != nil || !found || selectedAccount != accountID {
+		t.Fatalf("Antigravity account selection = %q, %v, %v", selectedAccount, found, err)
+	}
+	found, err = s.GetState(ctx, "provider_cursor_antigravity_"+accountID, &cursor)
+	if err != nil || !found || cursor != "old-account-session" {
+		t.Fatalf("selected account cursor changed: %q, %v, %v", cursor, found, err)
+	}
+	found, err = s.GetState(ctx, "provider_cursor_antigravity_other", &cursor)
+	if err != nil || !found || cursor != "other-account-session" {
+		t.Fatalf("other account cursor changed: %q, %v, %v", cursor, found, err)
+	}
+	if err := s.ClearProviderSelection(ctx); err != nil {
+		t.Fatal(err)
+	}
+	found, err = s.GetState(ctx, "selected_antigravity_account", &selectedAccount)
+	if err != nil || found {
+		t.Fatalf("Antigravity account selection remained after resetting provider defaults: %q, %v, %v", selectedAccount, found, err)
+	}
+}
+
 func TestClearConversationCancelsQueuedJobsAndRemovesTranscript(t *testing.T) {
 	s, err := Open(t.TempDir())
 	if err != nil {

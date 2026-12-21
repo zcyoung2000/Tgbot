@@ -47,6 +47,13 @@ func main() {
 		return
 	}
 	if len(os.Args) > 1 && len(os.Args[1]) > 0 && os.Args[1][0] != '-' {
+		if os.Args[1] == "agy" {
+			if err := antigravityCommand(os.Args[2:]); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			return
+		}
 		if os.Args[1] == "update" && len(os.Args) == 2 {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 			defer cancel()
@@ -63,7 +70,7 @@ func main() {
 		return
 	}
 	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "tgbot login | owned | manager | list | show | create | update [--bot ID] | refresh | delete\nBare update downloads the latest Linux systemd release.\nService flags:")
+		fmt.Fprintln(os.Stderr, "tgbot login | owned | manager | list | show | create | update [--bot ID] | refresh | delete | agy\nBare update downloads the latest Linux systemd release.\nService flags:")
 		flag.PrintDefaults()
 	}
 	configPath := flag.String("config", "config/bots.json", "path to bot configuration")

@@ -501,8 +501,31 @@ func (s *Store) SwitchProvider(ctx context.Context, name string) error {
 	return tx.Commit()
 }
 
+func (s *Store) SwitchAntigravityAccount(ctx context.Context, accountID string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	providerData, err := json.Marshal("antigravity")
+	if err != nil {
+		return err
+	}
+	accountData, err := json.Marshal(accountID)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "INSERT INTO state(key,value) VALUES('selected_provider',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", string(providerData)); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "INSERT INTO state(key,value) VALUES('selected_antigravity_account',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", string(accountData)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func (s *Store) ClearProviderSelection(ctx context.Context) error {
-	_, err := s.db.ExecContext(ctx, "DELETE FROM state WHERE key IN ('selected_provider','selected_model') OR key LIKE 'selected_model_%' OR key LIKE 'provider_cursor_%'")
+	_, err := s.db.ExecContext(ctx, "DELETE FROM state WHERE key IN ('selected_provider','selected_model','selected_antigravity_account') OR key LIKE 'selected_model_%' OR key LIKE 'provider_cursor_%'")
 	return err
 }
 

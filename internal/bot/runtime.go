@@ -43,6 +43,7 @@ type Runtime struct {
 	skillStore     *skill.Store
 	queue          chan store.Job
 	provider       provider.Provider
+	providerKey    string
 	providerMu     sync.Mutex
 	controlMu      sync.Mutex
 	control        controlMenuState
@@ -105,6 +106,11 @@ func NewRuntime(cfg config.BotConfig, dataRoot, configPath string) (*Runtime, er
 	if err != nil {
 		return nil, err
 	}
+	serviceDataDir, err := filepath.Abs(dataRoot)
+	if err != nil {
+		_ = s.Close()
+		return nil, err
+	}
 	selected := cfg.Provider
 	var persisted string
 	if found, stateErr := s.GetState(context.Background(), "selected_provider", &persisted); stateErr != nil {
@@ -113,13 +119,22 @@ func NewRuntime(cfg config.BotConfig, dataRoot, configPath string) (*Runtime, er
 	} else if found && persisted != "" {
 		selected = persisted
 	}
-	providerInstance, err := newProvider(selected, root)
+	agyAccountID := ""
+	if selected == "antigravity" {
+		agyAccountID = selectedAntigravityAccount(context.Background(), s)
+	}
+	providerInstance, err := newProviderForAccount(selected, root, serviceDataDir, agyAccountID)
+	if err != nil {
+		_ = s.Close()
+		return nil, err
+	}
+	agyHome, err := antigravity.ProfileDirectory(serviceDataDir, agyAccountID)
 	if err != nil {
 		_ = s.Close()
 		return nil, err
 	}
 	selectedModel := ""
-	modelFound, stateErr := s.GetState(context.Background(), "selected_model_"+selected, &selectedModel)
+	modelFound, stateErr := s.GetState(context.Background(), modelStateKey(selected, agyAccountID), &selectedModel)
 	if stateErr != nil {
 		_ = s.Close()
 		return nil, stateErr
@@ -127,16 +142,11 @@ func NewRuntime(cfg config.BotConfig, dataRoot, configPath string) (*Runtime, er
 	if !modelFound && selected == cfg.Provider {
 		selectedModel = cfg.Model
 	}
-	if err := checkProviderAuthentication(selected, selectedModel); err != nil {
+	if err := checkProviderAuthentication(selected, selectedModel, agyHome); err != nil {
 		_ = s.Close()
 		return nil, err
 	}
-	serviceDataDir, err := filepath.Abs(dataRoot)
-	if err != nil {
-		_ = s.Close()
-		return nil, err
-	}
-	r := &Runtime{config: cfg, dataDir: root, serviceDataDir: serviceDataDir, configPath: configPath, toolPath: toolPath, skillStore: skillStore, queue: make(chan store.Job, 128), provider: providerInstance, store: s}
+	r := &Runtime{config: cfg, dataDir: root, serviceDataDir: serviceDataDir, configPath: configPath, toolPath: toolPath, skillStore: skillStore, queue: make(chan store.Job, 128), provider: providerInstance, providerKey: runtimeProviderKey(selected, agyAccountID), store: s}
 	telegram, err := tg.New(cfg.Token(), tg.WithSkipGetMe(), tg.WithHTTPClient(time.Minute, &http.Client{Timeout: telegramDeliveryTimeout}), tg.WithWorkers(1), tg.WithDefaultHandler(r.handleUpdate), tg.WithErrorsHandler(func(err error) {
 		slog.Error("Telegram client error", "bot", cfg.ID, "error", r.redact(err.Error()))
 	}))
@@ -221,6 +231,10 @@ func (r *Runtime) Close() {
 }
 
 func newProvider(name, dataDir string) (provider.Provider, error) {
+	return newProviderForAccount(name, dataDir, dataDir, "")
+}
+
+func newProviderForAccount(name, botDataDir, serviceDataDir, agyAccountID string) (provider.Provider, error) {
 	name = provider.CanonicalName(name)
 	command := map[string]string{"codex": "codex", "claude": "claude", "pi": "pi", "antigravity": "agy"}[name]
 	if command == "" {
@@ -235,14 +249,18 @@ func newProvider(name, dataDir string) (provider.Provider, error) {
 	case "claude":
 		return claude.New(), nil
 	case "pi":
-		return pi.New(dataDir), nil
+		return pi.New(botDataDir), nil
 	case "antigravity":
-		return antigravity.New(), nil
+		profile, err := antigravity.ProfileDirectory(serviceDataDir, agyAccountID)
+		if err != nil {
+			return nil, err
+		}
+		return antigravity.New(profile), nil
 	}
 	panic("validated provider missing factory")
 }
 
-func checkProviderAuthentication(name, model string) error {
+func checkProviderAuthentication(name, model string, geminiHome ...string) error {
 	var args []string
 	name = provider.CanonicalName(name)
 	command := name
@@ -265,6 +283,9 @@ func checkProviderAuthentication(name, model string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	commandContext := exec.CommandContext(ctx, command, args...)
+	if name == "antigravity" && len(geminiHome) > 0 && geminiHome[0] != "" {
+		commandContext.Env = antigravity.WithGeminiHome(os.Environ(), geminiHome[0])
+	}
 	output, err := commandContext.Output()
 	if err != nil {
 		if ctx.Err() != nil {
@@ -272,6 +293,9 @@ func checkProviderAuthentication(name, model string) error {
 		}
 		if name == "pi" && model == "" {
 			return nil
+		}
+		if name == "antigravity" {
+			return errors.New("the selected Antigravity profile is not signed in")
 		}
 		return fmt.Errorf("%s is not authenticated. Complete its login for the Tgbot service account", name)
 	}
@@ -390,7 +414,7 @@ func (r *Runtime) handleUpdate(ctx context.Context, _ *tg.Bot, update *models.Up
 		switch strings.Fields(text)[0] {
 		case "/start", "/help":
 			selected, model := r.selection(ctx)
-			text := fmt.Sprintf("Ready. Provider: %s\nModel: %s\nSend a task, or use the buttons below to change them.", displayProviderName(selected), modelLabel(model))
+			text := fmt.Sprintf("Ready. Provider: %s\nModel: %s\nSend a task, or use the buttons below to change them.", r.providerDisplayName(ctx, selected), modelLabel(model))
 			_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: m.Chat.ID, Text: text, ReplyMarkup: r.mainKeyboard(ctx)})
 			return
 		case "/menu":
@@ -398,7 +422,7 @@ func (r *Runtime) handleUpdate(ctx context.Context, _ *tg.Bot, update *models.Up
 			return
 		case "/status":
 			selected, model := r.selection(ctx)
-			_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: m.Chat.ID, Text: fmt.Sprintf("Bot: %s\nProvider: %s\nModel: %s\nWorkspace: %s", r.config.Name, displayProviderName(selected), modelLabel(model), r.config.Workspace), ReplyMarkup: r.mainKeyboard(ctx)})
+			_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: m.Chat.ID, Text: fmt.Sprintf("Bot: %s\nProvider: %s\nModel: %s\nWorkspace: %s", r.config.Name, r.providerDisplayName(ctx, selected), modelLabel(model), r.config.Workspace), ReplyMarkup: r.mainKeyboard(ctx)})
 			return
 		case "/stop":
 			r.activeMu.Lock()
@@ -422,35 +446,28 @@ func (r *Runtime) handleUpdate(ctx context.Context, _ *tg.Bot, update *models.Up
 				_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: m.Chat.ID, Text: "Unsupported provider. Use /provider to view installed providers.", ReplyMarkup: r.mainKeyboard(ctx)})
 				return
 			}
-			if _, err := newProvider(targetProvider, r.dataDir); err != nil {
-				_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: m.Chat.ID, Text: "Provider unavailable: " + err.Error()})
-				return
-			}
-			targetModel, err := r.modelForProvider(ctx, targetProvider)
-			if err != nil {
-				_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: m.Chat.ID, Text: "Could not load provider model selection."})
-				return
-			}
-			if err := checkProviderAuthentication(targetProvider, targetModel); err != nil {
-				_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: m.Chat.ID, Text: "Provider authentication check failed: " + r.redact(err.Error())})
-				return
-			}
-			current, _ := r.selection(ctx)
-			if current == targetProvider {
-				_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: m.Chat.ID, Text: "Provider is already " + displayProviderName(current) + ".", ReplyMarkup: r.mainKeyboard(ctx)})
-				return
-			}
-			if targetProvider == "pi" {
-				if err := os.Remove(filepath.Join(r.dataDir, "sessions", "pi.jsonl")); err != nil && !os.IsNotExist(err) {
-					_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: m.Chat.ID, Text: "Could not start a fresh Pi session: " + err.Error()})
-					return
+			agyAccountID := ""
+			if targetProvider == "antigravity" {
+				if len(fields) > 2 {
+					account, err := antigravity.FindAccount(r.serviceDataDir, strings.Join(fields[2:], " "))
+					if err != nil {
+						r.sendProviderError(ctx, m.Chat.ID, err.Error())
+						return
+					}
+					agyAccountID = account.ID
+				} else {
+					accounts, err := antigravity.Accounts(r.serviceDataDir)
+					if err != nil {
+						r.sendProviderError(ctx, m.Chat.ID, "Could not load Antigravity accounts: "+err.Error())
+						return
+					}
+					if len(accounts) > 1 {
+						r.showProviderMenu(ctx, m.Chat.ID)
+						return
+					}
 				}
 			}
-			if err := r.store.SwitchProvider(ctx, targetProvider); err != nil {
-				_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: m.Chat.ID, Text: "Could not save provider selection."})
-				return
-			}
-			_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: m.Chat.ID, Text: "Provider switched to " + displayProviderName(targetProvider) + ". The next turn will use the saved conversation history.", ReplyMarkup: r.mainKeyboard(ctx)})
+			r.applyMenuProvider(ctx, m.Chat.ID, targetProvider, agyAccountID)
 			return
 		case "/model":
 			fields := strings.Fields(text)
@@ -459,15 +476,19 @@ func (r *Runtime) handleUpdate(ctx context.Context, _ *tg.Bot, update *models.Up
 				return
 			}
 			selected, _ := r.selection(ctx)
+			accountID := ""
+			if selected == "antigravity" {
+				accountID = selectedAntigravityAccount(ctx, r.store)
+			}
 			if len(fields) == 2 && fields[1] == "default" {
-				if err := r.store.DeleteState(ctx, "selected_model_"+selected); err != nil {
+				if err := r.store.DeleteState(ctx, modelStateKey(selected, accountID)); err != nil {
 					_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: m.Chat.ID, Text: "Could not reset model selection."})
 					return
 				}
 				_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: m.Chat.ID, Text: "Using the provider's default model.", ReplyMarkup: r.mainKeyboard(ctx)})
 				return
 			}
-			if err := r.store.SetState(ctx, "selected_model_"+selected, strings.Join(fields[1:], " ")); err != nil {
+			if err := r.store.SetState(ctx, modelStateKey(selected, accountID), strings.Join(fields[1:], " ")); err != nil {
 				_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: m.Chat.ID, Text: "Could not save model selection."})
 				return
 			}
@@ -550,8 +571,12 @@ func (r *Runtime) processQueue(ctx context.Context) {
 			r.activeMu.Unlock()
 			r.laneMu.Unlock()
 			selected, model := r.selection(ctx)
+			agyAccountID := ""
+			if selected == "antigravity" {
+				agyAccountID = selectedAntigravityAccount(ctx, r.store)
+			}
 			slog.Info("turn started", "bot", r.config.ID, "job", job.ID, "update", job.UpdateID, "provider", selected)
-			if err := r.ensureProvider(selected); err != nil {
+			if err := r.ensureProvider(selected, agyAccountID); err != nil {
 				safeError := r.redact(err.Error())
 				slog.Error("select provider", "bot", r.config.ID, "error", safeError)
 				turnCancel()
@@ -575,7 +600,7 @@ func (r *Runtime) processQueue(ctx context.Context) {
 			} else {
 				slog.Warn("send progress message", "bot", r.config.ID, "job", job.ID, "error", r.redact(progressErr.Error()))
 			}
-			answer, cursor, usage, turnErr := r.handleMessage(turnCtx, job, selected, model, func(event provider.Event) {
+			answer, cursor, usage, turnErr := r.handleMessage(turnCtx, job, selected, model, agyAccountID, func(event provider.Event) {
 				if event.Kind == "tool" {
 					progressState.steps.Add(1)
 				}
@@ -601,7 +626,7 @@ func (r *Runtime) processQueue(ctx context.Context) {
 			}
 			cursorKey := ""
 			if turnErr == nil && turnCtx.Err() == nil {
-				cursorKey = "provider_cursor_" + selected
+				cursorKey = providerCursorKey(selected, agyAccountID)
 			}
 			turnCancel()
 			r.finishJob(ctx, job, answer, files, usage, status, failure, cursorKey, cursor)
@@ -610,7 +635,7 @@ func (r *Runtime) processQueue(ctx context.Context) {
 	}
 }
 
-func (r *Runtime) handleMessage(ctx context.Context, item store.Job, selected, model string, onEvent func(provider.Event)) (string, json.RawMessage, *provider.Usage, error) {
+func (r *Runtime) handleMessage(ctx context.Context, item store.Job, selected, model, agyAccountID string, onEvent func(provider.Event)) (string, json.RawMessage, *provider.Usage, error) {
 	startedAt := time.Now()
 	summary, history, err := r.store.ContextBeforeUpdate(ctx, item.UpdateID, 20)
 	if err != nil {
@@ -630,7 +655,7 @@ func (r *Runtime) handleMessage(ctx context.Context, item store.Job, selected, m
 	boundedMemory := truncateText(string(memory), 6000)
 	boundedHistory := truncateText(contextText.String(), 18000)
 	var cursor json.RawMessage
-	_, err = r.store.GetState(ctx, "provider_cursor_"+selected, &cursor)
+	_, err = r.store.GetState(ctx, providerCursorKey(selected, agyAccountID), &cursor)
 	if err != nil {
 		return "", nil, nil, fmt.Errorf("read provider cursor: %w", err)
 	}
@@ -690,15 +715,16 @@ func (r *Runtime) handleMessage(ctx context.Context, item store.Job, selected, m
 		mcpServers = append(mcpServers, provider.MCPServer{Name: item.Name, Command: item.Command, Args: item.Args, Env: item.Env})
 	}
 	if selected == "antigravity" {
+		mcpStateKey := antigravityMCPConfigKey(agyAccountID)
 		var previousMCPHash string
-		found, stateErr := r.store.GetState(ctx, "mcp_config_hash_antigravity", &previousMCPHash)
+		found, stateErr := r.store.GetState(ctx, mcpStateKey, &previousMCPHash)
 		if stateErr != nil {
 			return "", nil, nil, stateErr
 		}
 		if (found && previousMCPHash != mcpConfigHash) || (!found && len(mcpServers) > 0) {
 			cursor = nil
 		}
-		if err := r.store.SetState(ctx, "mcp_config_hash_antigravity", mcpConfigHash); err != nil {
+		if err := r.store.SetState(ctx, mcpStateKey, mcpConfigHash); err != nil {
 			return "", nil, nil, err
 		}
 	}
@@ -886,13 +912,21 @@ func truncateText(value string, runeLimit int) string {
 func (r *Runtime) selection(ctx context.Context) (string, string) {
 	providerName := r.config.Provider
 	_, _ = r.store.GetState(ctx, "selected_provider", &providerName)
-	model, _ := r.modelForProvider(ctx, providerName)
+	agyAccountID := ""
+	if providerName == "antigravity" {
+		agyAccountID = selectedAntigravityAccount(ctx, r.store)
+	}
+	model, _ := r.modelForProvider(ctx, providerName, agyAccountID)
 	return providerName, model
 }
 
-func (r *Runtime) modelForProvider(ctx context.Context, providerName string) (string, error) {
+func (r *Runtime) modelForProvider(ctx context.Context, providerName string, accountIDs ...string) (string, error) {
 	model := ""
-	found, err := r.store.GetState(ctx, "selected_model_"+providerName, &model)
+	accountID := ""
+	if len(accountIDs) > 0 {
+		accountID = accountIDs[0]
+	}
+	found, err := r.store.GetState(ctx, modelStateKey(providerName, accountID), &model)
 	if err != nil {
 		return "", err
 	}
@@ -912,19 +946,59 @@ func (r *Runtime) redact(value string) string {
 	return value
 }
 
-func (r *Runtime) ensureProvider(name string) error {
+func (r *Runtime) ensureProvider(name, agyAccountID string) error {
 	r.providerMu.Lock()
 	defer r.providerMu.Unlock()
-	if r.provider.Name() == name {
+	key := runtimeProviderKey(name, agyAccountID)
+	if r.providerKey == key {
 		return nil
 	}
-	next, err := newProvider(name, r.dataDir)
+	if r.providerKey == "" && r.provider.Name() == name {
+		r.providerKey = key
+		return nil
+	}
+	next, err := newProviderForAccount(name, r.dataDir, r.serviceDataDir, agyAccountID)
 	if err != nil {
 		return err
 	}
 	_ = r.provider.Stop()
 	r.provider = next
+	r.providerKey = key
 	return nil
+}
+
+func selectedAntigravityAccount(ctx context.Context, persistence *store.Store) string {
+	var accountID string
+	_, _ = persistence.GetState(ctx, "selected_antigravity_account", &accountID)
+	return accountID
+}
+
+func runtimeProviderKey(name, accountID string) string {
+	if name == "antigravity" && accountID != "" {
+		return name + ":" + accountID
+	}
+	return name
+}
+
+func providerCursorKey(name, accountID string) string {
+	if name == "antigravity" && accountID != "" {
+		return "provider_cursor_antigravity_" + accountID
+	}
+	return "provider_cursor_" + name
+}
+
+func modelStateKey(name, accountID string) string {
+	if name == "antigravity" && accountID != "" {
+		return "selected_model_antigravity_" + accountID
+	}
+	return "selected_model_" + name
+}
+
+func antigravityMCPConfigKey(accountID string) string {
+	if accountID == "" {
+		return "mcp_config_hash_antigravity"
+	}
+	return "mcp_config_hash_antigravity_" + accountID
 }
 
 func (r *Runtime) clearActive(jobID int64) {

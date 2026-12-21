@@ -28,7 +28,7 @@ func TestTurnFallsBackToFreshSessionWhenResumeIsRejected(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	result, err := New().Turn(context.Background(), provider.TurnInput{
+	result, err := New("").Turn(context.Background(), provider.TurnInput{
 		Prompt:  "continue",
 		History: "Earlier user and assistant turns",
 		CWD:     t.TempDir(),
@@ -75,7 +75,7 @@ func TestTurnSetsRequestedModelThroughACP(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	result, err := New().Turn(context.Background(), provider.TurnInput{
+	result, err := New("").Turn(context.Background(), provider.TurnInput{
 		Prompt: "continue",
 		CWD:    t.TempDir(),
 		Model:  "gemini-4-carbon",
@@ -102,7 +102,7 @@ func TestModelsReadsACPModelConfiguration(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	models, err := New().Models(context.Background(), t.TempDir())
+	models, err := New("").Models(context.Background(), t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,7 +117,7 @@ func TestLiveAuthenticatedTurn(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	result, err := New().Turn(ctx, provider.TurnInput{Prompt: "Reply with the single word READY. Do not use tools or modify files.", CWD: t.TempDir(), Model: os.Getenv("TGBOT_LIVE_AGY_MODEL")}, nil)
+	result, err := New("").Turn(ctx, provider.TurnInput{Prompt: "Reply with the single word READY. Do not use tools or modify files.", CWD: t.TempDir(), Model: os.Getenv("TGBOT_LIVE_AGY_MODEL")}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +132,7 @@ func TestLiveModelCatalog(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	models, err := New().Models(ctx, t.TempDir())
+	models, err := New("").Models(ctx, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}

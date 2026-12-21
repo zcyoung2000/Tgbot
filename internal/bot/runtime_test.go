@@ -504,6 +504,69 @@ func TestConfiguredModelDoesNotCarryAcrossProviderSwitch(t *testing.T) {
 	}
 }
 
+func TestAntigravityAccountSelectionKeepsModelsSeparate(t *testing.T) {
+	persistence, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer persistence.Close()
+	ctx := context.Background()
+	accountID := "9e1c31aedc7444b4a98f15236f90c736"
+	if err := persistence.SwitchAntigravityAccount(ctx, accountID); err != nil {
+		t.Fatal(err)
+	}
+	if err := persistence.SetState(ctx, "selected_model_antigravity", "default-account-model"); err != nil {
+		t.Fatal(err)
+	}
+	if err := persistence.SetState(ctx, modelStateKey("antigravity", accountID), "work-account-model"); err != nil {
+		t.Fatal(err)
+	}
+	runtime := &Runtime{config: config.BotConfig{Provider: "antigravity"}, store: persistence}
+	providerName, model := runtime.selection(ctx)
+	if providerName != "antigravity" || model != "work-account-model" {
+		t.Fatalf("work account selection = %q, %q", providerName, model)
+	}
+	if err := persistence.SwitchAntigravityAccount(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	providerName, model = runtime.selection(ctx)
+	if providerName != "antigravity" || model != "default-account-model" {
+		t.Fatalf("default account selection = %q, %q", providerName, model)
+	}
+}
+
+func TestAntigravityMCPConfigStateIsIsolatedByAccount(t *testing.T) {
+	first := antigravityMCPConfigKey("first-account")
+	second := antigravityMCPConfigKey("second-account")
+	defaultAccount := antigravityMCPConfigKey("")
+	if first == second || first == defaultAccount || second == defaultAccount {
+		t.Fatalf("Antigravity MCP state keys are not isolated: %q, %q, %q", first, second, defaultAccount)
+	}
+}
+
+func TestAntigravityAuthenticationUsesSelectedGeminiHome(t *testing.T) {
+	binDir := t.TempDir()
+	resultPath := filepath.Join(t.TempDir(), "result")
+	cli := filepath.Join(binDir, "agy")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$GEMINI_HOME|$*\" > \"$TGBOT_AUTH_RESULT_PATH\"\n"
+	if err := os.WriteFile(cli, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("GEMINI_HOME", "/wrong/account")
+	t.Setenv("TGBOT_AUTH_RESULT_PATH", resultPath)
+	if err := checkProviderAuthentication("agy", "", "/profiles/work"); err != nil {
+		t.Fatal(err)
+	}
+	result, err := os.ReadFile(resultPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := string(result), "/profiles/work|login --status\n"; got != want {
+		t.Fatalf("Antigravity authentication command = %q, want %q", got, want)
+	}
+}
+
 func TestProviderSwitchChecksTargetProvidersOwnModel(t *testing.T) {
 	persistence, err := store.Open(t.TempDir())
 	if err != nil {

@@ -12,6 +12,7 @@ Installation and service setup are documented in [INSTALL.md](INSTALL.md).
 - Durable FIFO jobs keyed by Telegram update ID. Queued work survives restarts. A turn interrupted during execution is recorded and is never replayed automatically.
 - SQLite transcript, provider cursors, a persisted reply/file outbox with reported token/cost usage, bounded conversation history, and a durable extractive summary of older messages.
 - Codex CLI, Claude Code CLI, Pi RPC, and Antigravity ACP provider adapters. /provider accepts codex, claude, pi, and agy while retaining bounded application-level history. A clearly rejected native session falls back to a fresh session seeded from that history. Native vendor sessions remain provider-specific.
+- Multiple Antigravity Google accounts. Each named account has its own private GEMINI_HOME and Google sign-in. A Bot selects an account from its Provider menu, with model and ACP session state isolated per account. The CLI default account continues to use the service account's existing agy login.
 - Telegram document and photo downloads into the bot's private uploads directory. During a task, the Agent can call the tgbot-send <workspace-relative-path> terminal tool to send a workspace file directly to the owner.
 - A unified, Bot-private Skill library shared across Codex, Claude Code, Pi, and Antigravity. Tgbot links each Bot's Skills into the active workspace's native Skill directories and exposes CRUD through `tgbot-skill`.
 - Markdown links to local files are shown as their labels, followed by up to 10 distinct files attached as Telegram rich-message document blocks. Each Bot uploads its own private copy to the conversation. If a reply references more than 10 files, Tgbot attaches the first 10 and notes that the rest were omitted.
@@ -45,6 +46,7 @@ The GitHub Actions workflow builds Linux and macOS binaries for amd64 and arm64 
 - /stop cancels the active provider turn and records it as cancelled.
 - /start opens a persistent Telegram button menu. Its Provider button lists adapters whose CLI is installed for the running service, and its Model button queries the selected adapter's current catalog with pagination. The menu also shows the active provider and model.
 - /provider opens the provider selector. /provider <name> still selects a provider directly. The selector only lists installed provider CLIs.
+- The Provider selector lists each configured Antigravity account separately as agy · <account name>. /provider agy <account name> selects one directly. Account selection, model override, and native ACP cursor are stored per Bot.
 - /model opens the model selector. /model <name> still selects a model directly, and /model default clears that provider's override. Model selections remain separate per provider. Codex and Pi models come from their CLI catalogs, and agy models come from ACP session configuration. Claude Code has no model-list command, so Tgbot reads its configured availableModels/model settings and accepts a model ID entered by the owner when no list is configured.
 - /clear cancels the active turn and queued turns, then clears the transcript, conversation summary, and provider sessions while retaining workspace files and MEMORY.md. /reset also restores MEMORY.md to its initial template. Neither command deletes project files.
 - /memory shows the memory file path. /memory add <text> appends a durable fact or preference.
@@ -88,6 +90,14 @@ The control socket uses mode 0600. It is stored under dataDir when the path fits
     tgbot --config "$HOME/.local/share/tgbot/bots.json" --control restart --bot project-dev
     tgbot --config "$HOME/.local/share/tgbot/bots.json" --control reload
 
+Add and sign in to independent Antigravity accounts with the agy CLI installed for the service account:
+
+    tgbot agy --config "$HOME/.local/share/tgbot/bots.json" add work
+    tgbot agy --config "$HOME/.local/share/tgbot/bots.json" list
+    tgbot agy --config "$HOME/.local/share/tgbot/bots.json" login work
+
+The add command starts Google's official agy login --no-browser flow. Tgbot passes a separate GEMINI_HOME for the named account and leaves Google's credential files under that private account directory. Complete sign-in in the terminal, then choose agy · work in that Bot's Telegram Provider menu. Named accounts are shared by the Tgbot installation, while each Bot stores its own selected account, model, and ACP session. Use CLI default to use the account already configured for agy in the service environment.
+
 ## Separate production and test instances on macOS
 
 Install the production and test instances under separate directories in `~/Library/Application Support/Tgbot`. Each instance has its own binary, `bots.json`, `dataDir`, credential vault, bot workspaces, logs, CLI wrapper, and LaunchAgent. The test instance also runs with a dedicated `HOME`, which gives it a separate Tgbot master key, macOS user cache, and CLI configuration for providers other than Codex. Codex is configured to use the existing local `~/.codex` login. Keep the test and production Telegram Bot usernames and workspaces distinct.
@@ -111,6 +121,14 @@ The CLI wrappers are `~/bin/tgbot-production` and `~/bin/tgbot-test`. The test w
     tgbot-test login --app-file "/path/to/Telegram API.md"
     tgbot-test manager
     tgbot-test create --name "Test assistant" --username my_test_assistant_bot --provider codex
+
+The macOS profile wrappers inject their own configuration path, so add Antigravity accounts without a --config option:
+
+    tgbot-production agy add work
+    tgbot-test agy add test-google
+    tgbot-production agy list
+
+Each profile keeps its Antigravity sign-ins in its own Tgbot data directory. After signing in through the terminal prompt, select the named account from the Bot's Provider menu in the matching profile.
 
 Separate LaunchAgent definitions are installed at `~/Library/LaunchAgents/com.tgbot.production.plist` and `com.tgbot.test.plist`. Both services can run with zero configured Bots because they start with `--allow-empty`, so the CLI can create the first Bot and reload the running instance automatically. Start either instance manually with `launchctl bootstrap gui/$(id -u) <plist-path>` and stop it with `launchctl bootout gui/$(id -u)/<label>`. Use `launchctl kickstart -k gui/$(id -u)/<label>` to restart it. The labels are `com.tgbot.production` and `com.tgbot.test`.
 
