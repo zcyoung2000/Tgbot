@@ -100,9 +100,9 @@ The add command starts Google's official agy login --no-browser flow. Tgbot pass
 
 ## Separate production and test instances on macOS
 
-Install the production and test instances under separate directories in `~/Library/Application Support/Tgbot`. Each instance has its own binary, `bots.json`, `dataDir`, credential vault, bot workspaces, logs, CLI wrapper, and LaunchAgent. The test instance also runs with a dedicated `HOME`, which gives it a separate Tgbot master key, macOS user cache, and CLI configuration for providers other than Codex. Codex is configured to use the existing local `~/.codex` login. Keep the test and production Telegram Bot usernames and workspaces distinct.
+Install the production and test instances under separate directories in `~/Library/Application Support/Tgbot`. Each instance has its own binary, `bots.json`, `dataDir`, credential vault, bot workspaces, logs, CLI wrapper, and LaunchAgent. The test instance also runs with a dedicated `HOME`, which gives it a separate Tgbot master key, macOS user cache, and CLI configuration for providers other than Codex and Pi. Codex and Pi are configured to use the existing local `~/.codex` and `~/.pi/agent` logins. Keep the test and production Telegram Bot usernames and workspaces distinct.
 
-The production instance uses the normal macOS account and its existing provider CLI logins. The test instance uses `~/Library/Application Support/Tgbot/test-home` for its isolated Tgbot environment, while Codex uses the existing `~/.codex` login through `CODEX_HOME`. This lets a test Bot use the local Codex CLI without another OAuth login. Codex authentication and usage belong to the same local account in both profiles. The test instance still requires its own Telegram account login and Manager Bot setup. A test Bot created or deleted under the test profile does not change the production registry.
+The production instance uses the normal macOS account and its existing provider CLI logins. The test instance uses `~/Library/Application Support/Tgbot/test-home` for its isolated Tgbot environment, while Codex and Pi use the existing local `~/.codex` and `~/.pi/agent` logins. This lets a test Bot use the local Codex and Pi CLIs without another OAuth login. Codex and Pi authentication belong to the same local account in both profiles. The test instance still requires its own Telegram account login and Manager Bot setup. A test Bot created or deleted under the test profile does not change the production registry.
 
 Build and install both binaries from the repository root. The installer builds the CGO-free Darwin binary, creates the isolated profile directories, installs the CLI wrapper and LaunchAgent, and reloads that profile's service:
 
@@ -114,7 +114,7 @@ Use absolute paths in each instance's `bots.json` and keep the data directories 
     production dataDir: ~/Library/Application Support/Tgbot/production/data
     test dataDir:       ~/Library/Application Support/Tgbot/test/data
 
-The CLI wrappers are `~/bin/tgbot-production` and `~/bin/tgbot-test`. The test wrapper sets its isolated `HOME` before running the test binary and points Codex at the existing local `~/.codex` directory. Other provider CLI configuration directories remain isolated under the test HOME. For example:
+The CLI wrappers are `~/bin/tgbot-production` and `~/bin/tgbot-test`. The test wrapper sets its isolated `HOME` before running the test binary and points Codex and Pi at the existing local provider directories. Other provider CLI configuration directories remain isolated under the test HOME. For example:
 
     tgbot-production list
     tgbot-test list
@@ -132,7 +132,7 @@ Each profile keeps its Antigravity sign-ins in its own Tgbot data directory. Aft
 
 Separate LaunchAgent definitions are installed at `~/Library/LaunchAgents/com.tgbot.production.plist` and `com.tgbot.test.plist`. Both services can run with zero configured Bots because they start with `--allow-empty`, so the CLI can create the first Bot and reload the running instance automatically. Start either instance manually with `launchctl bootstrap gui/$(id -u) <plist-path>` and stop it with `launchctl bootout gui/$(id -u)/<label>`. Use `launchctl kickstart -k gui/$(id -u)/<label>` to restart it. The labels are `com.tgbot.production` and `com.tgbot.test`.
 
-The macOS installer should preserve the current Telegram account session and Manager Bot credential only in the production vault. Never copy the production `dataDir`, Tgbot credential files, or master key into the test profile. Set up the test Telegram account session and Manager Bot independently. Codex is the exception for provider CLI configuration because the test wrapper explicitly uses the existing `~/.codex` login.
+The macOS installer should preserve the current Telegram account session and Manager Bot credential only in the production vault. Never copy the production `dataDir`, Tgbot credential files, or master key into the test profile. Set up the test Telegram account session and Manager Bot independently. Codex and Pi are the exceptions for provider CLI configuration because the test wrapper explicitly uses the existing local logins.
 
 Configuration reload adds and removes bots and restarts profiles whose settings changed. Provider/model default changes clear persisted selection overrides and native provider sessions. Workspace changes clear native provider sessions. Changing dataDir requires restarting the service.
 

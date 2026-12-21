@@ -10,9 +10,20 @@ import (
 	"tgbot/internal/provider"
 )
 
-func (*Provider) Models(ctx context.Context, _ string) ([]provider.Model, error) {
-	output, err := exec.CommandContext(ctx, "pi", "--list-models").Output()
+func (p *Provider) Models(ctx context.Context, _ string) ([]provider.Model, error) {
+	args := []string{"--list-models"}
+	if p.agentDir != "" {
+		args = []string{"--agent-dir", p.agentDir, "--list-models"}
+	}
+	command := exec.CommandContext(ctx, "pi", args...)
+	var stderr strings.Builder
+	command.Stderr = &stderr
+	output, err := command.Output()
 	if err != nil {
+		details := strings.TrimSpace(stderr.String())
+		if details != "" {
+			return nil, fmt.Errorf("list Pi models: %w: %s", err, details)
+		}
 		return nil, fmt.Errorf("list Pi models: %w", err)
 	}
 	var models []provider.Model
@@ -32,6 +43,13 @@ func (*Provider) Models(ctx context.Context, _ string) ([]provider.Model, error)
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, err
+	}
+	if len(models) == 0 {
+		details := strings.TrimSpace(stderr.String())
+		if details != "" {
+			return nil, fmt.Errorf("list Pi models returned no models: %s", details)
+		}
+		return nil, fmt.Errorf("list Pi models returned no models")
 	}
 	return models, nil
 }

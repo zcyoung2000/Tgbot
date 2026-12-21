@@ -148,6 +148,14 @@ func TestRenderTelegramMarkdown(t *testing.T) {
 	if want := "Before\n\n────────\n\nAfter"; rule != want {
 		t.Fatalf("horizontal rule rendering = %q, want %q", rule, want)
 	}
+	bulletText := "当前检查结果：\n\n\n\n• 第一项\n\n\n• 第二项\n\n\n\n结论段落。"
+	bullet, ok := renderTelegramMarkdown(bulletText)
+	if !ok {
+		t.Fatal("literal bullet conversion failed")
+	}
+	if want := "当前检查结果：\n\n• 第一项\n• 第二项\n\n结论段落。"; bullet != want {
+		t.Fatalf("literal bullet spacing = %q, want %q", bullet, want)
+	}
 	codeInput := string([]byte{96, 96, 96}) + "text\nline 1\n\n\nline 4\n" + string([]byte{96, 96, 96})
 	code, ok := renderTelegramMarkdown(codeInput)
 	if !ok {

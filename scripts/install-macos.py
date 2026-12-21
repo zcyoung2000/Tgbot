@@ -121,7 +121,7 @@ def install(profile):
     if testing:
         environment["CODEX_HOME"] = str(home / ".codex")
         environment["CLAUDE_CONFIG_DIR"] = str(profile_home / ".claude")
-        environment["PI_CODING_AGENT_DIR"] = str(profile_home / ".pi/agent")
+        environment["PI_CODING_AGENT_DIR"] = str(home / ".pi/agent")
         environment["TMPDIR"] = str(root / "tmp")
         (root / "tmp").mkdir(mode=0o700, exist_ok=True)
 

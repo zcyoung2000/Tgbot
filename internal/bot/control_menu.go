@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -235,6 +236,12 @@ func (r *Runtime) showModelMenu(ctx context.Context, chatID int64) {
 	if selected == "antigravity" {
 		agyAccountID = selectedAntigravityAccount(ctx, r.store)
 	}
+	if selected == "pi" {
+		if _, err := preparePiAgentDir(r.dataDir, nil); err != nil {
+			r.showCustomModelInput(ctx, chatID, selected, agyAccountID, "Could not prepare the Pi agent profile. Enter a model ID or choose the provider default.")
+			return
+		}
+	}
 	adapter, err := newProviderForAccount(selected, r.dataDir, r.serviceDataDir, agyAccountID)
 	if err != nil {
 		r.showCustomModelInput(ctx, chatID, selected, agyAccountID, "The selected provider is unavailable. Enter a model ID or choose the provider default.")
@@ -249,6 +256,7 @@ func (r *Runtime) showModelMenu(ctx context.Context, chatID int64) {
 	defer cancel()
 	available, err := catalog.Models(lookupCtx, r.config.Workspace)
 	if err != nil {
+		slog.Warn("load provider model catalog", "bot", r.config.ID, "provider", selected, "error", r.redact(err.Error()))
 		r.showCustomModelInput(ctx, chatID, selected, agyAccountID, "Could not load the provider model catalog. Enter a model ID or choose the provider default.")
 		return
 	}

@@ -59,8 +59,42 @@ func renderTelegramMarkdown(text string) (string, bool) {
 	} {
 		formatted = strings.ReplaceAll(formatted, replacement.from, replacement.to)
 	}
+	formatted = normalizeTelegramBlankLines(formatted)
 	formatted = compactTelegramListSpacing(formatted)
 	return strings.TrimSpace(formatted), true
+}
+
+func normalizeTelegramBlankLines(text string) string {
+	lines := strings.Split(text, "\n")
+	normalized := make([]string, 0, len(lines))
+	inPreformatted := false
+	pendingBlankLines := 0
+	flushBlankLines := func() {
+		for count := 0; count < min(pendingBlankLines, 2); count++ {
+			normalized = append(normalized, "")
+		}
+		pendingBlankLines = 0
+	}
+	for _, line := range lines {
+		if inPreformatted {
+			normalized = append(normalized, line)
+			if strings.Contains(line, "</pre>") {
+				inPreformatted = false
+			}
+			continue
+		}
+		if line == "" {
+			pendingBlankLines++
+			continue
+		}
+		flushBlankLines()
+		normalized = append(normalized, line)
+		if strings.Contains(line, "<pre>") && !strings.Contains(line, "</pre>") {
+			inPreformatted = true
+		}
+	}
+	flushBlankLines()
+	return strings.Join(normalized, "\n")
 }
 
 func compactTelegramListSpacing(text string) string {

@@ -20,10 +20,14 @@ type Provider struct {
 	mu          sync.Mutex
 	current     *exec.Cmd
 	sessionFile string
+	agentDir    string
 }
 
 func New(dataDir string) *Provider {
-	return &Provider{sessionFile: filepath.Join(dataDir, "sessions", "pi.jsonl")}
+	return &Provider{
+		sessionFile: filepath.Join(dataDir, "sessions", "pi.jsonl"),
+		agentDir:    filepath.Join(dataDir, "pi-agent"),
+	}
 }
 func (*Provider) Name() string { return "pi" }
 
