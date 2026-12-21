@@ -24,6 +24,8 @@ type client struct {
 	usage       *provider.Usage
 	turns       int
 	toolPending bool
+	toolNames   map[acp.ToolCallId]string
+	toolDone    map[acp.ToolCallId]bool
 }
 
 func (c *client) RequestPermission(_ context.Context, request acp.RequestPermissionRequest) (acp.RequestPermissionResponse, error) {
@@ -41,6 +43,9 @@ func (c *client) RequestPermission(_ context.Context, request acp.RequestPermiss
 }
 
 func (c *client) SessionUpdate(_ context.Context, n acp.SessionNotification) error {
+	if update := n.Update.AgentThoughtChunk; update != nil && update.Content.Text != nil && update.Content.Text.Text != "" && c.events != nil {
+		c.events(provider.Event{Kind: "thinking", Text: update.Content.Text.Text})
+	}
 	if update := n.Update.AgentMessageChunk; update != nil && update.Content.Text != nil {
 		if c.toolPending {
 			c.turns++
@@ -61,12 +66,131 @@ func (c *client) SessionUpdate(_ context.Context, n acp.SessionNotification) err
 		if update.Name != nil {
 			tool = *update.Name
 		}
-		c.events(provider.Event{Kind: "tool", Tool: tool})
+		if tool == "" {
+			tool = string(update.ToolCallId)
+		}
+		if c.toolNames != nil {
+			c.toolNames[update.ToolCallId] = tool
+		}
+		c.events(provider.Event{Kind: "tool", Tool: tool, Input: acpRawJSON(update.RawInput)})
+	}
+	if update := n.Update.ToolCallUpdate; update != nil {
+		tool := c.toolName(update.ToolCallId, update.Title, update.Name)
+		if c.events != nil && c.toolNames != nil && c.toolNames[update.ToolCallId] == "" {
+			c.toolNames[update.ToolCallId] = tool
+			c.events(provider.Event{Kind: "tool", Tool: tool})
+		}
+		if raw, ok := update.RawInput.Value(); ok && len(raw) > 0 && c.events != nil {
+			c.events(provider.Event{Kind: "tool_input", Tool: tool, Input: string(raw), Replace: true})
+		}
+		if output := acpToolUpdateText(*update); output != "" && c.events != nil {
+			c.events(provider.Event{Kind: "tool_output", Tool: tool, Text: output, Replace: true})
+		}
+		if status, ok := update.Status.Value(); ok && c.events != nil {
+			if status == acp.ToolCallStatusCompleted || status == acp.ToolCallStatusFailed {
+				if c.toolDone == nil || !c.toolDone[update.ToolCallId] {
+					c.events(provider.Event{Kind: "tool_done", Tool: tool, Failed: status == acp.ToolCallStatusFailed})
+					if c.toolDone != nil {
+						c.toolDone[update.ToolCallId] = true
+					}
+				}
+			}
+		}
 	}
 	if update := n.Update.UsageUpdate; update != nil && update.Cost != nil {
 		c.usage = &provider.Usage{Cost: update.Cost.Amount, Currency: update.Cost.Currency, CostIsCumulative: true}
 	}
 	return nil
+}
+
+func (c *client) toolName(id acp.ToolCallId, title, name acp.Patch[string]) string {
+	if value, ok := name.Value(); ok && value != "" {
+		return value
+	}
+	if value, ok := title.Value(); ok && value != "" {
+		return value
+	}
+	if c.toolNames != nil && c.toolNames[id] != "" {
+		return c.toolNames[id]
+	}
+	if id != "" {
+		return string(id)
+	}
+	return "tool"
+}
+
+func acpToolUpdateText(update acp.SessionToolCallUpdate) string {
+	if raw, ok := update.RawOutput.Value(); ok {
+		if text := acpRawText(raw); text != "" {
+			return text
+		}
+	}
+	content, ok := update.Content.Value()
+	if !ok {
+		return ""
+	}
+	var parts []string
+	for _, item := range content {
+		if item.Content != nil && item.Content.Content.Text != nil {
+			if item.Content.Content.Text.Text != "" {
+				parts = append(parts, item.Content.Content.Text.Text)
+			}
+		}
+		if item.Diff != nil && item.Diff.Path != "" {
+			parts = append(parts, "updated "+item.Diff.Path)
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+func acpRawText(raw json.RawMessage) string {
+	if len(raw) == 0 || string(raw) == "null" {
+		return ""
+	}
+	var value any
+	if json.Unmarshal(raw, &value) != nil {
+		return ""
+	}
+	return acpValueText(value)
+}
+
+func acpRawJSON(raw json.RawMessage) string {
+	if len(raw) == 0 || string(raw) == "null" {
+		return ""
+	}
+	var value any
+	if json.Unmarshal(raw, &value) != nil {
+		return string(raw)
+	}
+	data, err := json.Marshal(value)
+	if err != nil {
+		return string(raw)
+	}
+	return string(data)
+}
+
+func acpValueText(value any) string {
+	switch value := value.(type) {
+	case string:
+		return value
+	case []any:
+		var parts []string
+		for _, item := range value {
+			if text := acpValueText(item); text != "" {
+				parts = append(parts, text)
+			}
+		}
+		return strings.Join(parts, "\n")
+	case map[string]any:
+		for _, key := range []string{"text", "output", "content", "result", "message"} {
+			if item, ok := value[key]; ok {
+				if text := acpValueText(item); text != "" {
+					return text
+				}
+			}
+		}
+	}
+	return ""
 }
 
 type Provider struct {
@@ -114,7 +238,10 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 	if err := cmd.Start(); err != nil {
 		return provider.TurnResult{}, fmt.Errorf("start Antigravity ACP: %w", err)
 	}
-	acpClient := &client{events: onEvent, turns: 1}
+	acpClient := &client{events: onEvent, turns: 1, toolNames: make(map[acp.ToolCallId]string), toolDone: make(map[acp.ToolCallId]bool)}
+	if onEvent != nil {
+		onEvent(provider.Event{Kind: "turn", Turn: 1})
+	}
 	connection := acp.NewClientSideConnection(acpClient, stdin, stdout)
 	connection.SetLogger(slog.New(slog.NewTextHandler(io.Discard, nil)))
 	initialize, err := connection.Initialize(ctx, acp.InitializeRequest{ProtocolVersion: acp.ProtocolVersionNumber, ClientInfo: &acp.Implementation{Name: "tgbot", Title: ptr("Tgbot"), Version: "0.1.0"}})

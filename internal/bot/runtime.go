@@ -13,10 +13,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	tg "github.com/go-telegram/bot"
@@ -586,7 +588,7 @@ func (r *Runtime) processQueue(ctx context.Context) {
 			}
 			progressState := &turnProgress{startedAt: time.Now()}
 			progressState.steps.Store(1)
-			progress, progressErr := r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: job.ChatID, Text: progressText(0, progressState.steps.Load())})
+			progress, progressErr := r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: job.ChatID, Text: r.progressText(progressState.message(0))})
 			var stopProgress chan struct{}
 			var progressStopped chan struct{}
 			if progressErr == nil {
@@ -601,9 +603,7 @@ func (r *Runtime) processQueue(ctx context.Context) {
 				slog.Warn("send progress message", "bot", r.config.ID, "job", job.ID, "error", r.redact(progressErr.Error()))
 			}
 			answer, cursor, usage, turnErr := r.handleMessage(turnCtx, job, selected, model, agyAccountID, func(event provider.Event) {
-				if event.Kind == "tool" {
-					progressState.steps.Add(1)
-				}
+				progressState.observe(event)
 			})
 			if stopProgress != nil {
 				close(stopProgress)
@@ -1062,8 +1062,208 @@ func (r *Runtime) finishJob(ctx context.Context, job store.Job, answer string, f
 }
 
 type turnProgress struct {
-	startedAt time.Time
-	steps     atomic.Int64
+	startedAt  time.Time
+	steps      atomic.Int64
+	mu         sync.RWMutex
+	tool       string
+	toolState  string
+	toolOutput string
+	answer     string
+	thinking   string
+	toolInput  string
+	activity   string
+}
+
+func (p *turnProgress) observe(event provider.Event) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	switch event.Kind {
+	case "tool":
+		p.flushThinking()
+		p.flushTool()
+		p.steps.Add(1)
+		p.tool = progressOneLine(event.Tool)
+		p.toolState = "running"
+		p.toolOutput = ""
+		p.thinking = ""
+		p.toolInput = truncateProgressTail(event.Input, 1000)
+	case "tool_input":
+		if event.Tool != "" {
+			p.tool = progressOneLine(event.Tool)
+		}
+		if event.Replace {
+			p.toolInput = truncateProgressTail(event.Input, 1000)
+		} else {
+			p.toolInput = appendProgressTail(p.toolInput, event.Input, 1000)
+		}
+	case "tool_output":
+		if event.Tool != "" {
+			p.tool = progressOneLine(event.Tool)
+		}
+		if event.Replace {
+			p.toolOutput = truncateProgressTail(event.Text, 1000)
+		} else {
+			p.toolOutput = appendProgressTail(p.toolOutput, event.Text, 1000)
+		}
+	case "tool_done":
+		if event.Tool != "" {
+			p.tool = progressOneLine(event.Tool)
+		}
+		if event.Text != "" {
+			p.toolOutput = truncateProgressTail(event.Text, 1000)
+		}
+		p.toolState = "finished"
+		if event.Failed {
+			p.toolState = "failed"
+		}
+	case "text":
+		p.flushThinking()
+		p.answer = appendProgressTail(p.answer, event.Text, 2200)
+		p.thinking = ""
+	case "thinking":
+		if event.Replace {
+			p.thinking = truncateProgressTail(event.Text, 1600)
+		} else {
+			p.thinking = appendProgressTail(p.thinking, event.Text, 1600)
+		}
+	case "turn":
+		if event.Turn > 0 && int64(event.Turn) > p.steps.Load() {
+			p.steps.Store(int64(event.Turn))
+		}
+	case "status":
+		p.flushThinking()
+		p.flushTool()
+		if event.Text != "" {
+			p.activity = appendProgressActivity(p.activity, progressOneLine(event.Text), 2400)
+		}
+	case "error":
+		p.flushThinking()
+		p.flushTool()
+		if event.Text != "" {
+			p.activity = appendProgressActivity(p.activity, "Error · "+progressOneLine(event.Text), 2400)
+		}
+	}
+}
+
+func (p *turnProgress) message(elapsed time.Duration) string {
+	p.mu.RLock()
+	tool, toolState, toolOutput, answer, thinking, toolInput, activity := p.tool, p.toolState, p.toolOutput, p.answer, p.thinking, p.toolInput, p.activity
+	p.mu.RUnlock()
+
+	var message strings.Builder
+	message.WriteString(progressText(elapsed, p.steps.Load()))
+	if activity != "" {
+		fmt.Fprintf(&message, "%c%cActivity%c%s", 10, 10, 10, activity)
+	}
+	if thinking != "" {
+		fmt.Fprintf(&message, "%c%cThinking · %s", 10, 10, thinking)
+	}
+	if tool != "" {
+		fmt.Fprintf(&message, "%c%cTool · %s", 10, 10, tool)
+		if toolState != "" {
+			message.WriteString(" · " + toolState)
+		}
+		if toolInput != "" {
+			fmt.Fprintf(&message, "%cInput · %s", 10, toolInput)
+		}
+	}
+	if toolOutput != "" {
+		fmt.Fprintf(&message, "%cResult · ", 10)
+		message.WriteString(toolOutput)
+	}
+	if answer != "" {
+		fmt.Fprintf(&message, "%c%c%s", 10, 10, answer)
+	}
+	return truncateProgressTail(message.String(), 3800)
+}
+
+func (p *turnProgress) flushThinking() {
+	if p.thinking == "" {
+		return
+	}
+	p.activity = appendProgressActivity(p.activity, "Thinking · "+p.thinking, 2400)
+	p.thinking = ""
+}
+
+func (p *turnProgress) flushTool() {
+	if p.tool == "" {
+		return
+	}
+	var entry strings.Builder
+	fmt.Fprintf(&entry, "Tool · %s", p.tool)
+	if p.toolState != "" {
+		entry.WriteString(" · " + p.toolState)
+	}
+	if p.toolInput != "" {
+		fmt.Fprintf(&entry, "\nInput · %s", p.toolInput)
+	}
+	if p.toolOutput != "" {
+		fmt.Fprintf(&entry, "\nResult · %s", p.toolOutput)
+	}
+	p.activity = appendProgressActivity(p.activity, entry.String(), 2400)
+	p.tool = ""
+	p.toolState = ""
+	p.toolInput = ""
+	p.toolOutput = ""
+}
+
+var progressSecretPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/-]+=*`),
+	regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{20,}|[0-9]{8,10}:[A-Za-z0-9_-]{30,})\b`),
+}
+
+func (r *Runtime) progressText(value string) string {
+	value = strings.Map(func(character rune) rune {
+		if unicode.IsControl(character) && character != 10 && character != 9 {
+			return -1
+		}
+		return character
+	}, strings.ToValidUTF8(value, "�"))
+	value = r.redact(value)
+	for _, pattern := range progressSecretPatterns {
+		value = pattern.ReplaceAllString(value, "[redacted]")
+	}
+	return value
+}
+
+func progressOneLine(value string) string {
+	return truncateProgressTail(strings.Join(strings.Fields(value), " "), 100)
+}
+
+func appendProgressTail(current, value string, limit int) string {
+	return truncateProgressTail(current+value, limit)
+}
+
+func appendProgressActivity(current, value string, limit int) string {
+	if current == "" {
+		return truncateProgressTail(value, limit)
+	}
+	return truncateProgressTail(current+"\n\n"+value, limit)
+}
+
+func truncateProgressTail(value string, limit int) string {
+	if limit <= 0 || value == "" {
+		return ""
+	}
+	budget := limit - 1
+	units := 0
+	start := len(value)
+	for start > 0 {
+		character, width := utf8.DecodeLastRuneInString(value[:start])
+		characterUnits := 1
+		if character > 0xFFFF {
+			characterUnits = 2
+		}
+		if units+characterUnits > budget {
+			break
+		}
+		units += characterUnits
+		start -= width
+	}
+	if start == 0 {
+		return value
+	}
+	return "…" + value[start:]
 }
 
 func progressText(elapsed time.Duration, steps int64) string {
@@ -1086,7 +1286,7 @@ func (r *Runtime) refreshProgress(ctx context.Context, chatID int64, messageID i
 			return
 		case <-ticker.C:
 			editCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			_, err := r.telegram.EditMessageText(editCtx, &tg.EditMessageTextParams{ChatID: chatID, MessageID: messageID, Text: progressText(time.Since(progress.startedAt), progress.steps.Load())})
+			_, err := r.telegram.EditMessageText(editCtx, &tg.EditMessageTextParams{ChatID: chatID, MessageID: messageID, Text: r.progressText(progress.message(time.Since(progress.startedAt)))})
 			cancel()
 			if err != nil && ctx.Err() == nil {
 				slog.Warn("update progress message", "bot", r.config.ID, "message", messageID, "error", r.redact(err.Error()))

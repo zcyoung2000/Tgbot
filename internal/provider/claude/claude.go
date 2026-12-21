@@ -61,7 +61,7 @@ var errMissingSession = errors.New("Claude Code session unavailable")
 func run(ctx context.Context, in provider.TurnInput, session string, onEvent provider.EventHandler) (provider.TurnResult, error) {
 	prompt := in.Prompt
 	resuming := session != ""
-	args := []string{"-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "bypassPermissions"}
+	args := []string{"-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--permission-mode", "bypassPermissions"}
 	if session != "" {
 		args = append(args, "--resume", session)
 	} else if in.History != "" {
@@ -101,6 +101,9 @@ func run(ctx context.Context, in provider.TurnInput, session string, onEvent pro
 	var final *frame
 	var started bool
 	turns := 0
+	toolNames := make(map[string]string)
+	toolIDsByIndex := make(map[int]string)
+	var streamedText strings.Builder
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 32*1024), 8*1024*1024)
 	for scanner.Scan() {
@@ -114,24 +117,113 @@ func run(ctx context.Context, in provider.TurnInput, session string, onEvent pro
 		switch event.Type {
 		case "assistant":
 			started = true
-			if event.ParentToolUseID != "" {
-				continue
+			nested := event.ParentToolUseID != ""
+			if !nested {
+				turns++
+				if onEvent != nil {
+					onEvent(provider.Event{Kind: "turn", Turn: turns})
+				}
+				usage = addUsage(usage, event.Message.Usage)
 			}
-			turns++
-			if onEvent != nil {
-				onEvent(provider.Event{Kind: "turn", Turn: turns})
-			}
-			usage = addUsage(usage, event.Message.Usage)
 			for _, block := range event.Message.Content {
 				switch block.Type {
+				case "thinking":
+					thinking := block.Thinking
+					if thinking == "" {
+						thinking = block.Text
+					}
+					if thinking != "" && onEvent != nil {
+						onEvent(provider.Event{Kind: "thinking", Text: thinking, Replace: true})
+					}
 				case "text":
-					answer.WriteString(block.Text)
-					if onEvent != nil {
-						onEvent(provider.Event{Kind: "text", Text: block.Text})
+					if !nested {
+						answer.WriteString(block.Text)
+						if onEvent != nil && streamedText.Len() == 0 {
+							onEvent(provider.Event{Kind: "text", Text: block.Text})
+						}
 					}
 				case "tool_use":
+					if block.ID == "" {
+						if onEvent != nil {
+							onEvent(provider.Event{Kind: "tool", Tool: block.Name})
+						}
+						continue
+					}
+					eventKind := "tool"
+					if _, exists := toolNames[block.ID]; exists {
+						eventKind = "tool_input"
+					}
 					if onEvent != nil {
-						onEvent(provider.Event{Kind: "tool", Tool: block.Name})
+						onEvent(provider.Event{Kind: eventKind, Tool: block.Name, Input: claudeRawJSON(block.Input), Replace: true})
+					}
+					toolNames[block.ID] = block.Name
+				}
+			}
+			streamedText.Reset()
+		case "user":
+			for _, block := range event.Message.Content {
+				if block.Type != "tool_result" {
+					continue
+				}
+				tool := toolNames[block.ToolUseID]
+				if output := claudeToolResultText(block.Content); output != "" && onEvent != nil {
+					onEvent(provider.Event{Kind: "tool_output", Tool: tool, Text: output, Replace: true})
+				}
+				if onEvent != nil {
+					onEvent(provider.Event{Kind: "tool_done", Tool: tool, Failed: block.IsError})
+				}
+			}
+		case "stream_event":
+			var stream struct {
+				Type  string
+				Index int
+				Delta struct {
+					Type        string
+					Text        string
+					Thinking    string
+					PartialJSON string
+				}
+				ContentBlock struct {
+					Type  string
+					ID    string
+					Name  string
+					Index int
+				}
+			}
+			if json.Unmarshal(event.Event, &stream) == nil {
+				var raw map[string]json.RawMessage
+				if json.Unmarshal(event.Event, &raw) == nil {
+					var delta map[string]json.RawMessage
+					if json.Unmarshal(raw["delta"], &delta) == nil {
+						_ = json.Unmarshal(delta["partial_json"], &stream.Delta.PartialJSON)
+					}
+				}
+				switch stream.Type {
+				case "content_block_start":
+					if stream.ContentBlock.Type == "tool_use" && stream.ContentBlock.ID != "" {
+						if _, exists := toolNames[stream.ContentBlock.ID]; !exists && onEvent != nil {
+							onEvent(provider.Event{Kind: "tool", Tool: stream.ContentBlock.Name})
+						}
+						toolNames[stream.ContentBlock.ID] = stream.ContentBlock.Name
+						toolIDsByIndex[stream.Index] = stream.ContentBlock.ID
+					}
+				case "content_block_delta":
+					if stream.Delta.Type == "thinking_delta" && stream.Delta.Thinking != "" {
+						if onEvent != nil {
+							onEvent(provider.Event{Kind: "thinking", Text: stream.Delta.Thinking})
+						}
+					}
+					if stream.Delta.Type == "text_delta" && stream.Delta.Text != "" {
+						streamedText.WriteString(stream.Delta.Text)
+						if onEvent != nil {
+							onEvent(provider.Event{Kind: "text", Text: stream.Delta.Text})
+						}
+					}
+					if stream.Delta.Type == "input_json_delta" && stream.Delta.PartialJSON != "" {
+						tool := toolNames[toolIDsByIndex[stream.Index]]
+						if onEvent != nil {
+							onEvent(provider.Event{Kind: "tool_input", Tool: tool, Input: stream.Delta.PartialJSON})
+						}
 					}
 				}
 			}
@@ -162,6 +254,9 @@ func run(ctx context.Context, in provider.TurnInput, session string, onEvent pro
 		}
 		if message == "" {
 			message = "missing final result"
+		}
+		if onEvent != nil {
+			onEvent(provider.Event{Kind: "error", Text: message})
 		}
 		return provider.TurnResult{}, fmt.Errorf("Claude Code failed: %s", message)
 	}
@@ -216,17 +311,84 @@ func writeMCPConfig(servers []provider.MCPServer) (string, func(), error) {
 type frame struct {
 	Type            string
 	Subtype         string
-	SessionID       string `json:"session_id"`
-	ParentToolUseID string `json:"parent_tool_use_id"`
-	IsError         bool   `json:"is_error"`
+	Event           json.RawMessage `json:"event"`
+	SessionID       string          `json:"session_id"`
+	ParentToolUseID string          `json:"parent_tool_use_id"`
+	IsError         bool            `json:"is_error"`
 	Errors          []string
 	Result          string
 	Cost            *float64 `json:"total_cost_usd"`
 	Usage           *tokenUsage
 	Message         struct {
-		Content []struct{ Type, Text, Name string }
+		Content []claudeContentBlock
 		Usage   *tokenUsage
 	}
+}
+
+type claudeContentBlock struct {
+	Type      string
+	Text      string
+	Thinking  string
+	Name      string
+	ID        string
+	ToolUseID string
+	Input     json.RawMessage
+	Content   json.RawMessage
+	IsError   bool
+}
+
+func (block *claudeContentBlock) UnmarshalJSON(data []byte) error {
+	var values map[string]json.RawMessage
+	if err := json.Unmarshal(data, &values); err != nil {
+		return err
+	}
+	for key, target := range map[string]any{
+		"type": &block.Type, "text": &block.Text, "thinking": &block.Thinking, "name": &block.Name, "id": &block.ID,
+		"tool_use_id": &block.ToolUseID, "input": &block.Input, "content": &block.Content, "is_error": &block.IsError,
+	} {
+		if raw := values[key]; len(raw) > 0 {
+			if err := json.Unmarshal(raw, target); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func claudeToolResultText(content json.RawMessage) string {
+	var text string
+	if json.Unmarshal(content, &text) == nil {
+		return text
+	}
+	var blocks []struct {
+		Type string
+		Text string
+	}
+	if json.Unmarshal(content, &blocks) != nil {
+		return ""
+	}
+	var result strings.Builder
+	for _, block := range blocks {
+		if block.Type == "text" {
+			result.WriteString(block.Text)
+		}
+	}
+	return result.String()
+}
+
+func claudeRawJSON(raw json.RawMessage) string {
+	if len(raw) == 0 || string(raw) == "null" {
+		return ""
+	}
+	var value any
+	if json.Unmarshal(raw, &value) != nil {
+		return string(raw)
+	}
+	data, err := json.Marshal(value)
+	if err != nil {
+		return string(raw)
+	}
+	return string(data)
 }
 
 type tokenUsage struct {

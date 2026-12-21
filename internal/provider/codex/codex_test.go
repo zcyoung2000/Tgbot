@@ -137,3 +137,58 @@ func TestTurnFallsBackWhenStoredThreadNoLongerExists(t *testing.T) {
 		t.Fatalf("cursor = %s", result.Cursor)
 	}
 }
+
+func TestTurnEmitsToolOutputAndPartialText(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test installs a shell script as the fake CLI")
+	}
+	binDir := t.TempDir()
+	cli := filepath.Join(binDir, "codex")
+	script := `#!/bin/sh
+printf '%s\n' '{"type":"item.started","item":{"id":"tool-1","type":"command_execution"}}' '{"type":"item.updated","item":{"id":"tool-1","type":"command_execution","aggregated_output":"first output"}}' '{"type":"item.completed","item":{"id":"tool-1","type":"command_execution","aggregated_output":"final output","status":"failed","exit_code":1}}' '{"type":"item.updated","item":{"id":"message-1","type":"agent_message","text":"partial "}}' '{"type":"item.completed","item":{"id":"message-1","type":"agent_message","text":"partial answer"}}'
+`
+	if err := os.WriteFile(cli, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	var events []provider.Event
+	result, err := New().Turn(context.Background(), provider.TurnInput{Prompt: "hi", CWD: t.TempDir()}, func(event provider.Event) {
+		events = append(events, event)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Text != "partial answer" {
+		t.Fatalf("text = %q", result.Text)
+	}
+	if !hasEvent(events, "tool", "shell", "") || !hasEvent(events, "tool_output", "shell", "final output") || !hasFailedToolDone(events, "shell") {
+		t.Fatalf("events = %+v", events)
+	}
+	if !hasEvent(events, "text", "", "partial ") || !hasEvent(events, "text", "", "answer") {
+		t.Fatalf("partial text events = %+v", events)
+	}
+}
+
+func hasEvent(events []provider.Event, kind, tool, text string) bool {
+	for _, event := range events {
+		if event.Kind == kind && event.Tool == tool && (text == "" || event.Text == text) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasFailedToolDone(events []provider.Event, tool string) bool {
+	for _, event := range events {
+		if event.Kind == "tool_done" && event.Tool == tool && event.Failed {
+			return true
+		}
+	}
+	return false
+}
+
+func TestCodexToolCallUsesReportedToolName(t *testing.T) {
+	if got := codexItemToolName(codexItem{Type: "tool_call", Tool: "exec"}); got != "exec" {
+		t.Fatalf("tool name = %q", got)
+	}
+}

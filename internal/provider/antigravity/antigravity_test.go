@@ -151,3 +151,19 @@ func TestClientRecordsACPReportedSessionCost(t *testing.T) {
 		t.Fatalf("usage = %+v", client.usage)
 	}
 }
+
+func TestClientReportsACPToolLifecycle(t *testing.T) {
+	var events []provider.Event
+	client := &client{events: func(event provider.Event) { events = append(events, event) }, toolNames: make(map[acp.ToolCallId]string)}
+	start := acp.SessionNotification{Update: acp.SessionUpdate{ToolCall: &acp.SessionUpdateToolCall{ToolCallId: "call-1", Title: "Read file", Name: ptr("read_file"), Status: acp.ToolCallStatusPending}}}
+	if err := client.SessionUpdate(context.Background(), start); err != nil {
+		t.Fatal(err)
+	}
+	update := acp.SessionNotification{Update: acp.SessionUpdate{ToolCallUpdate: &acp.SessionToolCallUpdate{ToolCallId: "call-1", Content: acp.PatchSet([]acp.ToolCallContent{acp.ToolContent(acp.TextBlock("file contents"))}), Status: acp.PatchSet(acp.ToolCallStatusCompleted)}}}
+	if err := client.SessionUpdate(context.Background(), update); err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 3 || events[0].Kind != "tool" || events[0].Tool != "read_file" || events[1].Kind != "tool_output" || events[1].Text != "file contents" || events[2].Kind != "tool_done" || events[2].Failed {
+		t.Fatalf("events = %+v", events)
+	}
+}

@@ -2,6 +2,7 @@ package pi
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -95,13 +96,56 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 		_ = cmd.Wait()
 		return provider.TurnResult{}, fmt.Errorf("send Pi prompt: %w", err)
 	}
-	var answer strings.Builder
+	var answer bytes.Buffer
 	accepted := false
 	settled := false
 	handled := false
 	var usage *provider.Usage
 	aborted := false
 	turns := 0
+	toolNames := make(map[string]string)
+	toolStarted := make(map[string]bool)
+	toolDone := make(map[string]bool)
+	toolInputs := make(map[string]string)
+	toolIDsByContent := make(map[int]string)
+	var currentMessage strings.Builder
+	assistantMessageStart := 0
+	assistantMessageOpen := false
+	var thinking strings.Builder
+	var lastError string
+	reportError := func(message string) {
+		message = strings.TrimSpace(message)
+		if message == "" || message == lastError {
+			return
+		}
+		lastError = message
+		if onEvent != nil {
+			onEvent(provider.Event{Kind: "error", Text: message})
+		}
+	}
+	consumeAssistantMessage := func(message map[string]any) {
+		if piFrameString(message, "role") != "assistant" {
+			return
+		}
+		finalText := piMessageText(message)
+		if finalText != "" {
+			if assistantMessageOpen {
+				if currentMessage.String() != finalText {
+					answer.Truncate(assistantMessageStart)
+					answer.WriteString(finalText)
+				}
+			} else if answer.Len() == 0 {
+				answer.WriteString(finalText)
+			}
+			if currentMessage.Len() == 0 && onEvent != nil {
+				onEvent(provider.Event{Kind: "text", Text: finalText})
+			}
+			currentMessage.Reset()
+			currentMessage.WriteString(finalText)
+		}
+		assistantMessageOpen = false
+		usage = addMessageUsage(usage, message)
+	}
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 32*1024), 8*1024*1024)
 	for scanner.Scan() {
@@ -112,9 +156,10 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 		kind, _ := frame["type"].(string)
 		if kind == "response" && frame["id"] == "turn-1" {
 			if success, _ := frame["success"].(bool); !success {
+				reportError(piResponseError(frame))
 				_ = cmd.Process.Kill()
 				_ = cmd.Wait()
-				return provider.TurnResult{}, fmt.Errorf("Pi rejected prompt: %v", frame["error"])
+				return provider.TurnResult{}, fmt.Errorf("Pi rejected prompt: %s", lastError)
 			}
 			accepted = true
 			if data, ok := frame["data"].(map[string]any); ok {
@@ -125,37 +170,235 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 			}
 			continue
 		}
+		if kind == "agent_start" {
+			if onEvent != nil {
+				onEvent(provider.Event{Kind: "status", Text: "Agent started"})
+			}
+			continue
+		}
+		if kind == "turn_start" {
+			turns++
+			if onEvent != nil {
+				onEvent(provider.Event{Kind: "turn", Turn: turns})
+			}
+			continue
+		}
+		if kind == "message_start" {
+			message, _ := frame["message"].(map[string]any)
+			if piFrameString(message, "role") == "assistant" {
+				assistantMessageStart = answer.Len()
+				currentMessage.Reset()
+				assistantMessageOpen = true
+				thinking.Reset()
+			}
+			continue
+		}
 		if kind == "message_update" {
 			update, _ := frame["assistantMessageEvent"].(map[string]any)
 			if update == nil {
 				continue
 			}
-			if typ, _ := update["type"].(string); typ == "text_delta" {
-				delta, _ := update["delta"].(string)
+			typ, _ := update["type"].(string)
+			delta := piFrameString(update, "delta")
+			switch typ {
+			case "thinking_delta":
+				thinking.WriteString(delta)
+				if delta != "" && onEvent != nil {
+					onEvent(provider.Event{Kind: "thinking", Text: delta})
+				}
+			case "thinking_end":
+				content := piFrameValueText(update, "content")
+				if content != "" {
+					if thinking.String() != content && onEvent != nil {
+						onEvent(provider.Event{Kind: "thinking", Text: content, Replace: true})
+					}
+					thinking.Reset()
+					thinking.WriteString(content)
+				}
+			case "text_delta":
+				if !assistantMessageOpen {
+					assistantMessageStart = answer.Len()
+					currentMessage.Reset()
+					assistantMessageOpen = true
+				}
+				currentMessage.WriteString(delta)
 				answer.WriteString(delta)
-				if onEvent != nil && delta != "" {
+				if delta != "" && onEvent != nil {
 					onEvent(provider.Event{Kind: "text", Text: delta})
 				}
+			case "text_end":
+				content := piFrameValueText(update, "content")
+				if content != "" {
+					if !assistantMessageOpen {
+						assistantMessageStart = answer.Len()
+						assistantMessageOpen = true
+					}
+					if currentMessage.String() != content {
+						answer.Truncate(assistantMessageStart)
+						answer.WriteString(content)
+						if currentMessage.Len() == 0 && onEvent != nil {
+							onEvent(provider.Event{Kind: "text", Text: content})
+						}
+						currentMessage.Reset()
+						currentMessage.WriteString(content)
+					}
+				}
+			case "toolcall_start":
+				id := piFrameString(update, "id")
+				tool := piFrameString(update, "toolName")
+				if id != "" {
+					toolNames[id] = tool
+					toolIDsByContent[piFrameInt(update, "contentIndex")] = id
+				}
+				piEnsureToolStarted(id, tool, toolNames, toolStarted, onEvent)
+			case "toolcall_delta":
+				id := piFrameString(update, "id")
+				if id == "" {
+					id = toolIDsByContent[piFrameInt(update, "contentIndex")]
+				}
+				if delta != "" {
+					tool := piToolName(update, toolNames, id)
+					piEnsureToolStarted(id, tool, toolNames, toolStarted, onEvent)
+					toolInputs[id] += delta
+					if onEvent != nil {
+						onEvent(provider.Event{Kind: "tool_input", Tool: tool, Input: delta})
+					}
+				}
+			case "toolcall_end":
+				id := piToolCallID(update, toolIDsByContent)
+				tool := piToolName(update, toolNames, id)
+				piEnsureToolStarted(id, tool, toolNames, toolStarted, onEvent)
+				if input := piToolCallArguments(update); input != "" && onEvent != nil {
+					toolInputs[id] = input
+					onEvent(provider.Event{Kind: "tool_input", Tool: tool, Input: input, Replace: true})
+				}
+			case "error":
+				reportError(piUpdateError(update))
+			case "done":
+				if reason := strings.ToLower(piFrameString(update, "reason")); reason == "error" || reason == "aborted" {
+					reportError(piUpdateError(update))
+				}
 			}
+			continue
 		}
 		if kind == "message_end" {
 			message, _ := frame["message"].(map[string]any)
-			if role, _ := message["role"].(string); role == "assistant" {
-				turns++
-				if onEvent != nil {
-					onEvent(provider.Event{Kind: "turn", Turn: turns})
-				}
-				usage = addMessageUsage(usage, message)
-			}
+			consumeAssistantMessage(message)
+			continue
 		}
-		if kind == "tool_execution_start" && onEvent != nil {
-			tool, _ := frame["toolName"].(string)
-			onEvent(provider.Event{Kind: "tool", Tool: tool})
+		if kind == "turn_end" {
+			message, _ := frame["message"].(map[string]any)
+			consumeAssistantMessage(message)
+			if reason := strings.ToLower(piFrameString(message, "stopReason")); reason == "error" || reason == "aborted" {
+				reportError(piMessageError(message))
+			}
+			if results, ok := frame["toolResults"].([]any); ok && len(results) > 0 && onEvent != nil {
+				onEvent(provider.Event{Kind: "status", Text: fmt.Sprintf("Completed %d tool result%s", len(results), pluralSuffix(len(results)))})
+			}
+			continue
+		}
+		if kind == "tool_execution_start" || kind == "tool_call" {
+			id := piFrameString(frame, "toolCallId")
+			tool := piFrameString(frame, "toolName")
+			input := piFrameJSONText(frame, "args")
+			if input == "" {
+				input = piFrameJSONText(frame, "arguments")
+			}
+			if tool == "" {
+				tool = "tool"
+			}
+			piEnsureToolStarted(id, tool, toolNames, toolStarted, onEvent)
+			if input != "" {
+				toolInputs[id] = input
+				if onEvent != nil {
+					onEvent(provider.Event{Kind: "tool_input", Tool: tool, Input: input, Replace: true})
+				}
+			}
+			continue
+		}
+		if kind == "tool_execution_update" {
+			id := piFrameString(frame, "toolCallId")
+			tool := piToolName(frame, toolNames, id)
+			piEnsureToolStarted(id, tool, toolNames, toolStarted, onEvent)
+			if output := piFrameValueText(frame, "partialResult"); output != "" && onEvent != nil {
+				onEvent(provider.Event{Kind: "tool_output", Tool: tool, Text: output, Replace: true})
+			}
+			continue
+		}
+		if kind == "tool_execution_end" || kind == "tool_result" {
+			id := piFrameString(frame, "toolCallId")
+			tool := piToolName(frame, toolNames, id)
+			piEnsureToolStarted(id, tool, toolNames, toolStarted, onEvent)
+			if output := piToolCompletionText(frame); output != "" && onEvent != nil {
+				onEvent(provider.Event{Kind: "tool_output", Tool: tool, Text: output, Replace: true})
+			}
+			if !toolDone[id] || id == "" {
+				if onEvent != nil {
+					onEvent(provider.Event{Kind: "tool_done", Tool: tool, Failed: piFrameBool(frame, "isError") || piFrameBool(frame, "is_error") || piToolResultFailed(frame)})
+				}
+				if id != "" {
+					toolDone[id] = true
+				}
+			}
+			continue
+		}
+		if kind == "bash_execution_update" {
+			id := piFrameString(frame, "id")
+			piEnsureToolStarted(id, "bash", toolNames, toolStarted, onEvent)
+			if delta := piFrameString(frame, "delta"); delta != "" && onEvent != nil {
+				onEvent(provider.Event{Kind: "tool_output", Tool: "bash", Text: delta})
+			}
+			continue
+		}
+		if kind == "agent_end" {
+			if retry, _ := frame["willRetry"].(bool); retry && onEvent != nil {
+				onEvent(provider.Event{Kind: "status", Text: "Pi is retrying the turn"})
+			}
+			continue
 		}
 		if kind == "agent_settled" {
 			settled = true
 			aborted, _ = frame["aborted"].(bool)
+			if aborted {
+				reportError("Pi agent aborted the turn")
+			}
 			break
+		}
+		if kind == "auto_retry_start" {
+			attempt := piFrameInt(frame, "attempt")
+			maximum := piFrameInt(frame, "maxAttempts")
+			message := "Pi is retrying the turn"
+			if attempt > 0 && maximum > 0 {
+				message = fmt.Sprintf("Pi retrying · attempt %d/%d", attempt, maximum)
+			}
+			if onEvent != nil {
+				onEvent(provider.Event{Kind: "status", Text: message})
+			}
+			continue
+		}
+		if kind == "auto_retry_end" {
+			if success, _ := frame["success"].(bool); !success {
+				reportError(piRetryError(frame))
+			}
+			continue
+		}
+		if kind == "compaction_start" {
+			if onEvent != nil {
+				onEvent(provider.Event{Kind: "status", Text: "Pi is compacting the conversation"})
+			}
+			continue
+		}
+		if kind == "compaction_end" {
+			if errorMessage := piFrameString(frame, "errorMessage"); errorMessage != "" {
+				reportError(errorMessage)
+			} else if onEvent != nil {
+				onEvent(provider.Event{Kind: "status", Text: "Conversation compaction completed"})
+			}
+			continue
+		}
+		if kind == "error" || kind == "extension_error" {
+			reportError(piFrameError(frame))
+			continue
 		}
 	}
 	if err := scanner.Err(); err != nil {
@@ -170,6 +413,9 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 	}
 	if aborted {
 		return provider.TurnResult{}, errors.New("Pi agent aborted the turn")
+	}
+	if lastError != "" {
+		return provider.TurnResult{}, fmt.Errorf("Pi turn failed: %s", lastError)
 	}
 	if !accepted {
 		return provider.TurnResult{}, fmt.Errorf("Pi exited before accepting prompt: %s", strings.TrimSpace(stderr.String()))
@@ -221,4 +467,205 @@ func piUsageFloat(values map[string]any, key string) float64 {
 		return 0
 	}
 	return value
+}
+
+func piFrameString(frame map[string]any, key string) string {
+	value, _ := frame[key].(string)
+	return value
+}
+
+func piFrameBool(frame map[string]any, key string) bool {
+	value, _ := frame[key].(bool)
+	return value
+}
+
+func piFrameInt(frame map[string]any, key string) int {
+	value, _ := frame[key].(float64)
+	return int(value)
+}
+
+func piToolName(frame map[string]any, names map[string]string, id string) string {
+	if tool := piFrameString(frame, "toolName"); tool != "" {
+		return tool
+	}
+	if tool := names[id]; tool != "" {
+		return tool
+	}
+	return "tool"
+}
+
+func piEnsureToolStarted(id, tool string, names map[string]string, started map[string]bool, onEvent provider.EventHandler) {
+	if id != "" && tool == "" {
+		tool = names[id]
+	}
+	if tool == "" {
+		tool = "tool"
+	}
+	if id != "" && names[id] == "" {
+		names[id] = tool
+	}
+	if id != "" && started[id] {
+		return
+	}
+	if id != "" {
+		started[id] = true
+	}
+	if onEvent != nil {
+		onEvent(provider.Event{Kind: "tool", Tool: tool})
+	}
+}
+
+func piToolCompletionText(frame map[string]any) string {
+	for _, key := range []string{"result", "output", "partialResult"} {
+		if text := piValueText(frame[key]); text != "" {
+			return text
+		}
+	}
+	return ""
+}
+
+func piFrameValueText(frame map[string]any, key string) string {
+	return piValueText(frame[key])
+}
+
+func piFrameJSONText(frame map[string]any, key string) string {
+	value, ok := frame[key]
+	if !ok || value == nil {
+		return ""
+	}
+	if text, ok := value.(string); ok {
+		return text
+	}
+	data, err := json.Marshal(value)
+	if err != nil {
+		return ""
+	}
+	return string(data)
+}
+
+func piValueText(value any) string {
+	switch value := value.(type) {
+	case string:
+		return value
+	case []any:
+		var parts []string
+		for _, item := range value {
+			if text := piValueText(item); text != "" {
+				parts = append(parts, text)
+			}
+		}
+		return strings.Join(parts, "\n")
+	case map[string]any:
+		for _, key := range []string{"text", "content", "output", "result", "message"} {
+			if item, ok := value[key]; ok {
+				if text := piValueText(item); text != "" {
+					return text
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func piMessageText(message map[string]any) string {
+	return piFrameValueText(message, "content")
+}
+
+func piMessageError(message map[string]any) string {
+	for _, key := range []string{"errorMessage", "error_message", "error", "stopReason"} {
+		if text := piFrameValueText(message, key); text != "" {
+			return text
+		}
+	}
+	return "Pi ended the turn with an error"
+}
+
+func piResponseError(frame map[string]any) string {
+	if text := piFrameValueText(frame, "error"); text != "" {
+		return text
+	}
+	return "Pi rejected the prompt"
+}
+
+func piFrameError(frame map[string]any) string {
+	for _, key := range []string{"error", "errorMessage", "error_message", "message"} {
+		if text := piFrameValueText(frame, key); text != "" {
+			return text
+		}
+	}
+	return "Pi reported an error"
+}
+
+func piUpdateError(update map[string]any) string {
+	for _, key := range []string{"error", "message", "reason"} {
+		if text := piFrameValueText(update, key); text != "" {
+			return text
+		}
+	}
+	return "Pi reported an error while streaming"
+}
+
+func piRetryError(frame map[string]any) string {
+	for _, key := range []string{"finalError", "errorMessage", "error_message", "error"} {
+		if text := piFrameValueText(frame, key); text != "" {
+			return text
+		}
+	}
+	return "Pi exhausted automatic retries"
+}
+
+func piToolCallID(update map[string]any, ids map[int]string) string {
+	if toolCall, ok := update["toolCall"].(map[string]any); ok {
+		if id := piFrameString(toolCall, "id"); id != "" {
+			return id
+		}
+	}
+	if id := piFrameString(update, "id"); id != "" {
+		return id
+	}
+	return ids[piFrameInt(update, "contentIndex")]
+}
+
+func piToolCallArguments(update map[string]any) string {
+	toolCall, ok := update["toolCall"].(map[string]any)
+	if !ok {
+		toolCall = update
+	}
+	for _, key := range []string{"arguments", "args", "input"} {
+		if value, exists := toolCall[key]; exists {
+			return piAnyJSONText(value)
+		}
+	}
+	return ""
+}
+
+func piAnyJSONText(value any) string {
+	if text, ok := value.(string); ok {
+		return text
+	}
+	data, err := json.Marshal(value)
+	if err != nil {
+		return ""
+	}
+	return string(data)
+}
+
+func piToolResultFailed(frame map[string]any) bool {
+	for _, key := range []string{"result", "output", "partialResult"} {
+		value, ok := frame[key].(map[string]any)
+		if !ok {
+			continue
+		}
+		if piFrameBool(value, "isError") || piFrameBool(value, "is_error") {
+			return true
+		}
+	}
+	return false
+}
+
+func pluralSuffix(count int) string {
+	if count == 1 {
+		return ""
+	}
+	return "s"
 }

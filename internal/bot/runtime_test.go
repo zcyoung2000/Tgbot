@@ -35,6 +35,28 @@ func TestProgressTextShowsElapsedTimeAndSteps(t *testing.T) {
 	}
 }
 
+func TestTurnProgressIncludesProviderActivity(t *testing.T) {
+	progress := &turnProgress{startedAt: time.Now()}
+	progress.steps.Store(1)
+	progress.observe(provider.Event{Kind: "tool", Tool: "shell", Input: "printf report"})
+	progress.observe(provider.Event{Kind: "tool_output", Tool: "shell", Text: "created report.md", Replace: true})
+	progress.observe(provider.Event{Kind: "text", Text: "I found the report."})
+	progress.observe(provider.Event{Kind: "tool_done", Tool: "shell", Failed: true})
+	progress.observe(provider.Event{Kind: "thinking", Text: "checking the next step"})
+	message := progress.message(3 * time.Second)
+	if !strings.Contains(message, "Thinking · checking the next step") {
+		t.Fatalf("thinking progress missing from %q", message)
+	}
+	if !strings.Contains(message, "Input · printf report") {
+		t.Fatalf("tool input missing from %q", message)
+	}
+	for _, expected := range []string{"Working 3s · 2 steps", "Tool · shell · failed", "Result · created report.md", "I found the report."} {
+		if !strings.Contains(message, expected) {
+			t.Fatalf("progress message %q does not contain %q", message, expected)
+		}
+	}
+}
+
 func TestSkillPromptUsesProviderNativeDirectoriesAndKeepsDirectReadFallback(t *testing.T) {
 	dataDir := t.TempDir()
 	workspace := t.TempDir()

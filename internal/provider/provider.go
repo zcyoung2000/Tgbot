@@ -8,10 +8,13 @@ import (
 )
 
 type Event struct {
-	Kind string
-	Text string
-	Tool string
-	Turn int
+	Kind    string
+	Text    string
+	Tool    string
+	Input   string
+	Turn    int
+	Replace bool
+	Failed  bool
 }
 
 type EventHandler func(Event)

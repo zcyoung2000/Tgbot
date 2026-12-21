@@ -20,6 +20,25 @@ type Provider struct {
 	current *exec.Cmd
 }
 
+type codexItem struct {
+	Arguments        json.RawMessage
+	Args             json.RawMessage
+	Input            json.RawMessage
+	ID               string          `json:"id"`
+	Type             string          `json:"type"`
+	Name             string          `json:"name"`
+	Tool             string          `json:"tool"`
+	Text             string          `json:"text"`
+	Command          string          `json:"command"`
+	AggregatedOutput json.RawMessage `json:"aggregated_output"`
+	Output           json.RawMessage `json:"output"`
+	Result           json.RawMessage `json:"result"`
+	Content          json.RawMessage `json:"content"`
+	Summary          json.RawMessage `json:"summary"`
+	Status           string          `json:"status"`
+	ExitCode         *int            `json:"exit_code"`
+}
+
 func New() *Provider           { return &Provider{} }
 func (*Provider) Name() string { return "codex" }
 
@@ -89,18 +108,38 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 	cursor := in.Cursor
 	var usage *provider.Usage
 	turns := 0
+	toolOutputs := make(map[string]string)
+	toolInputs := make(map[string]string)
+	startedTools := make(map[string]bool)
+	completedTools := make(map[string]bool)
+	agentText := make(map[string]string)
+	reasoningText := make(map[string]string)
+	var lastError string
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 32*1024), 4*1024*1024)
 	for scanner.Scan() {
 		var event struct {
-			Type string `json:"type"`
-			Item struct {
-				Type string `json:"type"`
-				Text string `json:"text"`
-			} `json:"item"`
+			Error   string
+			Message string
+			Type    string    `json:"type"`
+			Item    codexItem `json:"item"`
+			ItemID  string    `json:"item_id"`
+			Delta   string    `json:"delta"`
 		}
 		if json.Unmarshal(scanner.Bytes(), &event) != nil {
 			continue
+		}
+		if event.Type == "error" || strings.HasSuffix(event.Type, ".failed") {
+			lastError = strings.TrimSpace(event.Error)
+			if lastError == "" {
+				lastError = strings.TrimSpace(event.Message)
+			}
+			if lastError == "" {
+				lastError = "Codex reported an error"
+			}
+			if onEvent != nil {
+				onEvent(provider.Event{Kind: "error", Text: lastError})
+			}
 		}
 		if event.Type == "turn.started" {
 			turns++
@@ -130,14 +169,120 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 				}
 			}
 		}
-		if event.Type == "item.completed" && event.Item.Type == "agent_message" {
-			answer.WriteString(event.Item.Text)
+		if (strings.Contains(event.Type, "output_delta") || event.Type == "item.output") && !codexNonToolItem(event.Item.Type) {
+			id := event.Item.ID
+			if id == "" {
+				id = event.ItemID
+			}
+			kind := event.Item.Type
+			if kind == "" && strings.Contains(event.Type, "command_execution") {
+				kind = "command_execution"
+			}
+			name := event.Item.Name
+			if name == "" {
+				name = event.Item.Tool
+			}
+			tool := codexToolName(kind, name)
+			if !startedTools[id] {
+				startedTools[id] = true
+				if onEvent != nil {
+					onEvent(provider.Event{Kind: "tool", Tool: tool})
+				}
+			}
+			if event.Delta != "" && onEvent != nil {
+				onEvent(provider.Event{Kind: "tool_output", Tool: tool, Text: event.Delta})
+			}
+			continue
+		}
+		if strings.Contains(event.Type, "reasoning") && strings.Contains(event.Type, "delta") && event.Delta != "" {
+			id := event.Item.ID
+			if id == "" {
+				id = event.ItemID
+			}
+			reasoningText[id] += event.Delta
 			if onEvent != nil {
-				onEvent(provider.Event{Kind: "text", Text: event.Item.Text})
+				onEvent(provider.Event{Kind: "thinking", Text: event.Delta})
+			}
+			continue
+		}
+		if strings.Contains(event.Type, "agent_message") && strings.Contains(event.Type, "delta") && event.Delta != "" {
+			id := event.Item.ID
+			if id == "" {
+				id = event.ItemID
+			}
+			delta := codexTextDelta(agentText, id, event.Delta)
+			answer.WriteString(delta)
+			if onEvent != nil {
+				onEvent(provider.Event{Kind: "text", Text: delta})
+			}
+			continue
+		}
+		if event.Item.Type == "agent_message" {
+			text := event.Item.Text
+			if text == "" {
+				text = codexRawText(event.Item.Content)
+			}
+			if event.Type == "item.output" && event.Delta != "" {
+				delta := codexTextDelta(agentText, event.Item.ID, event.Delta)
+				answer.WriteString(delta)
+				if onEvent != nil && delta != "" {
+					onEvent(provider.Event{Kind: "text", Text: delta})
+				}
+				continue
+			}
+			if event.Type == "item.updated" || event.Type == "item.completed" {
+				if event.Type == "item.completed" {
+					answer.WriteString(text)
+				}
+				if onEvent != nil {
+					if delta := codexTextDelta(agentText, event.Item.ID, text); delta != "" {
+						onEvent(provider.Event{Kind: "text", Text: delta})
+					}
+				}
+			}
+			continue
+		}
+		if event.Item.Type == "reasoning" {
+			if event.Type == "item.updated" || event.Type == "item.completed" {
+				if onEvent != nil {
+					if delta := codexTextDelta(reasoningText, event.Item.ID, codexItemThinking(event.Item)); delta != "" {
+						onEvent(provider.Event{Kind: "thinking", Text: delta})
+					}
+				}
+			}
+			continue
+		}
+		if !codexToolItem(event.Item.Type) {
+			continue
+		}
+		tool := codexItemToolName(event.Item)
+		if !startedTools[event.Item.ID] {
+			startedTools[event.Item.ID] = true
+			if onEvent != nil {
+				onEvent(provider.Event{Kind: "tool", Tool: tool, Input: codexItemInput(event.Item)})
 			}
 		}
-		if event.Type == "item.started" && onEvent != nil {
-			onEvent(provider.Event{Kind: "tool", Tool: event.Item.Type})
+		if input := codexItemInput(event.Item); input != "" && input != toolInputs[event.Item.ID] {
+			toolInputs[event.Item.ID] = input
+			if onEvent != nil {
+				onEvent(provider.Event{Kind: "tool_input", Tool: tool, Input: input, Replace: true})
+			}
+		}
+		if event.Type == "item.updated" || event.Type == "item.completed" {
+			output := codexItemOutput(event.Item)
+			previous := toolOutputs[event.Item.ID]
+			if output != "" && output != previous {
+				toolOutputs[event.Item.ID] = output
+				if onEvent != nil {
+					onEvent(provider.Event{Kind: "tool_output", Tool: tool, Text: output, Replace: true})
+				}
+			}
+		}
+		if event.Type == "item.completed" && !completedTools[event.Item.ID] {
+			completedTools[event.Item.ID] = true
+			if onEvent != nil {
+				onEvent(provider.Event{Kind: "tool_done", Tool: tool, Failed: codexItemFailed(event.Item)})
+			}
 		}
 	}
 	if err := scanner.Err(); err != nil {
@@ -152,12 +297,60 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 			fallback.Cursor = nil
 			return p.Turn(ctx, fallback, onEvent)
 		}
+		if lastError != "" {
+			message = strings.TrimSpace(lastError + "; " + message)
+		}
+		if onEvent != nil && message != "" {
+			onEvent(provider.Event{Kind: "error", Text: message})
+		}
 		return provider.TurnResult{}, fmt.Errorf("codex failed: %w: %s", err, message)
 	}
 	if strings.TrimSpace(answer.String()) == "" {
+		if onEvent != nil && lastError != "" {
+			onEvent(provider.Event{Kind: "error", Text: lastError})
+		}
+		if lastError != "" {
+			return provider.TurnResult{}, fmt.Errorf("codex failed: %s", lastError)
+		}
 		return provider.TurnResult{}, errors.New("codex returned no assistant text")
 	}
 	return provider.TurnResult{Text: answer.String(), Cursor: cursor, Usage: usage}, nil
+}
+
+func codexToolName(kind, name string) string {
+	if name != "" {
+		return name
+	}
+	if kind == "command_execution" {
+		return "shell"
+	}
+	if kind == "file_change" {
+		return "file change"
+	}
+	if kind == "" {
+		return "tool"
+	}
+	return strings.ReplaceAll(kind, "_", " ")
+}
+
+func codexItemToolName(item codexItem) string {
+	name := item.Name
+	if name == "" {
+		name = item.Tool
+	}
+	return codexToolName(item.Type, name)
+}
+
+func codexItemInput(item codexItem) string {
+	if item.Command != "" {
+		return item.Command
+	}
+	for _, raw := range []json.RawMessage{item.Arguments, item.Args, item.Input} {
+		if input := codexRawJSON(raw); input != "" {
+			return input
+		}
+	}
+	return ""
 }
 
 func appendMCPConfig(arguments []string, servers []provider.MCPServer) []string {
@@ -192,4 +385,109 @@ func usageValue(values map[string]any, key string) int64 {
 		return 0
 	}
 	return int64(value)
+}
+
+func codexToolItem(kind string) bool {
+	switch kind {
+	case "", "agent_message", "reasoning", "user_message", "system_message":
+		return false
+	default:
+		return true
+	}
+}
+
+func codexNonToolItem(kind string) bool {
+	switch kind {
+	case "agent_message", "reasoning", "user_message", "system_message":
+		return true
+	default:
+		return false
+	}
+}
+
+func codexTextDelta(seen map[string]string, id, current string) string {
+	previous := seen[id]
+	seen[id] = current
+	if previous == "" {
+		return current
+	}
+	if strings.HasPrefix(current, previous) {
+		return strings.TrimPrefix(current, previous)
+	}
+	return current
+}
+
+func codexItemOutput(item codexItem) string {
+	if item.Text != "" {
+		return item.Text
+	}
+	for _, raw := range []json.RawMessage{item.AggregatedOutput, item.Output, item.Result, item.Content} {
+		if output := codexRawText(raw); output != "" {
+			return output
+		}
+	}
+	return ""
+}
+
+func codexItemThinking(item codexItem) string {
+	if item.Text != "" {
+		return item.Text
+	}
+	return codexRawText(item.Summary)
+}
+
+func codexRawText(raw json.RawMessage) string {
+	if len(raw) == 0 || string(raw) == "null" {
+		return ""
+	}
+	var value any
+	if json.Unmarshal(raw, &value) != nil {
+		return ""
+	}
+	return codexValueText(value)
+}
+
+func codexRawJSON(raw json.RawMessage) string {
+	if len(raw) == 0 || string(raw) == "null" {
+		return ""
+	}
+	var value any
+	if json.Unmarshal(raw, &value) != nil {
+		return string(raw)
+	}
+	if text, ok := value.(string); ok {
+		return text
+	}
+	return string(raw)
+}
+
+func codexValueText(value any) string {
+	switch value := value.(type) {
+	case string:
+		return value
+	case []any:
+		var parts []string
+		for _, item := range value {
+			if text := codexValueText(item); text != "" {
+				parts = append(parts, text)
+			}
+		}
+		return strings.Join(parts, "\n")
+	case map[string]any:
+		for _, key := range []string{"output", "text", "content", "result", "aggregated_output", "summary"} {
+			if item, ok := value[key]; ok {
+				if text := codexValueText(item); text != "" {
+					return text
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func codexItemFailed(item codexItem) bool {
+	if strings.EqualFold(item.Status, "failed") || strings.EqualFold(item.Status, "error") {
+		return true
+	}
+	return item.ExitCode != nil && *item.ExitCode != 0
 }

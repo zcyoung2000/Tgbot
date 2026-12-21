@@ -46,6 +46,39 @@ func TestTurnParsesStreamJSONAndUsage(t *testing.T) {
 	}
 }
 
+func TestTurnEmitsPartialTextAndToolResult(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test installs a shell script as the fake CLI")
+	}
+	binDir := t.TempDir()
+	cli := filepath.Join(binDir, "claude")
+	script := `#!/bin/sh
+case " $* " in *" --include-partial-messages "*) ;; *) echo missing-partial-option >&2; exit 2 ;; esac
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"session-123"}' '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"partial "}}}' '{"type":"assistant","session_id":"session-123","message":{"content":[{"type":"tool_use","id":"tool-1","name":"Bash","input":{}},{"type":"text","text":"partial answer"}]}}' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tool-1","content":[{"type":"text","text":"tool output"}],"is_error":false}]}}' '{"type":"result","subtype":"success","session_id":"session-123","result":"final answer"}'
+`
+	if err := os.WriteFile(cli, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	var events []provider.Event
+	_, err := New().Turn(context.Background(), provider.TurnInput{Prompt: "hi", CWD: t.TempDir()}, func(event provider.Event) {
+		events = append(events, event)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawText, sawTool, sawOutput, sawDone bool
+	for _, event := range events {
+		sawText = sawText || event.Kind == "text" && event.Text == "partial "
+		sawTool = sawTool || event.Kind == "tool" && event.Tool == "Bash"
+		sawOutput = sawOutput || event.Kind == "tool_output" && event.Text == "tool output"
+		sawDone = sawDone || event.Kind == "tool_done" && event.Tool == "Bash" && !event.Failed
+	}
+	if !sawText || !sawTool || !sawOutput || !sawDone {
+		t.Fatalf("events = %+v", events)
+	}
+}
+
 func TestTurnFallsBackWhenSessionIsUnavailable(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("test installs a shell script as the fake CLI")
