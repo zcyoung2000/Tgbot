@@ -6,12 +6,16 @@ if [ "$(id -u)" -ne 0 ]; then
 	exit 1
 fi
 
-if [ "$#" -ne 1 ]; then
-	printf '%s\n' "Usage: install-systemd.sh /path/to/tgbot-binary" >&2
+start_service=false
+if [ "$#" -eq 2 ] && [ "$1" = "--start" ]; then
+	start_service=true
+	binary=$2
+elif [ "$#" -eq 1 ]; then
+	binary=$1
+else
+	printf '%s\n' "Usage: install-systemd.sh [--start] /path/to/tgbot-binary" >&2
 	exit 2
 fi
-
-binary=$1
 if [ ! -f "$binary" ] || [ ! -x "$binary" ]; then
 	printf '%s\n' "The Tgbot binary must exist and be executable." >&2
 	exit 1
@@ -41,7 +45,16 @@ install -o root -g root -m 0644 "$(dirname "$0")/../deploy/tgbot.service" /etc/s
 systemctl daemon-reload
 systemctl enable tgbot
 
-cat <<'NOTICE'
+if [ "$start_service" = true ]; then
+	systemctl start tgbot
+	cat <<'NOTICE'
+Tgbot is installed, enabled, and running with an empty Bot registry. Install
+and authenticate the selected Provider CLI as the tgbot user, then complete
+Telegram account and Manager Bot setup before creating the first project Bot.
+See INSTALL.md for the full sequence.
+NOTICE
+else
+	cat <<'NOTICE'
 Tgbot is installed and enabled. It has not been started. Authenticate the
 provider CLI as the tgbot user, then run Telegram account setup and create at
 least one project Bot. See INSTALL.md for the full sequence. Start the service
@@ -49,3 +62,4 @@ after setup with:
 
     systemctl start tgbot
 NOTICE
+fi

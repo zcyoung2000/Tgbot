@@ -37,7 +37,7 @@ Build the current platform binary with:
 
     CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o tgbot ./cmd/tgbot
 
-The GitHub Actions workflow builds Linux and macOS binaries for amd64 and arm64 when manually triggered. Pushing a tgbot-v* tag builds those binaries and publishes them as GitHub Release assets using the repository GITHUB_TOKEN. Local stripped builds are about 22–25 MB across the supported platforms.
+The GitHub Actions workflow builds Linux and macOS binaries for amd64 and arm64 when manually triggered. Pushing a tgbot-v* tag publishes binaries, Linux user-service and system-service bundles, and SHA-256 checksums as GitHub Release assets using the repository GITHUB_TOKEN. On Linux, the latest release can be installed with the user-level command in [INSTALL.md](INSTALL.md#linux-with-a-systemd-user-service). Local stripped binaries are about 22–25 MB across the supported platforms.
 
 ## Telegram commands
 
@@ -54,6 +54,7 @@ The GitHub Actions workflow builds Linux and macOS binaries for amd64 and arm64 
 - Agent Managers can add stdio MCP servers to another Bot with `tgbot-manager mcp add <bot-id> --name <name> --command <command> [--arg <arg> ...] [--env KEY=VALUE ...]`. Each target Bot stores its own server definitions in its private data directory. Environment values written as `@env:VARIABLE_NAME` are resolved from the Tgbot service environment when that Bot starts a turn. They can use `tgbot-manager skill add <bot-id> <name>` and `skill update <bot-id> <name>` with a complete `SKILL.md` document on stdin, and `skill list` or `skill delete` for the target Bot's private Skill library.
 - Agents can call `tgbot-send <workspace-relative-path>` while handling a task. Tgbot sends the file directly to the owner and returns success or a validation error to the Agent. Only regular files under the configured workspace are accepted, symbolic links resolving outside it are rejected, and the Telegram file-size limit is enforced. The tool is exposed to all configured providers through their terminal environment and exists only during the active task.
 - A local Unix-socket control interface lists, stops, restarts, and reloads bot profiles.
+- On Linux user-service installs, tgbot update downloads the latest release, verifies its SHA-256 checksum, and replaces the binary under ~/.local/bin with rollback if the service does not start. Routine installation and updates run as the current account without sudo. Existing system-wide installs under /usr/local/bin retain their root-managed updater.
 
 Providers are instructed to use `tgbot-send` to deliver requested files during the task. The legacy TGBOT_FILE: workspace-relative/path final-answer marker is still accepted as a fallback, with up to five marked files attached after the reply.
 
@@ -77,15 +78,15 @@ Documents and photos are limited to 20 MiB each. Long-running turns refresh thei
 
 ## Operations
 
-See [INSTALL.md](INSTALL.md) for complete Linux and macOS installation steps, including provider login, Telegram account setup, service startup, and updates. The Linux installer creates and enables the systemd unit without starting it, so credentials and the first Bot can be prepared as the service user. Use absolute dataDir and workspace paths in a service deployment. Keep the data directory private (0700) and use the service account for all project commands.
+See [INSTALL.md](INSTALL.md) for complete Linux and macOS installation steps, including provider login, Telegram account setup, service startup, and updates. The default Linux installer uses the current account and enables a systemd user unit. Configure Provider CLIs and run Tgbot commands as that same account. Keep the data directory private (0700) and use absolute dataDir and workspace paths in a service deployment.
 
 The control socket uses mode 0600. It is stored under dataDir when the path fits the operating system's Unix socket limit, otherwise it uses the current operating-system user's private cache directory. Run these commands as the same user as the service:
 
-    tgbot --config /etc/tgbot/bots.json --control list
-    tgbot --config /etc/tgbot/bots.json --control status
-    tgbot --config /etc/tgbot/bots.json --control stop --bot project-dev
-    tgbot --config /etc/tgbot/bots.json --control restart --bot project-dev
-    tgbot --config /etc/tgbot/bots.json --control reload
+    tgbot --config "$HOME/.local/share/tgbot/bots.json" --control list
+    tgbot --config "$HOME/.local/share/tgbot/bots.json" --control status
+    tgbot --config "$HOME/.local/share/tgbot/bots.json" --control stop --bot project-dev
+    tgbot --config "$HOME/.local/share/tgbot/bots.json" --control restart --bot project-dev
+    tgbot --config "$HOME/.local/share/tgbot/bots.json" --control reload
 
 ## Separate production and test instances on macOS
 

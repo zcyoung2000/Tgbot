@@ -4,62 +4,58 @@ Tgbot runs on a Linux systemd host or as a macOS user LaunchAgent. The service u
 
 Provider CLIs are separate programs. Install the selected CLI and authenticate it as the operating-system user that runs Tgbot. Supported providers are Codex, Claude Code, Pi, and Antigravity.
 
-## Linux with systemd
+## Linux with a systemd user service
 
-The installer targets a Debian or Ubuntu host with systemd and installs the service as the tgbot user. Build for the server architecture from the repository root. Go 1.26 or later is required.
+On a Linux systemd host with amd64 or arm64, install the latest published release as the current account:
 
 ~~~sh
-mkdir -p dist
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o dist/tgbot-linux-amd64 ./cmd/tgbot
-sudo scripts/install-systemd.sh dist/tgbot-linux-amd64
+curl -fsSL https://raw.githubusercontent.com/zcyoung2000/Tgbot/master/scripts/install-linux.sh | sh
 ~~~
 
-Use GOARCH=arm64 and name the output dist/tgbot-linux-arm64 for an ARM64 host. The installer creates the service account, private data directory, configuration file, systemd unit, and /srv/projects root. It enables the service and leaves it stopped while credentials and the first Bot are configured.
+The installer verifies the release bundle with SHA-256 and installs Tgbot under ~/.local. It creates a private configuration and data directory, then enables and starts tgbot.service through systemctl --user. It requires curl or wget, tar, sha256sum, getent, install, and a running systemd user manager. The repository needs a published tgbot-v* GitHub Release for the installer to download.
 
-Install and authenticate the chosen Provider CLI for tgbot. The unit searches /var/lib/tgbot/.local/bin, /usr/local/bin, /usr/bin, and /bin. If the CLI is installed elsewhere, add its directory to the PATH in a systemd drop-in.
+Tgbot runs as the account that invoked the installer. Install and authenticate the chosen Provider CLI with that same account. The service PATH includes ~/.local/bin, ~/bin, /usr/local/bin, and standard system directories. Set up the provider's normal login before creating a Bot.
 
-Create a workspace directory for the project if it will live under /srv/projects.
-
-~~~sh
-sudo install -d -o tgbot -g tgbot -m 0750 /srv/projects/project-dev
-~~~
-
-Connect the Telegram account used for Bot creation. Run the commands in an interactive terminal as the service user. Login accepts a Telegram API application note or TGBOT_API_ID and TGBOT_API_HASH. For a headless server, the terminal QR can be scanned from the connected SSH session, or use --phone.
+The installer starts the supervisor with an empty Bot registry. Complete Telegram account and Manager Bot setup in an interactive terminal, then create the first Bot. Login accepts a Telegram API application note or TGBOT_API_ID and TGBOT_API_HASH. For a headless host, scan the QR shown in the SSH terminal or use --phone.
 
 ~~~sh
-sudo -u tgbot -H /usr/local/bin/tgbot login --config /etc/tgbot/bots.json --app-file "/path/to/Telegram API.md"
-sudo -u tgbot -H /usr/local/bin/tgbot manager --config /etc/tgbot/bots.json
-~~~
-
-The Manager Bot must already have Bot Management Mode enabled in Telegram. The manager command prompts for its token without echoing it. Create the project Bot and start the service.
-
-~~~sh
-sudo -u tgbot -H /usr/local/bin/tgbot create \
-  --config /etc/tgbot/bots.json \
+export PATH="$HOME/.local/bin:$PATH"
+tgbot login --config "$HOME/.local/share/tgbot/bots.json" --app-file "/path/to/Telegram API.md"
+tgbot manager --config "$HOME/.local/share/tgbot/bots.json"
+mkdir -p "$HOME/projects/project-dev"
+tgbot create \
+  --config "$HOME/.local/share/tgbot/bots.json" \
   --bot project-dev \
   --name "Project Dev" \
   --username project_dev_bot \
   --provider codex \
-  --workspace /srv/projects/project-dev
-sudo systemctl start tgbot
-sudo systemctl status tgbot
+  --workspace "$HOME/projects/project-dev"
 ~~~
 
-The Bot token and account credentials are stored in the Tgbot data directory, encrypted with a per-user master key. Keep /var/lib/tgbot private and back it up with its ownership and permissions intact. The service needs write access to every configured workspace. The sample unit permits writes under /var/lib/tgbot and /srv/projects.
+The Manager Bot must already have Bot Management Mode enabled. tgbot manager prompts for its token without echoing it. The running supervisor reloads after the first Bot is created. Bot tokens and account credentials are encrypted in ~/.local/share/tgbot/data. Keep this directory private and include it in backups. Tgbot needs write access to each configured workspace.
 
-Follow logs with:
+Check the service and follow logs with:
 
 ~~~sh
-sudo journalctl -u tgbot -f
+systemctl --user status tgbot
+journalctl --user -u tgbot -f
 ~~~
 
-Update the binary from a newly built version with:
+Update Tgbot from the latest published release with:
 
 ~~~sh
-sudo scripts/update-systemd.sh dist/tgbot-linux-amd64
+tgbot update
 ~~~
 
-The updater restores the previous binary if the restarted service fails its start check.
+The updater selects the release for the server architecture, verifies its SHA-256 checksum, and restores the previous binary if the restarted user service fails its start check. The existing tgbot update --bot <id> ... command continues to update project Bot settings.
+
+The service starts with the current user manager. If the host does not enable systemd lingering for your account, the service may stop after your final login session and will not start at boot. Enabling linger is a one-time host administrator setting. The Tgbot installation and routine updates do not require sudo.
+
+### Existing system-wide installations
+
+The older system service installer remains available for hosts where an administrator deliberately manages Tgbot under /usr/local/bin and /etc/systemd/system. That deployment uses a dedicated tgbot system account and requires root for installation and updates. Run scripts/install-systemd.sh and scripts/update-systemd.sh from a source checkout as documented by their usage messages. A system-wide installation can update with sudo /usr/local/bin/tgbot update.
+
+For a source build, Go 1.26 or later is required. Build for the server architecture from the repository root with CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o dist/tgbot-linux-amd64 ./cmd/tgbot. Use GOARCH=arm64 for an ARM64 host.
 
 ## macOS
 

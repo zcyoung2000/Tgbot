@@ -9,12 +9,14 @@ import (
 	"os/signal"
 	"path/filepath"
 	"syscall"
+	"time"
 
 	"tgbot/internal/config"
 	"tgbot/internal/managerbot"
 	"tgbot/internal/sendfile"
 	"tgbot/internal/skill"
 	"tgbot/internal/supervisor"
+	"tgbot/internal/updater"
 )
 
 func main() {
@@ -45,6 +47,15 @@ func main() {
 		return
 	}
 	if len(os.Args) > 1 && len(os.Args[1]) > 0 && os.Args[1][0] != '-' {
+		if os.Args[1] == "update" && len(os.Args) == 2 {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+			defer cancel()
+			if err := updater.Run(ctx); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			return
+		}
 		if err := admin(os.Args[1], os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
@@ -52,7 +63,7 @@ func main() {
 		return
 	}
 	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "tgbot login | owned | manager | list | show | create | update | refresh | delete\nService flags:")
+		fmt.Fprintln(os.Stderr, "tgbot login | owned | manager | list | show | create | update [--bot ID] | refresh | delete\nBare update downloads the latest Linux systemd release.\nService flags:")
 		flag.PrintDefaults()
 	}
 	configPath := flag.String("config", "config/bots.json", "path to bot configuration")

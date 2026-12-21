@@ -27,7 +27,9 @@ jobs:
           go test ./...
           go vet ./...
           go mod verify
-          sh -n scripts/install-systemd.sh scripts/update-systemd.sh
+          for script in scripts/install-linux.sh scripts/install-systemd.sh scripts/update-systemd.sh scripts/update-user.sh; do
+            sh -n "$script"
+          done
           python3 -c 'import ast, pathlib; ast.parse(pathlib.Path("scripts/install-macos.py").read_text())'
 
   build:
@@ -59,6 +61,24 @@ jobs:
         run: |
           mkdir -p dist
           go build -trimpath -ldflags="-s -w" -o "dist/tgbot-${GOOS}-${GOARCH}" ./cmd/tgbot
+      - name: Package Linux installer bundle
+        if: matrix.goos == 'linux'
+        env:
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          package="$RUNNER_TEMP/tgbot-linux-$GOARCH"
+          mkdir -p "$package/config" "$package/deploy" "$package/scripts"
+          install -m 0755 "dist/tgbot-linux-$GOARCH" "$package/tgbot"
+          install -m 0644 config/bots.example.json "$package/config/bots.example.json"
+          install -m 0644 deploy/tgbot.service "$package/deploy/tgbot.service"
+          install -m 0755 scripts/install-systemd.sh "$package/scripts/install-systemd.sh"
+          install -m 0755 scripts/update-systemd.sh "$package/scripts/update-systemd.sh"
+          install -m 0644 deploy/tgbot-user.service "$package/deploy/tgbot-user.service"
+          install -m 0755 scripts/update-user.sh "$package/scripts/update-user.sh"
+          tar -czf "dist/tgbot-linux-$GOARCH.tar.gz" -C "$package" \
+            tgbot config/bots.example.json deploy/tgbot.service \
+            scripts/install-systemd.sh scripts/update-systemd.sh \
+            deploy/tgbot-user.service scripts/update-user.sh
       - uses: actions/upload-artifact@v4
         with:
           name: tgbot-${{ matrix.goos }}-${{ matrix.goarch }}
@@ -77,6 +97,10 @@ jobs:
           pattern: tgbot-*
           path: dist
           merge-multiple: true
+      - name: Generate release checksums
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS
       - uses: softprops/action-gh-release@v2
         with:
           name: Tgbot ${{ github.ref_name }}
