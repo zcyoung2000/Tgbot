@@ -587,7 +587,6 @@ func (r *Runtime) processQueue(ctx context.Context) {
 				continue
 			}
 			progressState := &turnProgress{startedAt: time.Now()}
-			progressState.steps.Store(1)
 			progress, progressErr := r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: job.ChatID, Text: r.progressText(progressState.message(0))})
 			var stopProgress chan struct{}
 			var progressStopped chan struct{}
@@ -1062,16 +1061,11 @@ func (r *Runtime) finishJob(ctx context.Context, job store.Job, answer string, f
 }
 
 type turnProgress struct {
-	startedAt  time.Time
-	steps      atomic.Int64
-	mu         sync.RWMutex
-	tool       string
-	toolState  string
-	toolOutput string
-	answer     string
-	thinking   string
-	toolInput  string
-	activity   string
+	startedAt time.Time
+	steps     atomic.Int64
+	mu        sync.RWMutex
+	action    string
+	state     string
 }
 
 func (p *turnProgress) observe(event provider.Event) {
@@ -1079,132 +1073,72 @@ func (p *turnProgress) observe(event provider.Event) {
 	defer p.mu.Unlock()
 	switch event.Kind {
 	case "tool":
-		p.flushThinking()
-		p.flushTool()
 		p.steps.Add(1)
-		p.tool = progressOneLine(event.Tool)
-		p.toolState = "running"
-		p.toolOutput = ""
-		p.thinking = ""
-		p.toolInput = truncateProgressTail(event.Input, 1000)
-	case "tool_input":
-		if event.Tool != "" {
-			p.tool = progressOneLine(event.Tool)
-		}
-		if event.Replace {
-			p.toolInput = truncateProgressTail(event.Input, 1000)
-		} else {
-			p.toolInput = appendProgressTail(p.toolInput, event.Input, 1000)
-		}
-	case "tool_output":
-		if event.Tool != "" {
-			p.tool = progressOneLine(event.Tool)
-		}
-		if event.Replace {
-			p.toolOutput = truncateProgressTail(event.Text, 1000)
-		} else {
-			p.toolOutput = appendProgressTail(p.toolOutput, event.Text, 1000)
-		}
+		p.action = progressAction(event.Tool)
+		p.state = "running"
 	case "tool_done":
 		if event.Tool != "" {
-			p.tool = progressOneLine(event.Tool)
+			p.action = progressAction(event.Tool)
 		}
-		if event.Text != "" {
-			p.toolOutput = truncateProgressTail(event.Text, 1000)
-		}
-		p.toolState = "finished"
 		if event.Failed {
-			p.toolState = "failed"
-		}
-	case "text":
-		p.flushThinking()
-		p.answer = appendProgressTail(p.answer, event.Text, 2200)
-		p.thinking = ""
-	case "thinking":
-		if event.Replace {
-			p.thinking = truncateProgressTail(event.Text, 1600)
+			p.state = "failed"
 		} else {
-			p.thinking = appendProgressTail(p.thinking, event.Text, 1600)
-		}
-	case "turn":
-		if event.Turn > 0 && int64(event.Turn) > p.steps.Load() {
-			p.steps.Store(int64(event.Turn))
+			p.state = "completed"
 		}
 	case "status":
-		p.flushThinking()
-		p.flushTool()
-		if event.Text != "" {
-			p.activity = appendProgressActivity(p.activity, progressOneLine(event.Text), 2400)
+		if action := progressStatus(event.Text); action != "" {
+			p.action = action
+			p.state = "running"
 		}
 	case "error":
-		p.flushThinking()
-		p.flushTool()
-		if event.Text != "" {
-			p.activity = appendProgressActivity(p.activity, "Error · "+progressOneLine(event.Text), 2400)
-		}
+		p.action = "Provider error"
+		p.state = "failed"
 	}
 }
 
 func (p *turnProgress) message(elapsed time.Duration) string {
 	p.mu.RLock()
-	tool, toolState, toolOutput, answer, thinking, toolInput, activity := p.tool, p.toolState, p.toolOutput, p.answer, p.thinking, p.toolInput, p.activity
+	action, state := p.action, p.state
 	p.mu.RUnlock()
 
-	var message strings.Builder
-	message.WriteString(progressText(elapsed, p.steps.Load()))
-	if activity != "" {
-		fmt.Fprintf(&message, "%c%cActivity%c%s", 10, 10, 10, activity)
-	}
-	if thinking != "" {
-		fmt.Fprintf(&message, "%c%cThinking · %s", 10, 10, thinking)
-	}
-	if tool != "" {
-		fmt.Fprintf(&message, "%c%cTool · %s", 10, 10, tool)
-		if toolState != "" {
-			message.WriteString(" · " + toolState)
-		}
-		if toolInput != "" {
-			fmt.Fprintf(&message, "%cInput · %s", 10, toolInput)
+	message := progressText(elapsed, p.steps.Load())
+	if action != "" {
+		message += "\n\n" + action
+		if state == "failed" {
+			message += " failed"
 		}
 	}
-	if toolOutput != "" {
-		fmt.Fprintf(&message, "%cResult · ", 10)
-		message.WriteString(toolOutput)
-	}
-	if answer != "" {
-		fmt.Fprintf(&message, "%c%c%s", 10, 10, answer)
-	}
-	return truncateProgressTail(message.String(), 3800)
+	return message
 }
 
-func (p *turnProgress) flushThinking() {
-	if p.thinking == "" {
-		return
+func progressAction(tool string) string {
+	tool = strings.ToLower(strings.TrimSpace(tool))
+	switch {
+	case strings.Contains(tool, "bash"), strings.Contains(tool, "shell"), strings.Contains(tool, "exec"), strings.Contains(tool, "command"):
+		return "Running command"
+	case strings.Contains(tool, "read"), strings.Contains(tool, "grep"), strings.Contains(tool, "find"), strings.Contains(tool, "ls"), strings.Contains(tool, "search"):
+		return "Reading files"
+	case strings.Contains(tool, "write"), strings.Contains(tool, "edit"), strings.Contains(tool, "patch"), strings.Contains(tool, "file"):
+		return "Updating files"
+	case strings.Contains(tool, "send"):
+		return "Sending file"
+	case tool != "":
+		return "Running " + progressOneLine(tool)
+	default:
+		return "Working"
 	}
-	p.activity = appendProgressActivity(p.activity, "Thinking · "+p.thinking, 2400)
-	p.thinking = ""
 }
 
-func (p *turnProgress) flushTool() {
-	if p.tool == "" {
-		return
+func progressStatus(value string) string {
+	value = strings.ToLower(value)
+	switch {
+	case strings.Contains(value, "retry"):
+		return "Retrying turn"
+	case strings.Contains(value, "compact"):
+		return "Compacting context"
+	default:
+		return ""
 	}
-	var entry strings.Builder
-	fmt.Fprintf(&entry, "Tool · %s", p.tool)
-	if p.toolState != "" {
-		entry.WriteString(" · " + p.toolState)
-	}
-	if p.toolInput != "" {
-		fmt.Fprintf(&entry, "\nInput · %s", p.toolInput)
-	}
-	if p.toolOutput != "" {
-		fmt.Fprintf(&entry, "\nResult · %s", p.toolOutput)
-	}
-	p.activity = appendProgressActivity(p.activity, entry.String(), 2400)
-	p.tool = ""
-	p.toolState = ""
-	p.toolInput = ""
-	p.toolOutput = ""
 }
 
 var progressSecretPatterns = []*regexp.Regexp{
@@ -1228,17 +1162,6 @@ func (r *Runtime) progressText(value string) string {
 
 func progressOneLine(value string) string {
 	return truncateProgressTail(strings.Join(strings.Fields(value), " "), 100)
-}
-
-func appendProgressTail(current, value string, limit int) string {
-	return truncateProgressTail(current+value, limit)
-}
-
-func appendProgressActivity(current, value string, limit int) string {
-	if current == "" {
-		return truncateProgressTail(value, limit)
-	}
-	return truncateProgressTail(current+"\n\n"+value, limit)
 }
 
 func truncateProgressTail(value string, limit int) string {

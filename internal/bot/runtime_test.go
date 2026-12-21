@@ -35,24 +35,21 @@ func TestProgressTextShowsElapsedTimeAndSteps(t *testing.T) {
 	}
 }
 
-func TestTurnProgressIncludesProviderActivity(t *testing.T) {
+func TestTurnProgressShowsOnlyNecessaryActivity(t *testing.T) {
 	progress := &turnProgress{startedAt: time.Now()}
-	progress.steps.Store(1)
 	progress.observe(provider.Event{Kind: "tool", Tool: "shell", Input: "printf report"})
 	progress.observe(provider.Event{Kind: "tool_output", Tool: "shell", Text: "created report.md", Replace: true})
-	progress.observe(provider.Event{Kind: "text", Text: "I found the report."})
 	progress.observe(provider.Event{Kind: "tool_done", Tool: "shell", Failed: true})
 	progress.observe(provider.Event{Kind: "thinking", Text: "checking the next step"})
 	message := progress.message(3 * time.Second)
-	if !strings.Contains(message, "Thinking · checking the next step") {
-		t.Fatalf("thinking progress missing from %q", message)
-	}
-	if !strings.Contains(message, "Input · printf report") {
-		t.Fatalf("tool input missing from %q", message)
-	}
-	for _, expected := range []string{"Working 3s · 2 steps", "Tool · shell · failed", "Result · created report.md", "I found the report."} {
+	for _, expected := range []string{"Working 3s · 1 step", "Running command failed"} {
 		if !strings.Contains(message, expected) {
 			t.Fatalf("progress message %q does not contain %q", message, expected)
+		}
+	}
+	for _, hidden := range []string{"Thinking", "Input", "Result", "printf report", "created report.md"} {
+		if strings.Contains(message, hidden) {
+			t.Fatalf("progress message %q exposes unnecessary %q", message, hidden)
 		}
 	}
 }
@@ -882,7 +879,7 @@ func TestOwnerPrivateMessageRunsThroughQueueAndTelegramDelivery(t *testing.T) {
 	<-workerDone
 	mu.Lock()
 	defer mu.Unlock()
-	if len(sentTexts) < 2 || sentTexts[0] != "Working 0s · 1 step" || sentTexts[len(sentTexts)-1] != "test reply" {
+	if len(sentTexts) < 2 || sentTexts[0] != "Working 0s · 0 steps" || sentTexts[len(sentTexts)-1] != "test reply" {
 		t.Fatalf("sent messages = %#v", sentTexts)
 	}
 	if !strings.Contains(sentMarkups[len(sentMarkups)-1], "keyboard") {
