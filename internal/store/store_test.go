@@ -2,7 +2,11 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -32,6 +36,48 @@ func TestMessagesPersistInChronologicalOrder(t *testing.T) {
 	}
 	if len(messages) != 2 || messages[0].Content != "reply" || messages[1].Content != "second" {
 		t.Fatalf("unexpected messages: %#v", messages)
+	}
+}
+
+func TestOpenMigratesLegacySQLiteSchemaAndRejectsBlockedPaths(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "conversation.sqlite"), []byte("blocked"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(root); err == nil {
+		t.Fatal("opened a non-SQLite conversation file")
+	}
+	blockedRoot := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(blockedRoot, []byte("file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(filepath.Join(blockedRoot, "data")); err == nil {
+		t.Fatal("created SQLite below a regular file")
+	}
+
+	legacyRoot := t.TempDir()
+	db, err := sql.Open("sqlite", filepath.Join(legacyRoot, "conversation.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacySchema := "CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, role TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL);" +
+		"CREATE TABLE state (key TEXT PRIMARY KEY, value TEXT NOT NULL);" +
+		"CREATE TABLE jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, update_id INTEGER NOT NULL UNIQUE, chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, text TEXT NOT NULL, answer TEXT NOT NULL DEFAULT '', files TEXT NOT NULL DEFAULT '[]', usage TEXT NOT NULL DEFAULT 'null', progress_message_id INTEGER NOT NULL DEFAULT 0, delivered INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, error TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);"
+	if _, err := db.Exec(legacySchema); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	migrated, err := Open(legacyRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer migrated.Close()
+	job, inserted, err := migrated.Enqueue(context.Background(), 8, 42, 9, "after migration")
+	if err != nil || !inserted || job.Text != "after migration" {
+		t.Fatalf("enqueue after legacy migration = %#v, %v, %v", job, inserted, err)
 	}
 }
 
@@ -212,6 +258,36 @@ func TestContextCompactsOldMessagesAndKeepsRecentVerbatim(t *testing.T) {
 	}
 }
 
+func TestContextBeforeUpdateDefaultsLimitAndRecoversCorruptSummaryState(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	for update := int64(1); update <= 22; update++ {
+		if _, _, err := s.Enqueue(ctx, update, 10, int(update), strings.Repeat("x", 300)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.db.Exec("INSERT INTO state(key,value) VALUES('conversation_summary','not-json'),('conversation_summary_through','not-json')"); err != nil {
+		t.Fatal(err)
+	}
+	summary, recent, err := s.ContextBeforeUpdate(ctx, 22, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recent) != 20 || recent[0].Content != strings.Repeat("x", 300) {
+		t.Fatalf("default recent context = %d messages, first length %d", len(recent), len(recent[0].Content))
+	}
+	if !strings.Contains(summary, "user: "+strings.Repeat("x", 240)) {
+		t.Fatalf("corrupt summary was not rebuilt from bounded transcript: %q", summary)
+	}
+	if _, _, err := s.ContextBeforeUpdate(ctx, 999, 20); err == nil {
+		t.Fatal("built context for an update that was never enqueued")
+	}
+}
+
 func TestSwitchProviderClearsThatProvidersNativeCursor(t *testing.T) {
 	s, err := Open(t.TempDir())
 	if err != nil {
@@ -326,5 +402,129 @@ func TestClearConversationCancelsQueuedJobsAndRemovesTranscript(t *testing.T) {
 	}
 	if len(messages) != 0 {
 		t.Fatalf("messages remain: %+v", messages)
+	}
+}
+
+func TestClearConversationReturnsBeginTransactionCancellation(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := s.ClearConversation(ctx); err == nil {
+		t.Fatal("cleared a conversation with cancelled context")
+	}
+}
+
+func TestDeliveryProgressAndStateDeletionCoverAllOutboxFields(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	job, _, err := s.Enqueue(ctx, 101, 20, 4, "work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	started, err := s.StartJob(ctx, job.ID)
+	if err != nil || !started {
+		t.Fatalf("first StartJob = %v, %v", started, err)
+	}
+	started, err = s.StartJob(ctx, job.ID)
+	if err != nil || started {
+		t.Fatalf("second StartJob = %v, %v", started, err)
+	}
+	if err := s.SetProgressMessage(ctx, job.ID, 55); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CompleteJob(ctx, job.ID, "failed answer", []string{"a", "b"}, nil, "failed", "provider failed", "provider_cursor_codex", nil); err != nil {
+		t.Fatal(err)
+	}
+	jobs, err := s.UndeliveredJobs(ctx)
+	if err != nil || len(jobs) != 1 || jobs[0].Status != "failed" || jobs[0].ProgressMessageID != 55 {
+		t.Fatalf("failed outbox = %#v, %v", jobs, err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := s.AdvanceDeliveryText(ctx, job.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.MarkRichDocumentsDelivered(ctx, job.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkRichReplyDelivered(ctx, job.ID, 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AdvanceDeliveryFiles(ctx, job.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkDelivered(ctx, job.ID); err != nil {
+		t.Fatal(err)
+	}
+	if jobs, err := s.UndeliveredJobs(ctx); err != nil || len(jobs) != 0 {
+		t.Fatalf("delivered jobs = %#v, %v", jobs, err)
+	}
+	if err := s.SetState(ctx, "provider_cursor_codex", "cursor"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetState(ctx, "provider_cursor_pi", "pi"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ClearProviderSessions(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var cursor string
+	if found, err := s.GetState(ctx, "provider_cursor_codex", &cursor); err != nil || found {
+		t.Fatalf("Codex cursor remains: %q, %v, %v", cursor, found, err)
+	}
+	if err := s.SetState(ctx, "temporary", "value"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteState(ctx, "temporary"); err != nil {
+		t.Fatal(err)
+	}
+	if found, err := s.GetState(ctx, "temporary", &cursor); err != nil || found {
+		t.Fatalf("deleted state remains: %q, %v, %v", cursor, found, err)
+	}
+}
+
+func TestCompleteJobRejectsInvalidUsageAndStoresCursorOnlyOnCompletion(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	job, _, err := s.Enqueue(ctx, 202, 20, 5, "work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CompleteJob(ctx, job.ID, "answer", nil, []byte("{"), "completed", "", "cursor", []byte("\"session\"")); err == nil {
+		t.Fatal("accepted invalid usage JSON")
+	}
+	if err := s.CompleteJob(ctx, job.ID, "", nil, nil, "cancelled", "cancelled", "cursor", []byte("\"should-not-save\"")); err != nil {
+		t.Fatal(err)
+	}
+	var cursor string
+	if found, err := s.GetState(ctx, "cursor", &cursor); err != nil || found {
+		t.Fatalf("cursor stored for cancelled job: %q, %v, %v", cursor, found, err)
+	}
+}
+
+func TestGetStateReportsMalformedStoredJSON(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, err := s.db.Exec("INSERT INTO state(key,value) VALUES('broken','not-json')"); err != nil {
+		t.Fatal(err)
+	}
+	var value string
+	if found, err := s.GetState(context.Background(), "broken", &value); err == nil || found {
+		t.Fatalf("malformed state = found %v, error %v", found, err)
 	}
 }

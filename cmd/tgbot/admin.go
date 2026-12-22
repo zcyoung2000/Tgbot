@@ -32,6 +32,31 @@ type options struct {
 	profile                          config.BotConfig
 }
 
+var openTelegramAccount = account.Open
+var createTelegramAuthenticator = authenticator
+var ownedTelegramBots = managedbot.Owned
+var configureManagerBot = managedbot.Configure
+var updateRemoteBotInfo = managedbot.UpdateBotInfo
+var deleteRemoteTelegramBot = func(ctx context.Context, api *tg.Client, username string) error {
+	return managedbot.DeleteBot(ctx, api, username)
+}
+var createRemoteProjectBot = func(ctx context.Context, manager managedbot.Manager, api managedbot.API, bots []*tg.User, owner int64, name, username string) (*tg.User, error) {
+	return manager.Create(ctx, api, bots, owner, name, username)
+}
+var refreshRemoteProjectBot = func(ctx context.Context, manager managedbot.Manager, bots []*tg.User, owner, id int64) (string, error) {
+	return manager.Refresh(ctx, bots, owner, id)
+}
+
+type controlResult struct {
+	Message string
+	Bots    []supervisor.Status
+}
+
+var controlBotSupervisor = func(dataDir, command, botID string) (controlResult, error) {
+	result, err := supervisor.Control(dataDir, command, botID)
+	return controlResult{Message: result.Message, Bots: result.Bots}, err
+}
+
 func parse(command string, args []string) (options, error) {
 	var o options
 	f := flag.NewFlagSet(command, flag.ContinueOnError)
@@ -190,7 +215,7 @@ func admin(command string, args []string) error {
 		return err
 	}
 	if command == "login" {
-		auth, err = authenticator(o.phone)
+		auth, err = createTelegramAuthenticator(o.phone)
 		if err != nil {
 			return err
 		}
@@ -198,7 +223,7 @@ func admin(command string, args []string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	u, err := account.Open(ctx, vault, app, auth)
+	u, err := openTelegramAccount(ctx, vault, app, auth)
 	if command == "login" && !o.phone {
 		fmt.Fprint(os.Stderr, "\033[2J\033[H")
 	}
@@ -213,7 +238,7 @@ func admin(command string, args []string) error {
 	if index >= 0 && projects[index].Profile.OwnerID != u.ID() {
 		return errors.New("项目属于其他 Telegram 账号")
 	}
-	bots, err := managedbot.Owned(ctx, u.API())
+	bots, err := ownedTelegramBots(ctx, u.API())
 	if err != nil {
 		return err
 	}
@@ -223,7 +248,7 @@ func admin(command string, args []string) error {
 		if err != nil {
 			return err
 		}
-		manager, err := managedbot.Configure(ctx, bots, u.ID(), strings.TrimSpace(token))
+		manager, err := configureManagerBot(ctx, bots, u.ID(), strings.TrimSpace(token))
 		if err != nil {
 			return err
 		}
@@ -327,7 +352,7 @@ func (o options) update(ctx context.Context, v *credentials.Vault, cfg config.Co
 		return err
 	}
 	if o.changed["telegram-name"] || o.changed["about"] || o.changed["description"] {
-		if err := managedbot.UpdateBotInfo(ctx, api, bots, project.Profile.TelegramID, o.telegramName, o.about, o.description, o.changed); err != nil {
+		if err := updateRemoteBotInfo(ctx, api, bots, project.Profile.TelegramID, o.telegramName, o.about, o.description, o.changed); err != nil {
 			return err
 		}
 	}
@@ -335,7 +360,7 @@ func (o options) update(ctx context.Context, v *credentials.Vault, cfg config.Co
 	if err := config.SaveProjects(v, projects); err != nil {
 		return fmt.Errorf("Telegram fields may have been updated, but local project settings were not saved: %w", err)
 	}
-	result, err := supervisor.Control(cfg.DataDir, "reload", "")
+	result, err := controlBotSupervisor(cfg.DataDir, "reload", "")
 	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED) {
 		fmt.Printf("项目 %s 已更新，服务启动时将加载新配置。\n", botID)
 		return nil
@@ -355,7 +380,7 @@ func (o options) update(ctx context.Context, v *credentials.Vault, cfg config.Co
 	return errors.New("项目已更新，但 Supervisor 状态中找不到该 Bot")
 }
 
-func (o options) remove(ctx context.Context, v *credentials.Vault, cfg config.Config, u *user.User, bots []*tg.User, projects []config.Project, index int) error {
+func (o options) remove(ctx context.Context, v *credentials.Vault, cfg config.Config, u account.Session, bots []*tg.User, projects []config.Project, index int) error {
 	project := projects[index]
 	var target *tg.User
 	for _, bot := range bots {
@@ -373,10 +398,10 @@ func (o options) remove(ctx context.Context, v *credentials.Vault, cfg config.Co
 			if !strings.EqualFold(username, target.Username) {
 				return fmt.Errorf("--confirm must exactly match @%s", target.Username)
 			}
-			if err := managedbot.DeleteBot(ctx, u.API(), target.Username); err != nil {
+			if err := deleteRemoteTelegramBot(ctx, u.API(), target.Username); err != nil {
 				return err
 			}
-			remaining, err := managedbot.Owned(ctx, u.API())
+			remaining, err := ownedTelegramBots(ctx, u.API())
 			if err != nil {
 				return errors.New("BotFather 删除操作已完成或待确认，但无法刷新账号 Bot 清单。重试相同 delete 命令可完成本地清理。")
 			}
@@ -394,7 +419,7 @@ func (o options) remove(ctx context.Context, v *credentials.Vault, cfg config.Co
 		}
 		return err
 	}
-	result, err := supervisor.Control(cfg.DataDir, "reload", "")
+	result, err := controlBotSupervisor(cfg.DataDir, "reload", "")
 	if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ECONNREFUSED) {
 		return fmt.Errorf("project removed from registry, service reload failed: %w", err)
 	}
@@ -415,7 +440,7 @@ func (o options) remove(ctx context.Context, v *credentials.Vault, cfg config.Co
 	return nil
 }
 
-func (o options) register(ctx context.Context, v *credentials.Vault, cfg config.Config, u *user.User, bots []*tg.User, projects []config.Project, index int) error {
+func (o options) register(ctx context.Context, v *credentials.Vault, cfg config.Config, u account.Session, bots []*tg.User, projects []config.Project, index int) error {
 	var manager managedbot.Manager
 	if err := v.Load("manager", &manager); err != nil {
 		return errors.New("请先运行 tgbot manager 绑定 Manager 凭据")
@@ -434,7 +459,7 @@ func (o options) register(ctx context.Context, v *credentials.Vault, cfg config.
 		if err := profile.ValidateProject(); err != nil {
 			return err
 		}
-		created, err := manager.Create(ctx, u.API(), bots, u.ID(), profile.Name, o.username)
+		created, err := createRemoteProjectBot(ctx, manager, u.API(), bots, u.ID(), profile.Name, o.username)
 		if err != nil {
 			return err
 		}
@@ -452,7 +477,7 @@ func (o options) register(ctx context.Context, v *credentials.Vault, cfg config.
 	if manager.ID != project.ManagerID {
 		return errors.New("Manager 与创建记录不匹配")
 	}
-	token, err := manager.Refresh(ctx, bots, u.ID(), project.Profile.TelegramID)
+	token, err := refreshRemoteProjectBot(ctx, manager, bots, u.ID(), project.Profile.TelegramID)
 	if err != nil {
 		return fmt.Errorf("%w。请运行 refresh --bot %s", err, project.Profile.ID)
 	}
@@ -464,7 +489,7 @@ func save(v *credentials.Vault, root string, projects []config.Project, id strin
 	if err := config.SaveProjects(v, projects); err != nil {
 		return err
 	}
-	result, err := supervisor.Control(root, "reload", "")
+	result, err := controlBotSupervisor(root, "reload", "")
 	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED) {
 		fmt.Printf("项目 %s 已保存，服务启动时将自动加载。\n", id)
 		return nil

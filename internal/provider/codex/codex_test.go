@@ -3,6 +3,7 @@ package codex
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -190,5 +191,141 @@ func hasFailedToolDone(events []provider.Event, tool string) bool {
 func TestCodexToolCallUsesReportedToolName(t *testing.T) {
 	if got := codexItemToolName(codexItem{Type: "tool_call", Tool: "exec"}); got != "exec" {
 		t.Fatalf("tool name = %q", got)
+	}
+}
+
+func TestCodexParsingHelpersCoverJSONShapesAndFailures(t *testing.T) {
+	if got := codexToolName("command_execution", ""); got != "shell" {
+		t.Fatalf("command tool = %q", got)
+	}
+	if got := codexToolName("file_change", ""); got != "file change" {
+		t.Fatalf("file tool = %q", got)
+	}
+	if got := codexToolName("custom_tool", ""); got != "custom tool" {
+		t.Fatalf("custom tool = %q", got)
+	}
+	if got := codexToolName("", "reported"); got != "reported" {
+		t.Fatalf("reported tool = %q", got)
+	}
+	if got := codexItemInput(codexItem{Command: "ls"}); got != "ls" {
+		t.Fatalf("command input = %q", got)
+	}
+	if got := codexItemInput(codexItem{Arguments: []byte("{\"x\":1")}); got != "{\"x\":1" {
+		t.Fatalf("arguments input = %q", got)
+	}
+	if got := codexItemInput(codexItem{Input: []byte("\"text\"")}); got != "text" {
+		t.Fatalf("string input = %q", got)
+	}
+	if got := codexItemOutput(codexItem{Text: "direct"}); got != "direct" {
+		t.Fatalf("direct output = %q", got)
+	}
+	if got := codexItemOutput(codexItem{Content: []byte("{\"output\":\"nested\"}")}); got != "nested" {
+		t.Fatalf("nested output = %q", got)
+	}
+	if got := codexItemThinking(codexItem{Summary: []byte("{\"summary\":\"thought\"}")}); got != "thought" {
+		t.Fatalf("thinking = %q", got)
+	}
+	if got := codexRawText([]byte("[\"a\",{\"text\":\"b\"}]")); got != "a\nb" {
+		t.Fatalf("raw text = %q", got)
+	}
+	if got := codexRawText([]byte("{\"other\":\"value\"}")); got != "" {
+		t.Fatalf("unknown raw text = %q", got)
+	}
+	if got := codexRawJSON([]byte("{\"x\":1}")); got != "{\"x\":1}" {
+		t.Fatalf("raw json = %q", got)
+	}
+	if got := codexRawJSON([]byte("bad")); got != "bad" {
+		t.Fatalf("invalid raw json = %q", got)
+	}
+	if !codexToolItem("custom") || codexToolItem("agent_message") || !codexNonToolItem("reasoning") || codexNonToolItem("tool") {
+		t.Fatal("item classification is wrong")
+	}
+	if !codexItemFailed(codexItem{Status: "ERROR"}) || !codexItemFailed(codexItem{ExitCode: ptrInt(-1)}) || codexItemFailed(codexItem{ExitCode: ptrInt(0)}) {
+		t.Fatal("failed item classification is wrong")
+	}
+	if usageValue(map[string]any{"input_tokens": float64(9)}, "input_tokens") != 9 || usageValue(map[string]any{"input_tokens": "9"}, "input_tokens") != 0 {
+		t.Fatal("usage value conversion is wrong")
+	}
+	if !cursorUnavailable("THREAD NOT FOUND") || cursorUnavailable("unrelated failure") {
+		t.Fatal("cursor error classification is wrong")
+	}
+	if got := codexTextDelta(map[string]string{"id": "partial"}, "id", "partial answer"); got != " answer" {
+		t.Fatalf("text delta = %q", got)
+	}
+}
+
+func ptrInt(value int) *int { return &value }
+
+func TestTurnReportsCodexErrorEmptyOutputAndProcessFailure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test installs a shell script as the fake CLI")
+	}
+	for _, test := range []struct{ name, script, want string }{
+		{"reported error", "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"error\",\"message\":\"reported boom\"}'\n", "reported boom"},
+		{"process failure", "#!/bin/sh\necho process boom >&2\nexit 3\n", "process boom"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			binDir := t.TempDir()
+			cli := filepath.Join(binDir, "codex")
+			if err := os.WriteFile(cli, []byte(test.script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			_, err := New().Turn(context.Background(), provider.TurnInput{Prompt: "hi", CWD: t.TempDir()}, nil)
+			if err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("error = %v, want %q", err, test.want)
+			}
+		})
+	}
+}
+
+func TestTurnIgnoresMalformedFramesAndStopsOnCancellation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test installs a shell script as the fake CLI")
+	}
+	binDir := t.TempDir()
+	cli := filepath.Join(binDir, "codex")
+	script := "#!/bin/sh\nprintf '%s\\n' 'malformed' '{\"type\":\"agent_message.delta\",\"item_id\":\"a\",\"delta\":\"ok\"}'\n"
+	if err := os.WriteFile(cli, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	result, err := New().Turn(context.Background(), provider.TurnInput{Prompt: "hi", CWD: t.TempDir()}, nil)
+	if err != nil || result.Text != "ok" {
+		t.Fatalf("malformed frame result = %#v, %v", result, err)
+	}
+	blocking := "#!/bin/sh\nwhile :; do :; done\n"
+	if err := os.WriteFile(cli, []byte(blocking), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if _, err := New().Turn(ctx, provider.TurnInput{Prompt: "hi", CWD: t.TempDir()}, nil); err == nil {
+		t.Fatal("canceled Codex process returned success")
+	}
+}
+
+func TestStopWithoutRunningTurnIsSafe(t *testing.T) {
+	if err := New().Stop(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestProviderNameAndStopRunningProcess(t *testing.T) {
+	if got := New().Name(); got != "codex" {
+		t.Fatalf("provider name = %q", got)
+	}
+	command := exec.Command("sh", "-c", "while :; do :; done")
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	provider := &Provider{current: command}
+	if err := provider.Stop(); err != nil {
+		_ = command.Process.Kill()
+		_ = command.Wait()
+		t.Fatal(err)
+	}
+	if err := command.Wait(); err == nil {
+		t.Fatal("stopped Codex process exited successfully")
 	}
 }

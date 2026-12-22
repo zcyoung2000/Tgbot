@@ -78,6 +78,17 @@ TGBOT_GO=/opt/homebrew/bin/go python3 scripts/install-macos.py test
 
 Use tgbot-production and tgbot-test to manage the instances. Each profile has a separate binary, Bot registry, credential vault, data directory, workspace root, logs, and LaunchAgent. See the production and test instance section in [README.md](README.md#separate-production-and-test-instances-on-macos) for account setup and profile details.
 
+After logging in to a profile's Telegram account, inspect and configure a project's Agent Manager role with that profile's wrapper:
+
+~~~sh
+tgbot-test list
+tgbot-test show --bot project-id
+tgbot-test update --bot project-id --manager
+tgbot-test update --bot project-id --no-manager
+~~~
+
+Use `tgbot-production` in place of `tgbot-test` for production. The `manager` command configures the profile's BotFather Management Mode credential, while `--manager` grants one project Bot the Agent Manager tools.
+
 ## Local development
 
 Run the test suite and static checks with:

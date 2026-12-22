@@ -1,6 +1,7 @@
 package antigravity
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -69,5 +70,91 @@ func TestWithGeminiHomeReplacesInheritedAccount(t *testing.T) {
 	unchanged := WithGeminiHome(environment, "")
 	if strings.Join(unchanged, "\n") != strings.Join(environment, "\n") {
 		t.Fatalf("default account environment changed: %#v", unchanged)
+	}
+}
+
+func TestAccountsRejectInvalidNamesAndUnknownProfiles(t *testing.T) {
+	dataDir := t.TempDir()
+	for _, name := range []string{"", "CLI default", "\n", strings.Repeat("x", 41)} {
+		if _, err := AddAccount(dataDir, name); err == nil {
+			t.Errorf("accepted invalid account name %q", name)
+		}
+	}
+	if _, err := FindAccount(dataDir, "missing"); err == nil {
+		t.Fatal("found an unknown account")
+	}
+	if directory, err := ProfileDirectory(dataDir, ""); err != nil || directory != "" {
+		t.Fatalf("default profile directory = %q, %v", directory, err)
+	}
+	if _, err := ProfileDirectory(dataDir, "missing"); err == nil {
+		t.Fatal("resolved an unknown profile")
+	}
+}
+
+func TestAccountsRejectMalformedDuplicateRegistries(t *testing.T) {
+	dataDir := t.TempDir()
+	path := accountsPath(dataDir)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, accounts := range [][]Account{
+		{{ID: "short", Name: "one"}},
+		{{ID: strings.Repeat("g", 32), Name: "one"}},
+		{{ID: strings.Repeat("a", 32), Name: "one"}, {ID: strings.Repeat("a", 32), Name: "two"}},
+		{{ID: strings.Repeat("a", 32), Name: "one"}, {ID: strings.Repeat("b", 32), Name: "ONE"}},
+	} {
+		data, err := json.Marshal(accounts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Accounts(dataDir); err == nil {
+			t.Errorf("accepted invalid registry %#v", accounts)
+		}
+	}
+	if err := os.WriteFile(path, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Accounts(dataDir); err == nil {
+		t.Fatal("accepted malformed account registry")
+	}
+}
+
+func TestAccountWritersRejectBlockedDirectoriesAndLockPaths(t *testing.T) {
+	root := t.TempDir()
+	blocked := filepath.Join(root, "file")
+	if err := os.WriteFile(blocked, []byte("file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeAccounts(filepath.Join(blocked, "nested"), nil); err == nil {
+		t.Fatal("wrote account registry below a regular file")
+	}
+
+	dataDir := t.TempDir()
+	lockPath := filepath.Join(filepath.Dir(accountsPath(dataDir)), "accounts.lock")
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(lockPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lockAccounts(dataDir); err == nil {
+		t.Fatal("locked a directory as the account lock file")
+	}
+}
+
+func TestAccountWriterCannotReplaceRegistryDirectory(t *testing.T) {
+	dataDir := t.TempDir()
+	path := accountsPath(dataDir)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeAccounts(dataDir, []Account{{ID: strings.Repeat("a", 32), Name: "Work"}}); err == nil {
+		t.Fatal("replaced a directory with the account registry file")
 	}
 }

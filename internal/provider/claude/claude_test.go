@@ -107,6 +107,104 @@ func TestSessionUnavailableRecognizesClaudeErrors(t *testing.T) {
 	}
 }
 
+func TestClaudeParsingHelpersCoverContentAndUsageShapes(t *testing.T) {
+	var block claudeContentBlock
+	if err := block.UnmarshalJSON([]byte("{\"type\":\"tool_use\",\"name\":\"Bash\",\"id\":\"tool-1\",\"input\":{\"command\":\"ls\"}}")); err != nil {
+		t.Fatal(err)
+	}
+	if block.Type != "tool_use" || block.Name != "Bash" || block.ID != "tool-1" || string(block.Input) != "{\"command\":\"ls\"}" {
+		t.Fatalf("content block = %+v", block)
+	}
+	if err := block.UnmarshalJSON([]byte("not-json")); err == nil {
+		t.Fatal("accepted malformed Claude content block")
+	}
+	if got := claudeToolResultText([]byte("\"plain\"")); got != "plain" {
+		t.Fatalf("plain tool result = %q", got)
+	}
+	if got := claudeToolResultText([]byte("[{\"type\":\"text\",\"text\":\"a\"},{\"type\":\"image\",\"text\":\"ignored\"},{\"type\":\"text\",\"text\":\"b\"}]")); got != "ab" {
+		t.Fatalf("block tool result = %q", got)
+	}
+	if got := claudeToolResultText([]byte("{\"invalid\":true}")); got != "" {
+		t.Fatalf("invalid tool result = %q", got)
+	}
+	if got := claudeRawJSON([]byte("{\"b\":2,\"a\":1}")); got != "{\"a\":1,\"b\":2}" {
+		t.Fatalf("normalized raw JSON = %q", got)
+	}
+	if claudeRawJSON(nil) != "" || claudeRawJSON([]byte("null")) != "" || claudeRawJSON([]byte("bad")) != "bad" {
+		t.Fatal("raw JSON edge handling is wrong")
+	}
+	u := &tokenUsage{Input: 3, Output: 4, Read: 5}
+	u.Cache.Short, u.Cache.Long = 6, 7
+	usage := addUsage(nil, u)
+	if usage.InputTokens != 3 || usage.OutputTokens != 4 || usage.CachedInputTokens != 5 || usage.CacheWriteTokens != 13 {
+		t.Fatalf("usage = %+v", usage)
+	}
+	if addUsage(usage, nil) != usage {
+		t.Fatal("nil usage changed total")
+	}
+}
+
+func TestClaudeTurnReportsFinalErrorsEmptyTextAndMissingFinal(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test installs a shell script as the fake CLI")
+	}
+	for _, test := range []struct{ name, output, want string }{
+		{"final error", "{\"type\":\"result\",\"is_error\":true,\"errors\":[\"denied\"]}", "denied"},
+		{"missing final", "{\"type\":\"assistant\",\"message\":{\"content\":[]}}", "missing final result"},
+		{"empty text", "{\"type\":\"result\",\"subtype\":\"success\",\"result\":\" \"}", "no assistant text"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			binDir := t.TempDir()
+			cli := filepath.Join(binDir, "claude")
+			script := "#!/bin/sh\nprintf '%s\\n' '" + test.output + "'\n"
+			if err := os.WriteFile(cli, []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			_, err := New().Turn(context.Background(), provider.TurnInput{Prompt: "hi", CWD: t.TempDir()}, nil)
+			if err == nil || !strings.Contains(strings.ToLower(err.Error()), strings.ToLower(test.want)) {
+				t.Fatalf("error = %v, want %q", err, test.want)
+			}
+		})
+	}
+}
+
+func TestClaudeStopCancelsRunningTurn(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test installs a shell script as the fake CLI")
+	}
+	binDir := t.TempDir()
+	cli := filepath.Join(binDir, "claude")
+	if err := os.WriteFile(cli, []byte("#!/bin/sh\nwhile :; do :; done\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	p := New()
+	result := make(chan error, 1)
+	go func() {
+		_, err := p.Turn(context.Background(), provider.TurnInput{Prompt: "hi", CWD: t.TempDir()}, nil)
+		result <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+	if err := p.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-result:
+		if err == nil {
+			t.Fatal("stopped Claude turn returned success")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("stopped Claude turn did not exit")
+	}
+}
+
+func TestClaudeProviderName(t *testing.T) {
+	if got := New().Name(); got != "claude" {
+		t.Fatalf("provider name = %q", got)
+	}
+}
+
 func TestWriteMCPConfigUsesClaudeSchemaAndPrivateFile(t *testing.T) {
 	path, cleanup, err := writeMCPConfig([]provider.MCPServer{{Name: "filesystem", Command: "npx", Args: []string{"-y", "server-filesystem"}, Env: map[string]string{"MODE": "read-only"}}})
 	if err != nil {

@@ -109,7 +109,7 @@ func (v *Vault) Lock() (*os.File, error) {
 }
 
 func (v *Vault) Save(name string, value any) error {
-	if !filepath.IsLocal(name) || filepath.Base(name) != name {
+	if !validName(name) {
 		return errors.New("invalid credential name")
 	}
 	data, err := json.Marshal(value)
@@ -120,7 +120,7 @@ func (v *Vault) Save(name string, value any) error {
 	return writeFile(filepath.Join(v.dir, name+".enc"), sealed, false)
 }
 func (v *Vault) Load(name string, value any) error {
-	if !filepath.IsLocal(name) || filepath.Base(name) != name {
+	if !validName(name) {
 		return errors.New("invalid credential name")
 	}
 	data, err := os.ReadFile(filepath.Join(v.dir, name+".enc"))
@@ -132,4 +132,8 @@ func (v *Vault) Load(name string, value any) error {
 		return fmt.Errorf("cannot decrypt %s with this user's Tgbot key", name)
 	}
 	return json.Unmarshal(plain, value)
+}
+
+func validName(name string) bool {
+	return name != "." && name != ".." && filepath.IsLocal(name) && filepath.Base(name) == name
 }

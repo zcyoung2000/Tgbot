@@ -3,6 +3,7 @@ package pi
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -235,6 +236,105 @@ func TestTurnStopsPromptProcessWhenContextIsCancelled(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("Pi RPC process remained running after cancellation")
+	}
+}
+
+func TestPiParsingHelpersCoverNestedValuesAndErrorVariants(t *testing.T) {
+	if got := piValueText([]any{"a", map[string]any{"text": "b"}, map[string]any{"content": []any{"c"}}}); got != "a\nb\nc" {
+		t.Fatalf("value text = %q", got)
+	}
+	if got := piValueText(map[string]any{"message": "message"}); got != "message" {
+		t.Fatalf("message value = %q", got)
+	}
+	if got := piFrameJSONText(map[string]any{"args": map[string]any{"x": float64(1)}}, "args"); got != "{\"x\":1}" {
+		t.Fatalf("frame JSON = %q", got)
+	}
+	if got := piFrameJSONText(map[string]any{"args": "raw"}, "args"); got != "raw" {
+		t.Fatalf("string frame JSON = %q", got)
+	}
+	if got := piToolCompletionText(map[string]any{"result": map[string]any{"content": []any{map[string]any{"text": "result"}}}}); got != "result" {
+		t.Fatalf("completion text = %q", got)
+	}
+	if got := piMessageError(map[string]any{"error_message": "message error"}); got != "message error" {
+		t.Fatalf("message error = %q", got)
+	}
+	if got := piResponseError(map[string]any{}); got != "Pi rejected the prompt" {
+		t.Fatalf("response fallback = %q", got)
+	}
+	if got := piFrameError(map[string]any{}); got != "Pi reported an error" {
+		t.Fatalf("frame fallback = %q", got)
+	}
+	if got := piUpdateError(map[string]any{}); got != "Pi reported an error while streaming" {
+		t.Fatalf("update fallback = %q", got)
+	}
+	if got := piRetryError(map[string]any{}); got != "Pi exhausted automatic retries" {
+		t.Fatalf("retry fallback = %q", got)
+	}
+	if got := piToolCallID(map[string]any{"toolCall": map[string]any{"id": "nested"}}, map[int]string{}); got != "nested" {
+		t.Fatalf("nested tool ID = %q", got)
+	}
+	if got := piToolCallID(map[string]any{"contentIndex": float64(2)}, map[int]string{2: "indexed"}); got != "indexed" {
+		t.Fatalf("indexed tool ID = %q", got)
+	}
+	if got := piToolCallArguments(map[string]any{"toolCall": map[string]any{"input": map[string]any{"x": true}}}); got != "{\"x\":true}" {
+		t.Fatalf("tool arguments = %q", got)
+	}
+	if !piToolResultFailed(map[string]any{"result": map[string]any{"is_error": true}}) || piToolResultFailed(map[string]any{"result": "ok"}) {
+		t.Fatal("tool failure detection is wrong")
+	}
+	if pluralSuffix(1) != "" || pluralSuffix(2) != "s" {
+		t.Fatal("plural suffix is wrong")
+	}
+}
+
+func TestPiTurnReportsPromptRejectionNoTextAndAbort(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test installs a shell script as the fake CLI")
+	}
+	for _, test := range []struct{ name, output, want string }{
+		{"rejected", "{\"id\":\"turn-1\",\"type\":\"response\",\"success\":false,\"error\":\"not allowed\"}", "not allowed"},
+		{"no text", "{\"id\":\"turn-1\",\"type\":\"response\",\"success\":true}\n{\"type\":\"agent_settled\"}", "no assistant text"},
+		{"aborted", "{\"id\":\"turn-1\",\"type\":\"response\",\"success\":true}\n{\"type\":\"agent_settled\",\"aborted\":true}", "aborted"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			binDir := t.TempDir()
+			cli := filepath.Join(binDir, "pi")
+			script := "#!/bin/sh\nIFS= read -r request\nprintf '%s\\n' '" + strings.ReplaceAll(test.output, "\n", "'\nprintf '%s\\n' '") + "'\n"
+			if err := os.WriteFile(cli, []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			_, err := New(t.TempDir()).Turn(context.Background(), provider.TurnInput{Prompt: "hi", CWD: t.TempDir()}, nil)
+			if err == nil || !strings.Contains(strings.ToLower(err.Error()), strings.ToLower(test.want)) {
+				t.Fatalf("error = %v, want %q", err, test.want)
+			}
+		})
+	}
+}
+
+func TestPiStopWithoutTurnIsSafe(t *testing.T) {
+	if err := New(t.TempDir()).Stop(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPiProviderNameAndStopRunningProcess(t *testing.T) {
+	provider := New(t.TempDir())
+	if got := provider.Name(); got != "pi" {
+		t.Fatalf("provider name = %q", got)
+	}
+	command := exec.Command("sh", "-c", "while :; do :; done")
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	provider.current = command
+	if err := provider.Stop(); err != nil {
+		_ = command.Process.Kill()
+		_ = command.Wait()
+		t.Fatal(err)
+	}
+	if err := command.Wait(); err == nil {
+		t.Fatal("stopped Pi process exited successfully")
 	}
 }
 

@@ -2,10 +2,14 @@ package skill
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 const validSkill = "---\nname: summarize\ndescription: Produce a concise summary\n---\n\n# Summarize\nKeep the main decisions.\n"
@@ -63,6 +67,21 @@ func TestStoreRejectsInvalidNamesAndDocuments(t *testing.T) {
 	if err := store.Create("summarize", strings.Repeat("x", MaxDocumentBytes+1)); err == nil {
 		t.Fatal("oversized skill unexpectedly succeeded")
 	}
+	if err := store.Create("summarize", validSkill); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Create("summarize", validSkill); err == nil {
+		t.Fatal("duplicate skill creation succeeded")
+	}
+	if err := store.Update("missing", validSkill); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("update missing skill = %v", err)
+	}
+	if err := store.Delete("missing"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("delete missing skill = %v", err)
+	}
+	if err := store.Update("summarize", strings.Replace(validSkill, "name: summarize", "name: different", 1)); err == nil {
+		t.Fatal("update accepted mismatched skill name")
+	}
 }
 
 func TestStoreAcceptsOptionalNativeSkillFrontmatter(t *testing.T) {
@@ -104,6 +123,24 @@ func TestStoreRejectsSymlinkedSkillDirectoryAndFile(t *testing.T) {
 	}
 	if _, err := store.Get("summarize"); err == nil {
 		t.Fatal("read through skill-file symlink unexpectedly succeeded")
+	}
+}
+
+func TestStoreRejectsOrdinaryFileInsteadOfSkillDirectory(t *testing.T) {
+	root := t.TempDir()
+	store, err := NewStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, "summarize")
+	if err := os.WriteFile(path, []byte("file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Get("summarize"); err == nil {
+		t.Fatal("read regular file as a skill directory")
+	}
+	if err := store.Delete("summarize"); err == nil {
+		t.Fatal("deleted regular file as a skill directory")
 	}
 }
 
@@ -234,3 +271,71 @@ func TestToolSocketSupportsCreateListUpdateDelete(t *testing.T) {
 		t.Fatalf("removed show command error = %v", err)
 	}
 }
+
+func TestSkillToolServeRejectsMalformedCancelledAndUnknownRequests(t *testing.T) {
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, test := range []struct {
+		name string
+		data string
+		ctx  context.Context
+		want string
+	}{
+		{name: "malformed", data: "x\n", ctx: context.Background(), want: "invalid skill request"},
+		{name: "cancelled task", data: "{\"action\":\"list\"}\n", ctx: ctx, want: "no longer active"},
+		{name: "unknown action", data: "{\"action\":\"unknown\"}\n", ctx: context.Background(), want: "unknown skill operation"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server, client := net.Pipe()
+			_ = client.SetDeadline(time.Now().Add(time.Second))
+			done := make(chan struct{})
+			go func() { serve(test.ctx, server, store); close(done) }()
+			if _, err := client.Write([]byte(test.data)); err != nil {
+				t.Fatal(err)
+			}
+			var result response
+			if err := json.NewDecoder(client).Decode(&result); err != nil {
+				t.Fatal(err)
+			}
+			_ = client.Close()
+			<-done
+			if !strings.Contains(result.Error, test.want) {
+				t.Fatalf("response = %#v, want %q", result, test.want)
+			}
+		})
+	}
+}
+
+func TestSkillExecuteHandlesUnavailableSocketInputAndOutputFailures(t *testing.T) {
+	t.Setenv(socketEnvironment, "")
+	if err := Execute([]string{"list"}, strings.NewReader(""), &strings.Builder{}); err == nil {
+		t.Fatal("Skill tool succeeded without active task socket")
+	}
+	tooLarge := strings.Repeat("x", MaxDocumentBytes+1)
+	if err := Execute([]string{"create", "summarize"}, strings.NewReader(tooLarge), &strings.Builder{}); err == nil {
+		t.Fatal("Skill tool accepted oversized content")
+	}
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	socket, stop, err := Start(ctx, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	t.Setenv(socketEnvironment, socket)
+	if err := Execute([]string{"list"}, strings.NewReader(""), failingWriter{}); err == nil {
+		t.Fatal("Skill list ignored an output writer failure")
+	}
+}
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("writer failed") }

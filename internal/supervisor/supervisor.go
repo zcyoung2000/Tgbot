@@ -31,14 +31,24 @@ type response struct {
 }
 type managedBot struct {
 	config         config.BotConfig
-	runtime        *bot.Runtime
+	runtime        botRuntime
 	cancel         context.CancelFunc
 	done           chan struct{}
 	state, errText string
 }
+
+type botRuntime interface {
+	Run(context.Context)
+	Close()
+	TelegramID() int64
+}
+
+type runtimeFactory func(config.BotConfig, string, string) (botRuntime, error)
+
 type Manager struct {
 	ctx                             context.Context
 	configPath, dataDir, socketPath string
+	newRuntime                      runtimeFactory
 	mu                              sync.Mutex
 	operationMu                     sync.Mutex
 	connections                     sync.WaitGroup
@@ -58,7 +68,9 @@ func New(ctx context.Context, configPath string, cfg config.Config) (*Manager, e
 	if err != nil {
 		return nil, err
 	}
-	return &Manager{ctx: ctx, configPath: configPath, dataDir: dataDir, socketPath: socketPath, bots: make(map[string]*managedBot)}, nil
+	return &Manager{ctx: ctx, configPath: configPath, dataDir: dataDir, socketPath: socketPath, newRuntime: func(cfg config.BotConfig, dataDir, configPath string) (botRuntime, error) {
+		return bot.NewRuntime(cfg, dataDir, configPath)
+	}, bots: make(map[string]*managedBot)}, nil
 }
 
 func controlSocketPath(dataDir string) (string, error) {
@@ -188,7 +200,13 @@ func (m *Manager) start(cfg config.BotConfig) {
 		}
 	}
 	m.mu.Unlock()
-	runtime, err := bot.NewRuntime(cfg, m.dataDir, m.configPath)
+	factory := m.newRuntime
+	if factory == nil {
+		factory = func(cfg config.BotConfig, dataDir, configPath string) (botRuntime, error) {
+			return bot.NewRuntime(cfg, dataDir, configPath)
+		}
+	}
+	runtime, err := factory(cfg, m.dataDir, m.configPath)
 	if err != nil {
 		m.setFailure(cfg, err)
 		return

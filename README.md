@@ -120,7 +120,12 @@ The CLI wrappers are `~/bin/tgbot-production` and `~/bin/tgbot-test`. The test w
     tgbot-test list
     tgbot-test login --app-file "/path/to/Telegram API.md"
     tgbot-test manager
-    tgbot-test create --name "Test assistant" --username my_test_assistant_bot --provider codex
+    tgbot-test create --bot my_test_assistant --name "Test assistant" --username my_test_assistant_bot --provider codex
+    tgbot-test show --bot my_test_assistant
+    tgbot-test update --bot my_test_assistant --manager
+    tgbot-test update --bot my_test_assistant --no-manager
+
+The test profile's Telegram account must be logged in before updating a project Bot. Replace `tgbot-test` with `tgbot-production` to manage the production profile. `tgbot-test manager` saves the test profile's BotFather Management Mode credential for creating project Bots and refreshing their tokens. `--manager` enables the Agent Manager tools for one registered project Bot.
 
 The macOS profile wrappers inject their own configuration path, so add Antigravity accounts without a --config option:
 

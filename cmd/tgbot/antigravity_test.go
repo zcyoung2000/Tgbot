@@ -54,3 +54,50 @@ func TestAntigravityAccountAddUsesAnIsolatedGoogleLogin(t *testing.T) {
 		t.Fatalf("agy commands = %q, want %q", log, want)
 	}
 }
+
+func TestAntigravityCommandAndLoginReportUsageAndProviderFailures(t *testing.T) {
+	for _, args := range [][]string{
+		{}, {"unknown"}, {"list", "extra"}, {"add"}, {"login"},
+	} {
+		if err := antigravityCommand(args); err == nil {
+			t.Errorf("accepted invalid agy arguments %#v", args)
+		}
+	}
+
+	root := t.TempDir()
+	dataDir := filepath.Join(root, "data")
+	configPath := filepath.Join(root, "bots.json")
+	if err := os.WriteFile(configPath, []byte(`{"dataDir":`+`"`+dataDir+`","bots":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	account, err := antigravity.AddAccount(dataDir, "work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := antigravityCommand([]string{"--config", configPath, "login", "missing"}); err == nil {
+		t.Fatal("login accepted an unknown Antigravity account")
+	}
+	binDir := t.TempDir()
+	t.Setenv("PATH", binDir)
+	if err := antigravityCommand([]string{"--config", configPath, "list"}); err == nil || !strings.Contains(err.Error(), "unavailable on PATH") {
+		t.Fatalf("missing agy CLI error = %v", err)
+	}
+
+	cli := filepath.Join(binDir, "agy")
+	if err := os.WriteFile(cli, []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if signedIn, err := antigravitySignedIn(t.TempDir()); err != nil || signedIn {
+		t.Fatalf("failed status command = %v, %v", signedIn, err)
+	}
+	if err := antigravityLogin(dataDir, account.ID); err == nil || !strings.Contains(err.Error(), "sign-in failed") {
+		t.Fatalf("failed Antigravity login = %v", err)
+	}
+
+	if err := os.WriteFile(cli, []byte("#!/bin/sh\nif [ \"$2\" = \"--status\" ]; then exit 1; fi\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := antigravityLogin(dataDir, account.ID); err == nil || !strings.Contains(err.Error(), "did not confirm sign-in") {
+		t.Fatalf("unconfirmed Antigravity login = %v", err)
+	}
+}

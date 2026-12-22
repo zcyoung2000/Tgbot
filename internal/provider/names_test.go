@@ -15,3 +15,19 @@ func TestCanonicalName(t *testing.T) {
 		t.Fatal("unknown provider was accepted")
 	}
 }
+
+func TestSupportedNamesAreCanonicalAndIndependent(t *testing.T) {
+	names := SupportedNames()
+	if len(names) != 4 {
+		t.Fatalf("supported names = %#v", names)
+	}
+	for _, name := range names {
+		if CanonicalName(name) == "" {
+			t.Errorf("unsupported name listed: %q", name)
+		}
+	}
+	names[0] = "changed"
+	if SupportedNames()[0] != "codex" {
+		t.Fatal("SupportedNames returned shared mutable storage")
+	}
+}

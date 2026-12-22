@@ -2,9 +2,13 @@ package sendfile
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestSendCallsDeliveryAndReturnsValidationErrors(t *testing.T) {
@@ -34,6 +38,44 @@ func TestSendCallsDeliveryAndReturnsValidationErrors(t *testing.T) {
 	}
 	if err := Send(socket, ""); err == nil {
 		t.Fatal("empty socket should be rejected")
+	}
+}
+
+func TestServeRejectsMalformedEmptyAndCancelledRequests(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, test := range []struct {
+		name  string
+		input string
+		ctx   context.Context
+		want  string
+	}{
+		{name: "malformed JSON", input: "x", ctx: context.Background(), want: "invalid send request"},
+		{name: "empty path", input: "{\"path\":\"  \"}", ctx: context.Background(), want: "workspace-relative"},
+		{name: "cancelled task", input: "{\"path\":\"report.md\"}", ctx: ctx, want: "no longer active"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server, client := net.Pipe()
+			_ = client.SetDeadline(time.Now().Add(time.Second))
+			delivered := false
+			done := make(chan struct{})
+			go func() {
+				serve(test.ctx, server, func(context.Context, string) error { delivered = true; return nil })
+				close(done)
+			}()
+			if _, err := client.Write([]byte(test.input + "\n")); err != nil {
+				t.Fatal(err)
+			}
+			var reply response
+			if err := json.NewDecoder(client).Decode(&reply); err != nil {
+				t.Fatal(err)
+			}
+			_ = client.Close()
+			<-done
+			if !strings.Contains(reply.Error, test.want) || delivered {
+				t.Fatalf("response = %#v, delivered = %v", reply, delivered)
+			}
+		})
 	}
 }
 

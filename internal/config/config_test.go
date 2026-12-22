@@ -77,3 +77,170 @@ func TestLoadRequiresCreationRecord(t *testing.T) {
 		}
 	}
 }
+
+func TestInitCreatesProfileAwareConfigAndPreservesExistingFile(t *testing.T) {
+	root := t.TempDir()
+	profile := filepath.Join(root, "test-profile")
+	t.Setenv("TGBOT_PROFILE_DIR", profile)
+	path := filepath.Join(profile, "bots.json")
+	if err := Init(path); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil || cfg.DataDir != filepath.Join(profile, "data") || len(cfg.Bots) != 0 {
+		t.Fatalf("initialized config = %#v, error = %v", cfg, err)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Init(path); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil || string(after) != string(before) {
+		t.Fatalf("existing config changed: %q vs %q, error=%v", after, before, err)
+	}
+}
+
+func TestLoadRejectsMalformedAndWrongProfileConfiguration(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "bots.json")
+	if err := os.WriteFile(path, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err == nil {
+		t.Fatal("accepted malformed config")
+	}
+	profile := filepath.Join(root, "profile")
+	t.Setenv("TGBOT_PROFILE_DIR", profile)
+	valid := Config{DataDir: filepath.Join(profile, "data")}
+	raw, _ := json.Marshal(valid)
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err == nil {
+		t.Fatal("accepted config from a different profile path")
+	}
+	path = filepath.Join(profile, "bots.json")
+	if err := os.MkdirAll(profile, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("{\"dataDir\":\"/other\"}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err == nil {
+		t.Fatal("accepted config with a different profile data directory")
+	}
+}
+
+func TestLoadRejectsDuplicateIDs(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	t.Setenv("XDG_CONFIG_HOME", root)
+	t.Setenv("TGBOT_PROFILE_DIR", "")
+	dataDir := filepath.Join(root, "data")
+	v, err := credentials.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Save("account-owner", int64(7)); err != nil {
+		t.Fatal(err)
+	}
+	makeProject := func(id, workspace string) Project {
+		return Project{Profile: BotConfig{ID: id, TelegramID: int64(len(id) + 100), OwnerID: 7, Provider: "codex", Workspace: workspace}, Username: id + "_bot", ManagerID: 1, Token: "1:" + id}
+	}
+	path := filepath.Join(root, "bots.json")
+	projects := []Project{makeProject("same", filepath.Join(root, "one")), makeProject("same", filepath.Join(root, "two"))}
+	if err := SaveProjects(v, projects); err != nil {
+		t.Fatal(err)
+	}
+	configJSON := "{\"dataDir\":\"" + dataDir + "\"}"
+	if err := os.WriteFile(path, []byte(configJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err == nil {
+		t.Fatal("accepted duplicate project IDs")
+	}
+}
+
+func TestBotConfigValidationCoversProviderWorkspaceOwnerAndToken(t *testing.T) {
+	valid := BotConfig{ID: "bot", TelegramID: 1, OwnerID: 2, Provider: "claude-code", Workspace: t.TempDir()}
+	if err := valid.ValidateStructure(); err != nil {
+		t.Fatal(err)
+	}
+	if err := valid.Validate(); err == nil {
+		t.Fatal("accepted missing token")
+	}
+	for _, test := range []BotConfig{
+		{ID: "", TelegramID: 1, OwnerID: 2, Provider: "codex", Workspace: "/tmp"},
+		{ID: "bot", TelegramID: 0, OwnerID: 2, Provider: "codex", Workspace: "/tmp"},
+		{ID: "bot", TelegramID: 1, OwnerID: 0, Provider: "codex", Workspace: "/tmp"},
+		{ID: "bot", TelegramID: 1, OwnerID: 2, Provider: "unknown", Workspace: "/tmp"},
+		{ID: "bot", TelegramID: 1, OwnerID: 2, Provider: "codex", Workspace: ""},
+	} {
+		if err := test.ValidateStructure(); err == nil {
+			t.Errorf("accepted invalid bot config: %#v", test)
+		}
+	}
+	if err := valid.ValidateProject(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTestProfileWorkspaceRestrictionChecksExistingComponents(t *testing.T) {
+	profile := filepath.Join(t.TempDir(), "test")
+	t.Setenv("TGBOT_PROFILE_DIR", profile)
+	workspace := filepath.Join(profile, "data", "workspaces", "bot")
+	valid := BotConfig{ID: "bot", OwnerID: 1, Provider: "codex", Workspace: workspace}
+	if err := valid.ValidateProject(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(workspace), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(filepath.Dir(workspace), "file"), []byte("file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := valid.ValidateProject(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(filepath.Dir(workspace), "file")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(workspace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := valid.ValidateProject(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(profile, "data", "workspaces")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(workspace); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(profile, "data", "workspaces", "bot"), []byte("not a directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := valid.ValidateProject(); err == nil {
+		t.Fatal("accepted workspace file")
+	}
+	if err := os.Remove(filepath.Join(profile, "data", "workspaces", "bot")); err != nil {
+		t.Fatal(err)
+	}
+	external := filepath.Join(t.TempDir(), "external")
+	if err := os.Mkdir(external, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(external, filepath.Join(profile, "data", "workspaces", "bot")); err != nil {
+		t.Fatal(err)
+	}
+	if err := valid.ValidateProject(); err == nil {
+		t.Fatal("accepted symlinked workspace component")
+	}
+	rootWorkspace := BotConfig{ID: "root", OwnerID: 1, Provider: "codex", Workspace: filepath.Join(profile, "data", "workspaces")}
+	if err := rootWorkspace.ValidateProject(); err == nil {
+		t.Fatal("accepted workspace root")
+	}
+}

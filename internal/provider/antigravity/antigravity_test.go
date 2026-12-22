@@ -3,9 +3,12 @@ package antigravity
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -88,6 +91,31 @@ func TestTurnSetsRequestedModelThroughACP(t *testing.T) {
 	}
 }
 
+func TestTurnReturnsACPModelSelectionFailure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test installs a Python script as the fake CLI")
+	}
+	script, err := os.ReadFile(filepath.Join("testdata", "fake_agy.py"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := "    elif method == \"session/set_config_option\":\n        selected_model = request[\"params\"][\"value\"]\n        send({\"jsonrpc\": \"2.0\", \"id\": request_id, \"result\": {\"configOptions\": [model_option()]}})"
+	replacement := "    elif method == \"session/set_config_option\":\n        send({\"jsonrpc\": \"2.0\", \"id\": request_id, \"error\": {\"code\": -32000, \"message\": \"model denied\"}})"
+	if !strings.Contains(string(script), original) {
+		t.Fatal("fake ACP model config handler changed unexpectedly")
+	}
+	script = []byte(strings.Replace(string(script), original, replacement, 1))
+	binDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(binDir, "agy"), script, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	_, err = New("").Turn(context.Background(), provider.TurnInput{Prompt: "continue", CWD: t.TempDir(), Model: "gemini-4-carbon"}, nil)
+	if err == nil || !strings.Contains(err.Error(), "set Antigravity model") || !strings.Contains(err.Error(), "model denied") {
+		t.Fatalf("model selection error = %v", err)
+	}
+}
+
 func TestModelsReadsACPModelConfiguration(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("test installs a Python script as the fake CLI")
@@ -152,6 +180,36 @@ func TestClientRecordsACPReportedSessionCost(t *testing.T) {
 	}
 }
 
+func TestAntigravityProviderNameStopAndProcessCleanup(t *testing.T) {
+	provider := New("")
+	if got := provider.Name(); got != "antigravity" {
+		t.Fatalf("provider name = %q", got)
+	}
+	if err := provider.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	command := exec.Command("sh", "-c", "while :; do :; done")
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	provider.current = command
+	if err := provider.Stop(); err != nil {
+		_ = command.Process.Kill()
+		_ = command.Wait()
+		t.Fatal(err)
+	}
+	if err := command.Wait(); err == nil {
+		t.Fatal("stopped Antigravity process exited successfully")
+	}
+	cleanupCommand := exec.Command("sh", "-c", "while :; do :; done")
+	if err := cleanupCommand.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if err := stopAndWait(cleanupCommand, errors.New("expected setup failure")); err == nil || err.Error() != "expected setup failure" {
+		t.Fatalf("stopAndWait error = %v", err)
+	}
+}
+
 func TestClientReportsACPToolLifecycle(t *testing.T) {
 	var events []provider.Event
 	client := &client{events: func(event provider.Event) { events = append(events, event) }, toolNames: make(map[acp.ToolCallId]string)}
@@ -166,4 +224,120 @@ func TestClientReportsACPToolLifecycle(t *testing.T) {
 	if len(events) != 3 || events[0].Kind != "tool" || events[0].Tool != "read_file" || events[1].Kind != "tool_output" || events[1].Text != "file contents" || events[2].Kind != "tool_done" || events[2].Failed {
 		t.Fatalf("events = %+v", events)
 	}
+}
+
+func TestRequestPermissionPrefersAllowAlwaysThenAllowOnce(t *testing.T) {
+	client := &client{}
+	response, err := client.RequestPermission(context.Background(), acp.RequestPermissionRequest{Options: []acp.PermissionOption{
+		{Kind: acp.PermissionOptionKindAllowOnce, OptionId: "once"},
+		{Kind: acp.PermissionOptionKindAllowAlways, OptionId: "always"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, _ := json.Marshal(response)
+	if string(data) == "" || !strings.Contains(string(data), "always") {
+		t.Fatalf("permission response = %s", data)
+	}
+	response, err = client.RequestPermission(context.Background(), acp.RequestPermissionRequest{Options: []acp.PermissionOption{{Kind: acp.PermissionOptionKindAllowOnce, OptionId: "once"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, _ = json.Marshal(response)
+	if !strings.Contains(string(data), "once") {
+		t.Fatalf("allow-once response = %s", data)
+	}
+	response, err = client.RequestPermission(context.Background(), acp.RequestPermissionRequest{Options: []acp.PermissionOption{{Kind: acp.PermissionOptionKindRejectOnce, OptionId: "reject"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, _ = json.Marshal(response)
+	if !strings.Contains(string(data), "cancelled") && !strings.Contains(string(data), "cancel") {
+		t.Fatalf("cancel response = %s", data)
+	}
+}
+
+func TestACPParsingHelpersAndModelOptionSelection(t *testing.T) {
+	if got := acpRawText([]byte("[\"a\",{\"text\":\"b\"}]")); got != "a\nb" {
+		t.Fatalf("raw text = %q", got)
+	}
+	if got := acpRawText([]byte("{\"other\":true}")); got != "" {
+		t.Fatalf("unknown raw text = %q", got)
+	}
+	if got := acpRawJSON([]byte("{\"b\":2,\"a\":1}")); got != "{\"a\":1,\"b\":2}" {
+		t.Fatalf("raw JSON = %q", got)
+	}
+	if acpRawJSON(nil) != "" || acpRawJSON([]byte("bad")) != "bad" {
+		t.Fatal("raw JSON edge handling is wrong")
+	}
+	category := acp.SessionConfigOptionCategory("MODEL")
+	options := []acp.SessionConfigOption{
+		{Select: &acp.SessionConfigOptionSelect{Id: "other", Category: &category}},
+		{Select: &acp.SessionConfigOptionSelect{Id: "model", Options: acp.SessionConfigSelectOptions{Ungrouped: &acp.SessionConfigSelectOptionsUngrouped{{Name: "One", Value: "one"}, {Name: "Empty", Value: ""}}}}},
+	}
+	models := modelOptions(options)
+	if len(models) != 1 || models[0].ID != "one" {
+		t.Fatalf("models = %#v", models)
+	}
+	if !isModelOption(options[0].Select) || !isModelOption(options[1].Select) {
+		t.Fatal("model option detection failed")
+	}
+}
+
+func TestClientSessionUpdateCoversThoughtMessageDiffRawOutputAndDuplicateCompletion(t *testing.T) {
+	var events []provider.Event
+	client := &client{events: func(event provider.Event) { events = append(events, event) }, toolNames: make(map[acp.ToolCallId]string), toolDone: make(map[acp.ToolCallId]bool)}
+	thought := acp.SessionNotification{Update: acp.SessionUpdate{AgentThoughtChunk: &acp.SessionUpdateAgentThoughtChunk{Content: acp.TextBlock("thinking")}}}
+	message := acp.SessionNotification{Update: acp.SessionUpdate{AgentMessageChunk: &acp.SessionUpdateAgentMessageChunk{Content: acp.TextBlock("answer")}}}
+	if err := client.SessionUpdate(context.Background(), thought); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.SessionUpdate(context.Background(), message); err != nil {
+		t.Fatal(err)
+	}
+	raw := json.RawMessage("{\"output\":\"raw output\"}")
+	update := acp.SessionNotification{Update: acp.SessionUpdate{ToolCallUpdate: &acp.SessionToolCallUpdate{
+		ToolCallId: "call", RawOutput: acp.PatchSet(raw), Content: acp.PatchSet([]acp.ToolCallContent{acp.ToolDiffContent("file.md", "new")}), Status: acp.PatchSet(acp.ToolCallStatusCompleted),
+	}}}
+	if err := client.SessionUpdate(context.Background(), update); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.SessionUpdate(context.Background(), update); err != nil {
+		t.Fatal(err)
+	}
+	diffOnly := acp.SessionNotification{Update: acp.SessionUpdate{ToolCallUpdate: &acp.SessionToolCallUpdate{
+		ToolCallId: "diff", Content: acp.PatchSet([]acp.ToolCallContent{acp.ToolDiffContent("file.md", "new")}), Status: acp.PatchSet(acp.ToolCallStatusCompleted),
+	}}}
+	if err := client.SessionUpdate(context.Background(), diffOnly); err != nil {
+		t.Fatal(err)
+	}
+	if !hasAgyEvent(events, "thinking", "thinking") || !hasAgyEvent(events, "text", "answer") || !hasAgyEvent(events, "tool_output", "raw output") || !hasAgyEvent(events, "tool_output", "updated file.md") {
+		t.Fatalf("events = %+v", events)
+	}
+	doneCount := 0
+	callDoneCount := 0
+	diffDoneCount := 0
+	for _, event := range events {
+		if event.Kind == "tool_done" {
+			doneCount++
+			if event.Tool == "call" {
+				callDoneCount++
+			}
+			if event.Tool == "diff" {
+				diffDoneCount++
+			}
+		}
+	}
+	if doneCount != 2 || callDoneCount != 1 || diffDoneCount != 1 {
+		t.Fatalf("tool done count = %d, events = %+v", doneCount, events)
+	}
+}
+
+func hasAgyEvent(events []provider.Event, kind, text string) bool {
+	for _, event := range events {
+		if event.Kind == kind && event.Text == text {
+			return true
+		}
+	}
+	return false
 }

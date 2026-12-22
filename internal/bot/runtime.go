@@ -59,6 +59,10 @@ type Runtime struct {
 	telegramID     int64
 }
 
+var createTelegramBot = func(token string, options ...tg.Option) (*tg.Bot, error) {
+	return tg.New(token, options...)
+}
+
 const telegramDeliveryTimeout = 2 * time.Minute
 
 func NewRuntime(cfg config.BotConfig, dataRoot, configPath string) (*Runtime, error) {
@@ -149,7 +153,7 @@ func NewRuntime(cfg config.BotConfig, dataRoot, configPath string) (*Runtime, er
 		return nil, err
 	}
 	r := &Runtime{config: cfg, dataDir: root, serviceDataDir: serviceDataDir, configPath: configPath, toolPath: toolPath, skillStore: skillStore, queue: make(chan store.Job, 128), provider: providerInstance, providerKey: runtimeProviderKey(selected, agyAccountID), store: s}
-	telegram, err := tg.New(cfg.Token(), tg.WithSkipGetMe(), tg.WithHTTPClient(time.Minute, &http.Client{Timeout: telegramDeliveryTimeout}), tg.WithWorkers(1), tg.WithDefaultHandler(r.handleUpdate), tg.WithErrorsHandler(func(err error) {
+	telegram, err := createTelegramBot(cfg.Token(), tg.WithSkipGetMe(), tg.WithHTTPClient(time.Minute, &http.Client{Timeout: telegramDeliveryTimeout}), tg.WithWorkers(1), tg.WithDefaultHandler(r.handleUpdate), tg.WithErrorsHandler(func(err error) {
 		slog.Error("Telegram client error", "bot", cfg.ID, "error", r.redact(err.Error()))
 	}))
 	if err != nil {
@@ -1373,8 +1377,15 @@ func (r *Runtime) receiveFile(ctx context.Context, message *models.Message, upda
 	}
 	fileName = fmt.Sprintf("%d-%s", updateID, fileName)
 	destination := filepath.Join(directory, fileName)
-	if existing, err := os.Stat(destination); err == nil && existing.Size() <= maxInputBytes {
-		return destination, nil
+	if existing, err := os.Lstat(destination); err == nil {
+		if !existing.Mode().IsRegular() {
+			return "", errors.New("existing upload destination is not a regular file")
+		}
+		if fileSize > 0 && existing.Size() == fileSize && existing.Size() <= maxInputBytes {
+			return destination, nil
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
 	}
 	file, err := r.telegram.GetFile(ctx, &tg.GetFileParams{FileID: fileID})
 	if err != nil {
@@ -1392,23 +1403,28 @@ func (r *Runtime) receiveFile(ctx context.Context, message *models.Message, upda
 	if response.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("Telegram file download returned HTTP %d", response.StatusCode)
 	}
-	output, err := os.OpenFile(destination, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	output, err := os.CreateTemp(directory, ".tgbot-upload-*")
 	if err != nil {
 		return "", err
 	}
+	temporaryPath := output.Name()
+	defer os.Remove(temporaryPath)
 	written, copyErr := io.Copy(output, io.LimitReader(response.Body, maxInputBytes+1))
 	closeErr := output.Close()
 	if copyErr != nil {
-		_ = os.Remove(destination)
 		return "", copyErr
 	}
 	if closeErr != nil {
-		_ = os.Remove(destination)
 		return "", closeErr
 	}
 	if written > maxInputBytes {
-		_ = os.Remove(destination)
 		return "", errors.New("download exceeds the 20 MiB input limit")
+	}
+	if fileSize > 0 && written != fileSize {
+		return "", fmt.Errorf("downloaded file size mismatch: Telegram reported %d bytes but returned %d", fileSize, written)
+	}
+	if err := os.Rename(temporaryPath, destination); err != nil {
+		return "", err
 	}
 	return destination, nil
 }

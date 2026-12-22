@@ -25,6 +25,10 @@ var qrFiles struct {
 	paths []string
 }
 
+var openQRPreview = func(path string) error {
+	return exec.Command("open", "-a", "Preview", path).Start()
+}
+
 func cleanupQRFiles() {
 	qrFiles.Lock()
 	defer qrFiles.Unlock()
@@ -67,14 +71,18 @@ func authenticator(phone bool) (user.Authenticator, error) {
 }
 
 func showQR(_ context.Context, token qrlogin.Token) error {
+	return showQRForPlatform(token, runtime.GOOS, openQRPreview)
+}
+
+func showQRForPlatform(token qrlogin.Token, platform string, openPreview func(string) error) error {
 	code, err := qr.Encode(token.URL(), qr.M)
 	if err != nil {
 		return errors.New("cannot generate Telegram login QR")
 	}
-	if runtime.GOOS == "darwin" {
+	if platform == "darwin" {
 		path, err := writeQRImage(code)
 		if err == nil {
-			if err = exec.Command("open", "-a", "Preview", path).Start(); err == nil {
+			if err = openPreview(path); err == nil {
 				qrFiles.Lock()
 				qrFiles.paths = append(qrFiles.paths, path)
 				qrFiles.Unlock()

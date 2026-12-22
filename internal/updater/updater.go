@@ -78,6 +78,12 @@ func Run(ctx context.Context) error {
 		}
 		lockPath = filepath.Join(lockDir, "update.lock")
 	}
+	return downloadAndInstall(ctx, mode, installedPath, runtime.GOARCH, lockPath, repository+"/releases/latest/download/", &http.Client{Timeout: 4 * time.Minute}, runReleaseInstaller)
+}
+
+type releaseInstaller func(context.Context, string, string, string) error
+
+func downloadAndInstall(ctx context.Context, mode, installedPath, architecture, lockPath, baseURL string, client *http.Client, install releaseInstaller) error {
 	lock, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return fmt.Errorf("open update lock: %w", err)
@@ -86,13 +92,11 @@ func Run(ctx context.Context) error {
 	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		return errors.New("another Tgbot update is already in progress")
 	}
-	if runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64" {
-		return fmt.Errorf("unsupported Linux architecture %q", runtime.GOARCH)
+	if architecture != "amd64" && architecture != "arm64" {
+		return fmt.Errorf("unsupported Linux architecture %q", architecture)
 	}
 
-	archiveName := "tgbot-linux-" + runtime.GOARCH + ".tar.gz"
-	baseURL := repository + "/releases/latest/download/"
-	client := &http.Client{Timeout: 4 * time.Minute}
+	archiveName := "tgbot-linux-" + architecture + ".tar.gz"
 	archive, err := download(ctx, client, baseURL+archiveName)
 	if err != nil {
 		return fmt.Errorf("download latest Linux release: %w", err)
@@ -114,6 +118,10 @@ func Run(ctx context.Context) error {
 		return err
 	}
 
+	return install(ctx, mode, installedPath, workDir)
+}
+
+func runReleaseInstaller(ctx context.Context, mode, installedPath, workDir string) error {
 	updaterName := "update-systemd.sh"
 	if mode == "user" {
 		updaterName = "update-user.sh"
@@ -168,10 +176,14 @@ func resolvedPath(path string) (string, error) {
 }
 
 func checkSystemd(mode string) error {
+	return checkSystemdAt(mode, "/run/systemd/system")
+}
+
+func checkSystemdAt(mode, systemdDirectory string) error {
 	if _, err := exec.LookPath("systemctl"); err != nil {
 		return errors.New("systemctl is required to update the Tgbot service")
 	}
-	if _, err := os.Stat("/run/systemd/system"); err != nil {
+	if _, err := os.Stat(systemdDirectory); err != nil {
 		return errors.New("a running systemd host is required to update Tgbot")
 	}
 	if mode == "user" {

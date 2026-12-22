@@ -17,10 +17,9 @@ import (
 )
 
 const (
-	providerButtonPrefix = "🤖 Provider · "
-	modelButtonPrefix    = "🧠 Model · "
-	currentButton        = "📊 Current status"
-	hideMenuButton       = "⌨️ Hide menu"
+	providerButtonPrefix = "Provider · "
+	modelButtonPrefix    = "Model · "
+	hideMenuButton       = "Hide menu"
 	backButton           = "← Back"
 	cancelButton         = "Cancel"
 	defaultModelButton   = "Use provider default"
@@ -54,7 +53,7 @@ func (r *Runtime) mainKeyboard(ctx context.Context) models.ReplyKeyboardMarkup {
 	return models.ReplyKeyboardMarkup{
 		Keyboard: [][]models.KeyboardButton{
 			{{Text: providerButtonPrefix + selected}, {Text: modelButtonPrefix + shortLabel(model, 30)}},
-			{{Text: currentButton}, {Text: hideMenuButton}},
+			{{Text: hideMenuButton}},
 		},
 		OneTimeKeyboard: true,
 		ResizeKeyboard:  true,
@@ -75,19 +74,9 @@ func (r *Runtime) handleControlText(ctx context.Context, chatID int64, text stri
 	case strings.HasPrefix(text, modelButtonPrefix):
 		r.showModelMenu(ctx, chatID)
 		return true
-	case text == currentButton:
-		r.clearControlState()
-		selected, model := r.selection(ctx)
-		if model == "" {
-			model = "provider default"
-		}
-		_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{
-			ChatID: chatID, Text: fmt.Sprintf("Currently using %s · %s", r.providerDisplayName(ctx, selected), model), ReplyMarkup: r.mainKeyboard(ctx),
-		})
-		return true
 	case text == hideMenuButton:
 		r.clearControlState()
-		_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: chatID, Text: "Menu hidden.", ReplyMarkup: r.mainKeyboard(ctx)})
+		_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: chatID, Text: "Menu hidden. Use /menu to show it again.", ReplyMarkup: models.ReplyKeyboardRemove{RemoveKeyboard: true}})
 		return true
 	}
 
@@ -303,35 +292,28 @@ func (r *Runtime) showModelPage(ctx context.Context, chatID int64, page int) {
 	selectedModel, _ := r.modelForProvider(ctx, state.modelProvider, state.modelAccountID)
 	start := page * modelsPerPage
 	end := min(start+modelsPerPage, len(state.models))
-	keyboard := make([][]models.KeyboardButton, 0, (end-start+1)/2+3)
-	for index := start; index < end; index += 2 {
-		row := make([]models.KeyboardButton, 0, 2)
-		for modelIndex := index; modelIndex < min(index+2, end); modelIndex++ {
-			model := state.models[modelIndex]
-			name := model.Name
-			if name == "" {
-				name = model.ID
-			}
-			label := fmt.Sprintf("%d · %s", modelIndex+1, shortLabel(name, 48))
-			if selectedModel == model.ID {
-				label = "✓ " + label
-			}
-			state.modelChoices[label] = model.ID
-			row = append(row, models.KeyboardButton{Text: label})
+	keyboard := make([][]models.KeyboardButton, 0, end-start+5)
+	for index := start; index < end; index++ {
+		model := state.models[index]
+		name := model.Name
+		if name == "" {
+			name = model.ID
 		}
-		keyboard = append(keyboard, row)
+		label := fmt.Sprintf("%d · %s", index+1, shortLabel(name, 48))
+		if selectedModel == model.ID {
+			label = "✓ " + label
+		}
+		state.modelChoices[label] = model.ID
+		keyboard = append(keyboard, []models.KeyboardButton{{Text: label}})
 	}
-	if page > 0 || page < maxPage {
-		row := make([]models.KeyboardButton, 0, 2)
-		if page > 0 {
-			row = append(row, models.KeyboardButton{Text: previousPageButton})
-		}
-		if page < maxPage {
-			row = append(row, models.KeyboardButton{Text: nextPageButton})
-		}
-		keyboard = append(keyboard, row)
+	if page > 0 {
+		keyboard = append(keyboard, []models.KeyboardButton{{Text: previousPageButton}})
 	}
-	keyboard = append(keyboard, []models.KeyboardButton{{Text: enterModelButton}, {Text: defaultModelButton}})
+	if page < maxPage {
+		keyboard = append(keyboard, []models.KeyboardButton{{Text: nextPageButton}})
+	}
+	keyboard = append(keyboard, []models.KeyboardButton{{Text: enterModelButton}})
+	keyboard = append(keyboard, []models.KeyboardButton{{Text: defaultModelButton}})
 	keyboard = append(keyboard, []models.KeyboardButton{{Text: backButton}})
 	r.controlMu.Lock()
 	r.control.modelChoices = state.modelChoices

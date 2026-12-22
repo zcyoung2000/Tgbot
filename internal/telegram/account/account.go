@@ -62,7 +62,23 @@ func (s storage) StoreSession(_ context.Context, data []byte) error {
 
 // Only login commands supply an authenticator. Other operations reuse the
 // session and reject any account other than the one bound at login.
-func Open(ctx context.Context, v *credentials.Vault, app App, login user.Authenticator) (*user.User, error) {
+type Session interface {
+	ID() int64
+	API() *tg.Client
+	Close() error
+}
+
+type userStarter func(context.Context, int, string, user.Options, ...telegram.StartOption) (Session, error)
+
+var startTelegramUser userStarter = func(ctx context.Context, appID int, appHash string, options user.Options, startOptions ...telegram.StartOption) (Session, error) {
+	return user.Start(ctx, appID, appHash, options, startOptions...)
+}
+
+func Open(ctx context.Context, v *credentials.Vault, app App, login user.Authenticator) (Session, error) {
+	return open(ctx, v, app, login, startTelegramUser)
+}
+
+func open(ctx context.Context, v *credentials.Vault, app App, login user.Authenticator, start userStarter) (Session, error) {
 	var owner int64
 	err := v.Load("account-owner", &owner)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -71,7 +87,7 @@ func Open(ctx context.Context, v *credentials.Vault, app App, login user.Authent
 	if owner == 0 && login == nil {
 		return nil, errors.New("run tgbot login first")
 	}
-	client, err := user.Start(ctx, app.ID, app.Hash, user.Options{
+	client, err := start(ctx, app.ID, app.Hash, user.Options{
 		Client: telegram.Options{SessionStorage: storage{v}, Device: telegram.DeviceConfig{AppVersion: "Tgbot 1.0"}},
 		UserID: owner, Auth: login, MaxLoginWait: -1,
 	})
