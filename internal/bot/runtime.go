@@ -304,6 +304,10 @@ func checkProviderAuthentication(name, model string, geminiHome ...string) error
 		if ctx.Err() != nil {
 			return fmt.Errorf("check %s authentication: %w", name, ctx.Err())
 		}
+		var exitErr *exec.ExitError
+		if name == "codex" && errors.As(err, &exitErr) && exitErr.ExitCode() == 1 && codex.HasAPIConfiguration() {
+			return nil
+		}
 		if name == "pi" && model == "" {
 			return nil
 		}

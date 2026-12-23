@@ -420,6 +420,62 @@ func TestApplyMenuProviderSwitchesPiAndHandlesUnavailableOrInvalidSelection(t *t
 	}
 }
 
+func TestApplyMenuProviderSwitchesToCodexWithGatewayConfig(t *testing.T) {
+	fixture := newMenuTestRuntime(t)
+	runtime := fixture.runtime
+	runtime.config.Provider = "pi"
+	runtime.provider = &trackingProvider{name: "pi"}
+	runtime.providerKey = "pi"
+	home := t.TempDir()
+	codexHome := filepath.Join(home, ".codex")
+	if err := os.Mkdir(codexHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	configFile := `model_provider = "magpie"
+model = "group/gpt-6.3-astra"
+[model_providers.magpie]
+name = "Magpie"
+base_url = "http://127.0.0.1:3425/v1"
+wire_api = "responses"
+env_key = "TGBOT_TEST_GATEWAY_KEY"
+`
+	if err := os.WriteFile(filepath.Join(codexHome, "config.toml"), []byte(configFile), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	binDir := t.TempDir()
+	script := `#!/bin/sh
+if [ "$*" = 'login status' ]; then
+    echo 'Not logged in' >&2
+    exit 1
+fi
+[ "$1" = exec ] && [ -r "$HOME/.codex/config.toml" ] && [ "$TGBOT_TEST_GATEWAY_KEY" = sample ] || exit 2
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"gateway reply"}}'
+`
+	if err := os.WriteFile(filepath.Join(binDir, "codex"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir)
+	t.Setenv("HOME", home)
+	t.Setenv("CODEX_HOME", "")
+	t.Setenv("TGBOT_TEST_GATEWAY_KEY", "sample")
+	ctx := context.Background()
+	runtime.applyMenuProvider(ctx, 42, "codex", "")
+	var selected string
+	if found, err := runtime.store.GetState(ctx, "selected_provider", &selected); err != nil || !found || selected != "codex" {
+		t.Fatalf("provider = %q, %v, %v, Telegram replies = %v", selected, found, err, *fixture.sent)
+	}
+	if len(*fixture.sent) != 1 || !strings.Contains((*fixture.sent)[0], "Provider switched to codex") {
+		t.Fatalf("Telegram replies = %v", *fixture.sent)
+	}
+	if err := runtime.ensureProvider(selected, ""); err != nil {
+		t.Fatal(err)
+	}
+	result, err := runtime.provider.Turn(ctx, provider.TurnInput{Prompt: "ping", CWD: runtime.config.Workspace}, nil)
+	if err != nil || result.Text != "gateway reply" {
+		t.Fatalf("Codex turn = %q, %v", result.Text, err)
+	}
+}
+
 func TestRemovePiSessionHandlesMissingFile(t *testing.T) {
 	if err := removePiSession(t.TempDir()); err != nil {
 		t.Fatal(err)

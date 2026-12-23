@@ -1387,6 +1387,10 @@ func TestPiAuthenticationCheckWithoutSelectedModelDoesNotGuessProvider(t *testin
 }
 
 func TestCodexAuthenticationFailureIsActionable(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("CODEX_HOME", "")
+	t.Setenv("CODEX_API_KEY", "")
+	t.Setenv("OPENAI_BASE_URL", "")
 	binDir := t.TempDir()
 	cli := filepath.Join(binDir, "codex")
 	if err := os.WriteFile(cli, []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil {

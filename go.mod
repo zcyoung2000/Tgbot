@@ -6,6 +6,7 @@ require (
 	github.com/coder/acp-go-sdk v0.20.0
 	github.com/go-telegram/bot v1.27.0
 	github.com/gotd/td v0.180.0
+	github.com/pelletier/go-toml/v2 v2.4.3
 	github.com/yuin/goldmark v1.8.5
 	golang.org/x/sys v0.48.0
 	golang.org/x/term v0.45.0
