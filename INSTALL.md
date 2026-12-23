@@ -2,7 +2,9 @@
 
 Tgbot runs on a Linux systemd host or as a macOS user LaunchAgent. The service uses Telegram long polling and makes outbound requests to Telegram and the selected Provider. A public IP address or inbound port is not required. The host needs outbound HTTPS access to those services.
 
-Provider CLIs are separate programs. Install the selected CLI and authenticate it as the operating-system user that runs Tgbot. Supported providers are Codex, Claude Code, Pi, and Antigravity.
+Provider CLIs are separate programs. Install the selected CLI and authenticate it as the operating-system user that runs Tgbot. Supported providers are Codex, Claude Code, CodeBuddy, Pi, and Antigravity.
+
+CodeBuddy Code can be installed with `npm install -g @tencent-ai/codebuddy-code`. Run `codebuddy` as the Tgbot service account and complete `/login` once in its interactive CLI. CodeBuddy has no non-interactive authentication-status command, so Tgbot detects login failures when the first task runs. For a test profile on macOS, log in separately because it uses an isolated `CODEBUDDY_CONFIG_DIR`. Start the login flow for that profile with `CODEBUDDY_CONFIG_DIR="$HOME/Library/Application Support/Tgbot/test-home/.codebuddy" codebuddy`, then enter `/login`.
 
 ## Linux with a systemd user service
 

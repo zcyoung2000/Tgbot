@@ -17,14 +17,33 @@ import (
 )
 
 type Provider struct {
+	StreamCLI
+}
+
+// StreamCLI runs a headless CLI speaking the Claude stream-json protocol.
+type StreamCLI struct {
+	Command          string
+	DisplayName      string
+	PermissionArgs   []string
+	SystemPromptArgs []string
+	TurnUsageKey     string // Metadata key for CLIs whose result.usage spans the whole session.
+
 	mu     sync.Mutex
 	cancel context.CancelFunc
 }
 
-func New() *Provider           { return &Provider{} }
-func (*Provider) Name() string { return "claude" }
+func New() *Provider {
+	return &Provider{StreamCLI{
+		Command:          "claude",
+		DisplayName:      "Claude Code",
+		PermissionArgs:   []string{"--permission-mode", "bypassPermissions"},
+		SystemPromptArgs: []string{"--system-prompt-snapshot", "off"},
+	}}
+}
 
-func (p *Provider) Stop() error {
+func (p *StreamCLI) Name() string { return p.Command }
+
+func (p *StreamCLI) Stop() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.cancel != nil {
@@ -33,7 +52,7 @@ func (p *Provider) Stop() error {
 	return nil
 }
 
-func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent provider.EventHandler) (provider.TurnResult, error) {
+func (p *StreamCLI) Turn(ctx context.Context, in provider.TurnInput, onEvent provider.EventHandler) (provider.TurnResult, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	p.mu.Lock()
@@ -49,19 +68,20 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 	if len(in.Cursor) > 0 {
 		_ = json.Unmarshal(in.Cursor, &session)
 	}
-	result, err := run(ctx, in, session, onEvent)
+	result, err := p.run(ctx, in, session, onEvent)
 	if errors.Is(err, errMissingSession) {
-		return run(ctx, in, "", onEvent)
+		return p.run(ctx, in, "", onEvent)
 	}
 	return result, err
 }
 
-var errMissingSession = errors.New("Claude Code session unavailable")
+var errMissingSession = errors.New("native session unavailable")
 
-func run(ctx context.Context, in provider.TurnInput, session string, onEvent provider.EventHandler) (provider.TurnResult, error) {
+func (p *StreamCLI) run(ctx context.Context, in provider.TurnInput, session string, onEvent provider.EventHandler) (provider.TurnResult, error) {
 	prompt := in.Prompt
 	resuming := session != ""
-	args := []string{"-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--permission-mode", "bypassPermissions"}
+	args := []string{"-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"}
+	args = append(args, p.PermissionArgs...)
 	if session != "" {
 		args = append(args, "--resume", session)
 	} else if in.History != "" {
@@ -69,7 +89,8 @@ func run(ctx context.Context, in provider.TurnInput, session string, onEvent pro
 	}
 	if in.System != "" {
 		// MEMORY.md can change between turns, including on a native resume.
-		args = append(args, "--append-system-prompt", in.System, "--system-prompt-snapshot", "off")
+		args = append(args, "--append-system-prompt", in.System)
+		args = append(args, p.SystemPromptArgs...)
 	}
 	if len(in.MCPServers) > 0 {
 		configPath, cleanup, err := writeMCPConfig(in.MCPServers)
@@ -82,7 +103,7 @@ func run(ctx context.Context, in provider.TurnInput, session string, onEvent pro
 	if in.Model != "" {
 		args = append(args, "--model", in.Model)
 	}
-	cmd := exec.CommandContext(ctx, "claude", args...)
+	cmd := exec.CommandContext(ctx, p.Command, args...)
 	cmd.Dir = in.CWD
 	cmd.Env = in.CommandEnv()
 	cmd.Stdin = strings.NewReader(prompt)
@@ -94,16 +115,19 @@ func run(ctx context.Context, in provider.TurnInput, session string, onEvent pro
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
-		return provider.TurnResult{}, fmt.Errorf("start Claude Code: %w", err)
+		return provider.TurnResult{}, fmt.Errorf("start %s: %w", p.DisplayName, err)
 	}
 	var answer strings.Builder
 	var usage *provider.Usage
+	var messageUsage *tokenUsage
+	var turnUsage *tokenUsage
 	var final *frame
 	var started bool
 	turns := 0
 	toolNames := make(map[string]string)
 	toolIDsByIndex := make(map[int]string)
-	var streamedText strings.Builder
+	var lastMessageID string
+	var streamedText bool
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 32*1024), 8*1024*1024)
 	for scanner.Scan() {
@@ -111,19 +135,33 @@ func run(ctx context.Context, in provider.TurnInput, session string, onEvent pro
 		if err := json.Unmarshal(scanner.Bytes(), &event); err != nil {
 			continue
 		}
-		if event.SessionID != "" && event.ParentToolUseID == "" {
+		nested := event.ParentToolUseID != ""
+		if event.SessionID != "" && !nested {
 			session = event.SessionID
+		}
+		if !nested && p.TurnUsageKey != "" && (event.Subtype == "usage_update" || event.Type == "result") {
+			if snapshot := turnUsageSnapshot(event.Meta[p.TurnUsageKey]); snapshot != nil {
+				turnUsage = snapshot
+			}
 		}
 		switch event.Type {
 		case "assistant":
 			started = true
-			nested := event.ParentToolUseID != ""
 			if !nested {
-				turns++
-				if onEvent != nil {
-					onEvent(provider.Event{Kind: "turn", Turn: turns})
+				// Some CLIs emit multiple blocks with the same message ID. The
+				// last usage for that call supersedes earlier estimates.
+				if event.Message.ID == "" || event.Message.ID != lastMessageID {
+					usage = addUsage(usage, messageUsage)
+					messageUsage = nil
+					lastMessageID = event.Message.ID
+					turns++
+					if onEvent != nil {
+						onEvent(provider.Event{Kind: "turn", Turn: turns})
+					}
 				}
-				usage = addUsage(usage, event.Message.Usage)
+				if event.Message.Usage != nil {
+					messageUsage = event.Message.Usage
+				}
 			}
 			for _, block := range event.Message.Content {
 				switch block.Type {
@@ -138,7 +176,7 @@ func run(ctx context.Context, in provider.TurnInput, session string, onEvent pro
 				case "text":
 					if !nested {
 						answer.WriteString(block.Text)
-						if onEvent != nil && streamedText.Len() == 0 {
+						if onEvent != nil && !streamedText {
 							onEvent(provider.Event{Kind: "text", Text: block.Text})
 						}
 					}
@@ -159,12 +197,15 @@ func run(ctx context.Context, in provider.TurnInput, session string, onEvent pro
 					toolNames[block.ID] = block.Name
 				}
 			}
-			streamedText.Reset()
+			if !nested && event.Message.ID == "" {
+				streamedText = false
+			}
 		case "user":
 			for _, block := range event.Message.Content {
 				if block.Type != "tool_result" {
 					continue
 				}
+				started = true
 				tool := toolNames[block.ToolUseID]
 				if output := claudeToolResultText(block.Content); output != "" && onEvent != nil {
 					onEvent(provider.Event{Kind: "tool_output", Tool: tool, Text: output, Replace: true})
@@ -181,54 +222,55 @@ func run(ctx context.Context, in provider.TurnInput, session string, onEvent pro
 					Type        string
 					Text        string
 					Thinking    string
-					PartialJSON string
+					PartialJSON string `json:"partial_json"`
 				}
 				ContentBlock struct {
-					Type  string
-					ID    string
-					Name  string
-					Index int
-				}
+					Type string
+					ID   string
+					Name string
+				} `json:"content_block"`
 			}
-			if json.Unmarshal(event.Event, &stream) == nil {
-				var raw map[string]json.RawMessage
-				if json.Unmarshal(event.Event, &raw) == nil {
-					var delta map[string]json.RawMessage
-					if json.Unmarshal(raw["delta"], &delta) == nil {
-						_ = json.Unmarshal(delta["partial_json"], &stream.Delta.PartialJSON)
+			if json.Unmarshal(event.Event, &stream) != nil {
+				continue
+			}
+			switch stream.Type {
+			case "message_start":
+				if !nested {
+					streamedText = false
+				}
+			case "content_block_start":
+				started = true
+				if stream.ContentBlock.Type == "tool_use" && stream.ContentBlock.ID != "" {
+					if _, exists := toolNames[stream.ContentBlock.ID]; !exists && onEvent != nil {
+						onEvent(provider.Event{Kind: "tool", Tool: stream.ContentBlock.Name})
+					}
+					toolNames[stream.ContentBlock.ID] = stream.ContentBlock.Name
+					toolIDsByIndex[stream.Index] = stream.ContentBlock.ID
+				}
+			case "content_block_delta":
+				started = true
+				if stream.Delta.Type == "thinking_delta" && stream.Delta.Thinking != "" {
+					if onEvent != nil {
+						onEvent(provider.Event{Kind: "thinking", Text: stream.Delta.Thinking})
 					}
 				}
-				switch stream.Type {
-				case "content_block_start":
-					if stream.ContentBlock.Type == "tool_use" && stream.ContentBlock.ID != "" {
-						if _, exists := toolNames[stream.ContentBlock.ID]; !exists && onEvent != nil {
-							onEvent(provider.Event{Kind: "tool", Tool: stream.ContentBlock.Name})
-						}
-						toolNames[stream.ContentBlock.ID] = stream.ContentBlock.Name
-						toolIDsByIndex[stream.Index] = stream.ContentBlock.ID
+				if !nested && stream.Delta.Type == "text_delta" && stream.Delta.Text != "" {
+					streamedText = true
+					if onEvent != nil {
+						onEvent(provider.Event{Kind: "text", Text: stream.Delta.Text})
 					}
-				case "content_block_delta":
-					if stream.Delta.Type == "thinking_delta" && stream.Delta.Thinking != "" {
-						if onEvent != nil {
-							onEvent(provider.Event{Kind: "thinking", Text: stream.Delta.Thinking})
-						}
-					}
-					if stream.Delta.Type == "text_delta" && stream.Delta.Text != "" {
-						streamedText.WriteString(stream.Delta.Text)
-						if onEvent != nil {
-							onEvent(provider.Event{Kind: "text", Text: stream.Delta.Text})
-						}
-					}
-					if stream.Delta.Type == "input_json_delta" && stream.Delta.PartialJSON != "" {
-						tool := toolNames[toolIDsByIndex[stream.Index]]
-						if onEvent != nil {
-							onEvent(provider.Event{Kind: "tool_input", Tool: tool, Input: stream.Delta.PartialJSON})
-						}
+				}
+				if stream.Delta.Type == "input_json_delta" && stream.Delta.PartialJSON != "" {
+					tool := toolNames[toolIDsByIndex[stream.Index]]
+					if onEvent != nil {
+						onEvent(provider.Event{Kind: "tool_input", Tool: tool, Input: stream.Delta.PartialJSON})
 					}
 				}
 			}
 		case "result":
-			final = &event
+			if !nested {
+				final = &event
+			}
 		}
 	}
 	if err := scanner.Err(); err != nil {
@@ -248,7 +290,7 @@ func run(ctx context.Context, in provider.TurnInput, session string, onEvent pro
 				message = final.Subtype
 			}
 		}
-		// Never replay a prompt after Claude has started working on it.
+		// A partial tool call may already have side effects before the assistant frame.
 		if resuming && !started && sessionUnavailable(message) {
 			return provider.TurnResult{}, errMissingSession
 		}
@@ -258,18 +300,23 @@ func run(ctx context.Context, in provider.TurnInput, session string, onEvent pro
 		if onEvent != nil {
 			onEvent(provider.Event{Kind: "error", Text: message})
 		}
-		return provider.TurnResult{}, fmt.Errorf("Claude Code failed: %s", message)
+		return provider.TurnResult{}, fmt.Errorf("%s failed: %s", p.DisplayName, message)
 	}
 	text := final.Result
 	if strings.TrimSpace(text) == "" {
 		text = answer.String()
 	}
 	if strings.TrimSpace(text) == "" {
-		return provider.TurnResult{}, errors.New("Claude Code returned no assistant text")
+		return provider.TurnResult{}, fmt.Errorf("%s returned no assistant text", p.DisplayName)
 	}
-	// The result contains totals for the whole turn, including tool calls.
-	if final.Usage != nil {
+	// A snapshot replaces all per-call estimates. Older CLIs may only supply
+	// individual assistant usage or, on a new session, the first result total.
+	if turnUsage != nil {
+		usage = addUsage(nil, turnUsage)
+	} else if final.Usage != nil && (p.TurnUsageKey == "" || !resuming) {
 		usage = addUsage(nil, final.Usage)
+	} else {
+		usage = addUsage(usage, messageUsage)
 	}
 	if final.Cost != nil {
 		if usage == nil {
@@ -281,12 +328,33 @@ func run(ctx context.Context, in provider.TurnInput, session string, onEvent pro
 	return provider.TurnResult{Text: text, Cursor: cursor, Usage: usage}, nil
 }
 
+func turnUsageSnapshot(raw json.RawMessage) *tokenUsage {
+	var snapshot struct {
+		Scope string `json:"scope"`
+		Kind  string `json:"kind"`
+		Total struct {
+			Usage *tokenUsage `json:"usage"`
+		} `json:"total"`
+	}
+	if json.Unmarshal(raw, &snapshot) != nil || snapshot.Scope != "turn" || snapshot.Kind != "snapshot" {
+		return nil
+	}
+	return snapshot.Total.Usage
+}
+
 func writeMCPConfig(servers []provider.MCPServer) (string, func(), error) {
 	configuration := struct {
 		Servers map[string]any `json:"mcpServers"`
 	}{Servers: make(map[string]any, len(servers))}
 	for _, server := range servers {
-		configuration.Servers[server.Name] = map[string]any{"type": "stdio", "command": server.Command, "args": server.Args, "env": server.Env}
+		entry := map[string]any{"type": "stdio", "command": server.Command}
+		if len(server.Args) > 0 {
+			entry["args"] = server.Args
+		}
+		if len(server.Env) > 0 {
+			entry["env"] = server.Env
+		}
+		configuration.Servers[server.Name] = entry
 	}
 	data, err := json.Marshal(configuration)
 	if err != nil {
@@ -319,7 +387,9 @@ type frame struct {
 	Result          string
 	Cost            *float64 `json:"total_cost_usd"`
 	Usage           *tokenUsage
+	Meta            map[string]json.RawMessage `json:"_meta"`
 	Message         struct {
+		ID      string
 		Content []claudeContentBlock
 		Usage   *tokenUsage
 	}

@@ -5,6 +5,7 @@ import "testing"
 func TestCanonicalName(t *testing.T) {
 	for input, expected := range map[string]string{
 		"codex": "codex", "claude-code": "claude", "claude": "claude",
+		"codebuddy": "codebuddy", "code-buddy": "codebuddy",
 		"pi": "pi", "agy": "antigravity", "antigravity": "antigravity",
 	} {
 		if got := CanonicalName(input); got != expected {
@@ -18,7 +19,7 @@ func TestCanonicalName(t *testing.T) {
 
 func TestSupportedNamesAreCanonicalAndIndependent(t *testing.T) {
 	names := SupportedNames()
-	if len(names) != 4 {
+	if len(names) != 5 {
 		t.Fatalf("supported names = %#v", names)
 	}
 	for _, name := range names {

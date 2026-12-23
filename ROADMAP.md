@@ -45,7 +45,7 @@ Status markers use [x] for implemented and locally verified, [~] for partial or 
 
 ## Phase 3 — Provider adapters and switching
 
-- [x] Implement Codex CLI, Claude Code CLI, Pi RPC, and Antigravity ACP adapters behind one Provider interface.
+- [x] Implement Codex CLI, Claude Code CLI, CodeBuddy CLI, Pi RPC, and Antigravity ACP adapters behind one Provider interface. CodeBuddy uses stream-json, native session resume, Bot-private `.codebuddy/skills` links, and per-turn usage snapshots.
 - [x] Use the ACP Go SDK for Antigravity protocol messages.
 - [x] Normalize generated text and tool activity into common provider events.
 - [x] Persist provider-native cursors per bot and provider.
@@ -55,7 +55,7 @@ Status markers use [x] for implemented and locally verified, [~] for partial or 
 - [x] Run authenticated turns against Codex, Pi, and Antigravity. A live Codex → Pi (OpenRouter free model) → Antigravity → Codex chain retained a randomly chosen codeword through application-level transcript handoff.
 - [x] Verify live provider turn processes exit after completion. Cancellation and non-zero process exits are additionally covered by fake CLI tests.
 
-**Exit status** Codex, Pi, and Antigravity each passed a real authenticated turn. The live cross-provider context handoff passed across those three adapters. Claude Code CLI parsing, session fallback, and authentication checks pass locally. A real Claude turn remains environment-dependent because the upstream API returned HTTP 503.
+**Exit status** Codex, Pi, Antigravity, and CodeBuddy each passed a real authenticated turn. CodeBuddy also passed a real CLI tool-call and native-resume test. The live cross-provider context handoff passed across Codex, Pi, and Antigravity. Claude Code CLI parsing, session fallback, and authentication checks pass locally. A real Claude turn remains environment-dependent because the upstream API returned HTTP 503.
 
 ## Phase 4 — Files and long-running context
 

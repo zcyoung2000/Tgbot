@@ -29,6 +29,7 @@ import (
 	"tgbot/internal/provider"
 	"tgbot/internal/provider/antigravity"
 	"tgbot/internal/provider/claude"
+	"tgbot/internal/provider/codebuddy"
 	"tgbot/internal/provider/codex"
 	"tgbot/internal/provider/pi"
 	"tgbot/internal/sendfile"
@@ -242,7 +243,7 @@ func newProvider(name, dataDir string) (provider.Provider, error) {
 
 func newProviderForAccount(name, botDataDir, serviceDataDir, agyAccountID string) (provider.Provider, error) {
 	name = provider.CanonicalName(name)
-	command := map[string]string{"codex": "codex", "claude": "claude", "pi": "pi", "antigravity": "agy"}[name]
+	command := map[string]string{"codex": "codex", "claude": "claude", "codebuddy": "codebuddy", "pi": "pi", "antigravity": "agy"}[name]
 	if command == "" {
 		return nil, fmt.Errorf("unsupported provider %q", name)
 	}
@@ -254,6 +255,8 @@ func newProviderForAccount(name, botDataDir, serviceDataDir, agyAccountID string
 		return codex.New(), nil
 	case "claude":
 		return claude.New(), nil
+	case "codebuddy":
+		return codebuddy.New(), nil
 	case "pi":
 		return pi.New(botDataDir), nil
 	case "antigravity":
@@ -283,6 +286,10 @@ func checkProviderAuthentication(name, model string, geminiHome ...string) error
 			return nil
 		}
 		args = []string{"auth", "check", "--model", model, "--no-refresh"}
+	case "codebuddy":
+		// CodeBuddy has no non-interactive authentication-status command.
+		// Its headless turn reports login errors without blocking runtime setup.
+		return nil
 	default:
 		return fmt.Errorf("unsupported provider %q", name)
 	}
@@ -777,6 +784,9 @@ func (r *Runtime) skillPrompt(providerName string) (string, error) {
 	discovery := "This Bot's Skill folders are linked into %s in the project workspace for native Skill discovery. For a matching task, read the exact Bot-owned SKILL.md path listed below. The Provider may also surface the same Skill through its native mechanism."
 	if providerName == "claude" {
 		nativeDirectory = ".claude/skills"
+	}
+	if providerName == "codebuddy" {
+		nativeDirectory = ".codebuddy/skills"
 	}
 	if providerName == "antigravity" {
 		discovery = "This Bot's Skill folders are linked into %s in the project workspace. ACP Skill discovery depends on the runtime, so read the exact Bot-owned SKILL.md path listed below when a task matches."

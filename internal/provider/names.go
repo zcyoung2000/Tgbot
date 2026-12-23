@@ -9,6 +9,8 @@ func CanonicalName(name string) string {
 		return "codex"
 	case "claude", "claude-code", "claudecode":
 		return "claude"
+	case "codebuddy", "code-buddy", "codebuddy-code":
+		return "codebuddy"
 	case "pi":
 		return "pi"
 	case "agy", "antigravity", "antigravity-cli":
@@ -19,5 +21,5 @@ func CanonicalName(name string) string {
 }
 
 func SupportedNames() []string {
-	return []string{"codex", "claude", "pi", "agy"}
+	return []string{"codex", "claude", "codebuddy", "pi", "agy"}
 }

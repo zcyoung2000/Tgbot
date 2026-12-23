@@ -8,7 +8,7 @@ import (
 	"strings"
 )
 
-var nativeSkillDirectories = []string{".agents/skills", ".claude/skills"}
+var nativeSkillDirectories = []string{".agents/skills", ".claude/skills", ".codebuddy/skills"}
 
 func (s *Store) SyncWorkspaceLinks(workspace string) error {
 	documents, err := s.List()

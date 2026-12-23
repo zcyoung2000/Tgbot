@@ -203,13 +203,13 @@ func TestProviderConstructionAndRuntimeSwitchBranches(t *testing.T) {
 		t.Fatalf("missing CLI error = %v", err)
 	}
 	binDir := t.TempDir()
-	for _, name := range []string{"codex", "claude", "pi", "agy"} {
+	for _, name := range []string{"codex", "claude", "codebuddy", "pi", "agy"} {
 		if err := os.WriteFile(filepath.Join(binDir, name), []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}
 	t.Setenv("PATH", binDir)
-	for _, test := range []struct{ name, expected string }{{"codex", "codex"}, {"claude", "claude"}, {"pi", "pi"}, {"antigravity", "antigravity"}} {
+	for _, test := range []struct{ name, expected string }{{"codex", "codex"}, {"claude", "claude"}, {"codebuddy", "codebuddy"}, {"pi", "pi"}, {"antigravity", "antigravity"}} {
 		instance, err := newProviderForAccount(test.name, t.TempDir(), t.TempDir(), "")
 		if err != nil || instance.Name() != test.expected {
 			t.Errorf("provider %s = %v, %v", test.name, instance, err)
@@ -235,6 +235,13 @@ func TestProviderConstructionAndRuntimeSwitchBranches(t *testing.T) {
 	t.Setenv("PATH", missingPath)
 	if err := runtime.ensureProvider("pi", ""); err == nil || runtime.provider != current {
 		t.Fatalf("failed switch changed provider: %v", err)
+	}
+}
+
+func TestCodeBuddyAuthenticationIsCheckedWhenItsHeadlessTurnRuns(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	if err := checkProviderAuthentication("codebuddy", ""); err != nil {
+		t.Fatalf("CodeBuddy has no non-interactive authentication check: %v", err)
 	}
 }
 
@@ -447,6 +454,13 @@ func TestSkillPromptUsesProviderNativeDirectoriesAndKeepsDirectReadFallback(t *t
 	}
 	if !strings.Contains(claudePrompt, ".claude/skills") {
 		t.Fatalf("Claude Skill prompt = %q", claudePrompt)
+	}
+	codeBuddyPrompt, err := runtime.skillPrompt("codebuddy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(codeBuddyPrompt, ".codebuddy/skills") {
+		t.Fatalf("CodeBuddy Skill prompt = %q", codeBuddyPrompt)
 	}
 }
 

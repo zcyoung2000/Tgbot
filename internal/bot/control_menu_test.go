@@ -296,7 +296,7 @@ func TestProviderMenuShowsInstalledProvidersAndHandlesAccountErrors(t *testing.T
 	fixture := newMenuTestRuntime(t)
 	runtime := fixture.runtime
 	binDir := t.TempDir()
-	for _, name := range []string{"codex", "claude", "pi", "agy"} {
+	for _, name := range []string{"codex", "claude", "codebuddy", "pi", "agy"} {
 		if err := os.WriteFile(filepath.Join(binDir, name), []byte("#!/bin/sh"+string(rune(10))+"exit 0"+string(rune(10))), 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -313,13 +313,14 @@ func TestProviderMenuShowsInstalledProvidersAndHandlesAccountErrors(t *testing.T
 	if len(*fixture.sent) != 1 || !strings.Contains((*fixture.sent)[0], "Choose a provider") || runtime.control.mode != "provider" {
 		t.Fatalf("installed provider menu = %#v", *fixture.sent)
 	}
-	var foundSelectedAccount, foundClaude, foundPi bool
+	var foundSelectedAccount, foundClaude, foundCodeBuddy, foundPi bool
 	for _, choice := range runtime.control.providerChoices {
 		foundSelectedAccount = foundSelectedAccount || choice.name == "antigravity" && choice.accountID == account.ID
 		foundClaude = foundClaude || choice.name == "claude"
+		foundCodeBuddy = foundCodeBuddy || choice.name == "codebuddy"
 		foundPi = foundPi || choice.name == "pi"
 	}
-	if !foundSelectedAccount || !foundClaude || !foundPi {
+	if !foundSelectedAccount || !foundClaude || !foundCodeBuddy || !foundPi {
 		t.Fatalf("provider choices = %#v", runtime.control.providerChoices)
 	}
 	if runtime.providerDisplayNameForAccount("antigravity", account.ID) != "agy · work" {

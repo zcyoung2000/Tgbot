@@ -155,6 +155,7 @@ func TestSyncWorkspaceLinksCreatesAndRemovesOnlyManagedLinks(t *testing.T) {
 	}
 	agentsDirectory := filepath.Join(workspace, ".agents", "skills")
 	claudeDirectory := filepath.Join(workspace, ".claude", "skills")
+	codeBuddyDirectory := filepath.Join(workspace, ".codebuddy", "skills")
 	projectSkill := filepath.Join(agentsDirectory, "project-only")
 	if err := os.MkdirAll(projectSkill, 0o700); err != nil {
 		t.Fatal(err)
@@ -173,7 +174,7 @@ func TestSyncWorkspaceLinksCreatesAndRemovesOnlyManagedLinks(t *testing.T) {
 	if err := store.SyncWorkspaceLinks(workspace); err != nil {
 		t.Fatal(err)
 	}
-	for _, directory := range []string{agentsDirectory, claudeDirectory} {
+	for _, directory := range []string{agentsDirectory, claudeDirectory, codeBuddyDirectory} {
 		link := filepath.Join(directory, "summarize")
 		target, err := os.Readlink(link)
 		if err != nil || target != filepath.Join(store.root, "summarize") {
@@ -192,7 +193,7 @@ func TestSyncWorkspaceLinksCreatesAndRemovesOnlyManagedLinks(t *testing.T) {
 	if err := store.SyncWorkspaceLinks(workspace); err != nil {
 		t.Fatal(err)
 	}
-	for _, directory := range []string{agentsDirectory, claudeDirectory} {
+	for _, directory := range []string{agentsDirectory, claudeDirectory, codeBuddyDirectory} {
 		if _, err := os.Lstat(filepath.Join(directory, "summarize")); !os.IsNotExist(err) {
 			t.Errorf("stale native link remains in %s: %v", directory, err)
 		}
@@ -208,7 +209,7 @@ func TestSyncWorkspaceLinksDoesNotCreateEmptyNativeDirectories(t *testing.T) {
 	if err := store.SyncWorkspaceLinks(workspace); err != nil {
 		t.Fatal(err)
 	}
-	for _, directory := range []string{".agents", ".claude"} {
+	for _, directory := range []string{".agents", ".claude", ".codebuddy"} {
 		if _, err := os.Lstat(filepath.Join(workspace, directory)); !os.IsNotExist(err) {
 			t.Errorf("empty native directory %s was created: %v", directory, err)
 		}
