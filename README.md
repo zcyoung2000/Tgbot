@@ -56,6 +56,7 @@ The GitHub Actions workflow builds Linux and macOS binaries for amd64 and arm64 
 - Agent Managers can add stdio MCP servers to another Bot with `tgbot-manager mcp add <bot-id> --name <name> --command <command> [--arg <arg> ...] [--env KEY=VALUE ...]`. Each target Bot stores its own server definitions in its private data directory. Environment values written as `@env:VARIABLE_NAME` are resolved from the Tgbot service environment when that Bot starts a turn. They can use `tgbot-manager skill add <bot-id> <name>` and `skill update <bot-id> <name>` with a complete `SKILL.md` document on stdin, and `skill list` or `skill delete` for the target Bot's private Skill library.
 - Agents can call `tgbot-send <workspace-relative-path>` while handling a task. Tgbot sends the file directly to the owner and returns success or a validation error to the Agent. Only regular files under the configured workspace are accepted, symbolic links resolving outside it are rejected, and the Telegram file-size limit is enforced. The tool is exposed to all configured providers through their terminal environment and exists only during the active task.
 - A local Unix-socket control interface lists, stops, restarts, and reloads bot profiles.
+- A standalone stdio MCP server can list Bots owned by the logged-in Telegram account, send a message directly to a selected Bot, and wait for its reply. It connects to Telegram through the encrypted MTProto user session and works independently of the Tgbot Supervisor.
 - On Linux user-service installs, tgbot update downloads the latest release, verifies its SHA-256 checksum, and replaces the binary under ~/.local/bin with rollback if the service does not start. Routine installation and updates run as the current account without sudo. Existing system-wide installs under /usr/local/bin retain their root-managed updater.
 
 Providers are instructed to use `tgbot-send` to deliver requested files during the task. The legacy TGBOT_FILE: workspace-relative/path final-answer marker is still accepted as a fallback, with up to five marked files attached after the reply.
@@ -89,6 +90,32 @@ The control socket uses mode 0600. It is stored under dataDir when the path fits
     tgbot --config "$HOME/.local/share/tgbot/bots.json" --control stop --bot project-dev
     tgbot --config "$HOME/.local/share/tgbot/bots.json" --control restart --bot project-dev
     tgbot --config "$HOME/.local/share/tgbot/bots.json" --control reload
+
+## Telegram MCP server
+
+Run tgbot mcp-server --config /path/to/bots.json as the operating-system account that owns the encrypted Tgbot Telegram login. The command starts an independent stdio MCP server. It calls Telegram's user API directly and does not connect to the running Tgbot service or its Unix control socket.
+
+The MCP server exposes list_bots, send_message, and wait_for_replies. list_bots reads the Bots managed by the logged-in Telegram account. send_message accepts a Bot ID or username and sends a text message directly to that Bot. It waits up to 30 seconds by default, accepts wait_seconds from 1 to 600, and accepts 0 to return immediately with the sent message ID. When no reply arrives before the wait expires, call wait_for_replies with that sent_message_id.
+
+Configure an MCP client to launch the command. Set HOME and, when used by the Tgbot profile, XDG_CONFIG_HOME and TGBOT_PROFILE_DIR to the same values used by the account holding the Tgbot credentials. This lets the MCP process open the same encrypted account session and master key.
+
+    {
+      "mcpServers": {
+        "tgbot-telegram": {
+          "command": "/home/hatch/.local/bin/tgbot",
+          "args": [
+            "mcp-server",
+            "--config",
+            "/home/hatch/workspace/tgbot/bots.json"
+          ],
+          "env": {
+            "HOME": "/home/hatch"
+          }
+        }
+      }
+    }
+
+The Telegram user account must have a prior conversation with each Bot before it can send that Bot a message. Telegram does not permit a user account to start a Bot conversation through the API.
 
 Add and sign in to independent Antigravity accounts with the agy CLI installed for the service account:
 
