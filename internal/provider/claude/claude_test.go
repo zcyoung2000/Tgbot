@@ -18,7 +18,7 @@ func TestTurnParsesStreamJSONAndUsage(t *testing.T) {
 	}
 	binDir := t.TempDir()
 	cli := filepath.Join(binDir, "claude")
-	script := "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"session-123\"}' '{\"type\":\"assistant\",\"session_id\":\"session-123\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{}},{\"type\":\"text\",\"text\":\"partial answer\"}],\"usage\":{\"input_tokens\":120,\"cache_read_input_tokens\":30,\"cache_creation_input_tokens\":20,\"output_tokens\":12}}}' '{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"session-123\",\"result\":\"final answer\",\"usage\":{\"input_tokens\":120,\"cache_read_input_tokens\":30,\"cache_creation_input_tokens\":20,\"output_tokens\":12},\"total_cost_usd\":0.125}'\n"
+	script := "#!/bin/sh\nIFS= read -r prompt || exit 2\nprintf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"session-123\"}' '{\"type\":\"assistant\",\"session_id\":\"session-123\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{}},{\"type\":\"text\",\"text\":\"partial answer\"}],\"usage\":{\"input_tokens\":120,\"cache_read_input_tokens\":30,\"cache_creation_input_tokens\":20,\"output_tokens\":12}}}' '{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"session-123\",\"result\":\"final answer\",\"usage\":{\"input_tokens\":120,\"cache_read_input_tokens\":30,\"cache_creation_input_tokens\":20,\"output_tokens\":12},\"total_cost_usd\":0.125}'\n"
 	if err := os.WriteFile(cli, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -53,6 +53,7 @@ func TestTurnEmitsPartialTextAndToolResult(t *testing.T) {
 	binDir := t.TempDir()
 	cli := filepath.Join(binDir, "claude")
 	script := `#!/bin/sh
+IFS= read -r prompt || exit 2
 case " $* " in *" --include-partial-messages "*) ;; *) echo missing-partial-option >&2; exit 2 ;; esac
 printf '%s\n' '{"type":"system","subtype":"init","session_id":"session-123"}' '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"partial "}}}' '{"type":"assistant","session_id":"session-123","message":{"content":[{"type":"tool_use","id":"tool-1","name":"Bash","input":{}},{"type":"text","text":"partial answer"}]}}' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tool-1","content":[{"type":"text","text":"tool output"}],"is_error":false}]}}' '{"type":"result","subtype":"success","session_id":"session-123","result":"final answer"}'
 `
@@ -130,7 +131,7 @@ func TestTurnFallsBackWhenSessionIsUnavailable(t *testing.T) {
 	}
 	binDir := t.TempDir()
 	cli := filepath.Join(binDir, "claude")
-	script := "#!/bin/sh\ncase \" $* \" in\n  *\" --resume old-session \"*) echo 'Error: session not found' >&2; exit 1 ;;\nesac\nprintf '%s\\n' '{\"type\":\"system\",\"session_id\":\"fresh-session\"}' '{\"type\":\"result\",\"result\":\"recovered\"}'\n"
+	script := "#!/bin/sh\nIFS= read -r prompt || exit 2\ncase \" $* \" in\n  *\" --resume old-session \"*) echo 'Error: session not found' >&2; exit 1 ;;\nesac\nprintf '%s\\n' '{\"type\":\"system\",\"session_id\":\"fresh-session\"}' '{\"type\":\"result\",\"result\":\"recovered\"}'\n"
 	if err := os.WriteFile(cli, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -201,7 +202,7 @@ func TestClaudeTurnReportsFinalErrorsEmptyTextAndMissingFinal(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			binDir := t.TempDir()
 			cli := filepath.Join(binDir, "claude")
-			script := "#!/bin/sh\nprintf '%s\\n' '" + test.output + "'\n"
+			script := "#!/bin/sh\nIFS= read -r prompt || exit 2\nprintf '%s\\n' '" + test.output + "'\n"
 			if err := os.WriteFile(cli, []byte(script), 0o700); err != nil {
 				t.Fatal(err)
 			}
