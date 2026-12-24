@@ -43,13 +43,15 @@ func (p *steerTestProvider) Steer(_ context.Context, text string) provider.Steer
 
 func TestRuntimeSteerReservationAndFallbackOutcomes(t *testing.T) {
 	for _, test := range []struct {
-		outcome  provider.SteerOutcome
-		steered  bool
-		runnable bool
+		outcome         provider.SteerOutcome
+		expectedOutcome provider.SteerOutcome
+		steered         bool
+		runnable        bool
 	}{
-		{outcome: provider.SteerAccepted, steered: true},
-		{outcome: provider.SteerRefused, runnable: true},
-		{outcome: provider.SteerIndeterminate, steered: true},
+		{outcome: provider.SteerAccepted, expectedOutcome: provider.SteerAccepted, steered: true},
+		{outcome: provider.SteerRefused, expectedOutcome: provider.SteerRefused, runnable: true},
+		{outcome: provider.SteerIndeterminate, expectedOutcome: provider.SteerIndeterminate, steered: true},
+		{outcome: "unexpected", expectedOutcome: provider.SteerIndeterminate, steered: true},
 	} {
 		t.Run(string(test.outcome), func(t *testing.T) {
 			db, err := store.Open(t.TempDir())
@@ -64,7 +66,7 @@ func TestRuntimeSteerReservationAndFallbackOutcomes(t *testing.T) {
 			steerer := &steerTestProvider{outcome: test.outcome}
 			runtime := &Runtime{config: config.BotConfig{ID: "steer-test"}, store: db, activeJob: 123, activeSteerer: steerer}
 			steered, outcome := runtime.trySteer(context.Background(), job)
-			if steered != test.steered || outcome != test.outcome || steerer.text != job.Text {
+			if steered != test.steered || outcome != test.expectedOutcome || steerer.text != job.Text {
 				t.Fatalf("trySteer = %v, %q, text=%q", steered, outcome, steerer.text)
 			}
 			started, err := db.StartJob(context.Background(), job.ID)

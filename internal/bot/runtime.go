@@ -593,6 +593,10 @@ func (r *Runtime) trySteer(ctx context.Context, job store.Job) (bool, provider.S
 		return false, provider.SteerRefused
 	}
 	outcome := steerer.Steer(ctx, job.Text)
+	if outcome != provider.SteerAccepted && outcome != provider.SteerRefused && outcome != provider.SteerIndeterminate {
+		slog.Error("provider returned invalid steer outcome", "bot", r.config.ID, "job", job.ID, "outcome", outcome)
+		outcome = provider.SteerIndeterminate
+	}
 	resolveCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	err = r.store.ResolveSteer(resolveCtx, job.ID, string(outcome))
 	cancel()
