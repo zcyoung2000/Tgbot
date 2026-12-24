@@ -134,6 +134,54 @@ func TestEnqueueIsIdempotentAndPersistsMessageAtomically(t *testing.T) {
 	}
 }
 
+func TestSteerReservationsReturnToQueueOnlyWhenRefused(t *testing.T) {
+	db, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	accepted, _, err := db.Enqueue(ctx, 301, 10, 1, "accepted")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := db.BeginSteer(ctx, accepted.ID); err != nil || !ok {
+		t.Fatalf("BeginSteer accepted = %v, %v", ok, err)
+	}
+	if err := db.ResolveSteer(ctx, accepted.ID, "steered"); err != nil {
+		t.Fatal(err)
+	}
+	queued, _, err := db.Enqueue(ctx, 302, 10, 2, "refused")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := db.BeginSteer(ctx, queued.ID); err != nil || !ok {
+		t.Fatalf("BeginSteer refused = %v, %v", ok, err)
+	}
+	if err := db.ResolveSteer(ctx, queued.ID, "refused"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := db.StartJob(ctx, accepted.ID); err != nil || ok {
+		t.Fatalf("accepted steer became runnable: %v, %v", ok, err)
+	}
+	if ok, err := db.StartJob(ctx, queued.ID); err != nil || !ok {
+		t.Fatalf("refused steer did not return to queue: %v, %v", ok, err)
+	}
+	uncertain, _, err := db.Enqueue(ctx, 303, 10, 3, "uncertain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := db.BeginSteer(ctx, uncertain.ID); err != nil || !ok {
+		t.Fatalf("BeginSteer uncertain = %v, %v", ok, err)
+	}
+	if err := db.ResolveSteer(ctx, uncertain.ID, "indeterminate"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := db.StartJob(ctx, uncertain.ID); err != nil || ok {
+		t.Fatalf("uncertain steer was replayed: %v, %v", ok, err)
+	}
+}
+
 func TestRunningJobsBecomeInterruptedAndQueuedJobsSurvive(t *testing.T) {
 	s, err := Open(t.TempDir())
 	if err != nil {

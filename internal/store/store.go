@@ -34,6 +34,7 @@ type Job struct {
 	DeliveryRichParts         int
 	DeliveryRichDocumentsSent bool
 	DeliveryFilesSent         int
+	SteerConfirmed            bool
 	Files                     []string
 	Usage                     json.RawMessage
 }
@@ -61,7 +62,7 @@ func (s *Store) migrate() error {
 		"CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, role TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL, update_id INTEGER UNIQUE);" +
 		"CREATE INDEX IF NOT EXISTS messages_created_at ON messages(created_at);" +
 		"CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL);" +
-		"CREATE TABLE IF NOT EXISTS jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, update_id INTEGER NOT NULL UNIQUE, chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, text TEXT NOT NULL, answer TEXT NOT NULL DEFAULT '', files TEXT NOT NULL DEFAULT '[]', usage TEXT NOT NULL DEFAULT 'null', progress_message_id INTEGER NOT NULL DEFAULT 0, delivered INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL CHECK(status IN ('queued','running','completed','failed','cancelled','interrupted')), error TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);" +
+		"CREATE TABLE IF NOT EXISTS jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, update_id INTEGER NOT NULL UNIQUE, chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, text TEXT NOT NULL, answer TEXT NOT NULL DEFAULT '', files TEXT NOT NULL DEFAULT '[]', usage TEXT NOT NULL DEFAULT 'null', progress_message_id INTEGER NOT NULL DEFAULT 0, delivered INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL CHECK(status IN ('queued','steering','steered','running','completed','failed','cancelled','interrupted')), error TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);" +
 		"CREATE INDEX IF NOT EXISTS jobs_status_id ON jobs(status, id);"
 	if _, err := s.db.Exec(query); err != nil {
 		return fmt.Errorf("migrate sqlite: %w", err)
@@ -95,21 +96,57 @@ func (s *Store) migrate() error {
 		return fmt.Errorf("index update ids: %w", err)
 	}
 	for _, column := range []struct{ name, definition string }{
-		{"answer", "TEXT NOT NULL DEFAULT ''"},
+		{"created_at", "TEXT NOT NULL DEFAULT ''"},
+		{"updated_at", "TEXT NOT NULL DEFAULT ''"},
 		{"files", "TEXT NOT NULL DEFAULT '[]'"},
 		{"usage", "TEXT NOT NULL DEFAULT 'null'"},
 		{"progress_message_id", "INTEGER NOT NULL DEFAULT 0"},
 		{"delivered", "INTEGER NOT NULL DEFAULT 0"},
+		{"error", "TEXT NOT NULL DEFAULT ''"},
+		{"answer", "TEXT NOT NULL DEFAULT ''"},
 		{"delivery_text_parts", "INTEGER NOT NULL DEFAULT 0"},
 		{"delivery_rich_parts", "INTEGER NOT NULL DEFAULT 0"},
 		{"delivery_rich_documents_sent", "INTEGER NOT NULL DEFAULT 0"},
 		{"delivery_files_sent", "INTEGER NOT NULL DEFAULT 0"},
+		{"steer_confirmed", "INTEGER NOT NULL DEFAULT 0"},
 	} {
 		if err := s.ensureColumn("jobs", column.name, column.definition); err != nil {
 			return err
 		}
 	}
-	return nil
+	return s.migrateSteerStatuses()
+}
+
+func (s *Store) migrateSteerStatuses() error {
+	var schema string
+	if err := s.db.QueryRow("SELECT sql FROM sqlite_master WHERE type='table' AND name='jobs'").Scan(&schema); err != nil {
+		return fmt.Errorf("inspect job status constraint: %w", err)
+	}
+	if strings.Contains(schema, "'steering'") && strings.Contains(schema, "'steered'") {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	const columns = "id,update_id,chat_id,message_id,text,answer,files,usage,progress_message_id,delivered,status,error,created_at,updated_at,delivery_text_parts,delivery_rich_parts,delivery_rich_documents_sent,delivery_files_sent,steer_confirmed"
+	if _, err := tx.Exec("CREATE TABLE jobs_steer_migration (id INTEGER PRIMARY KEY AUTOINCREMENT, update_id INTEGER NOT NULL UNIQUE, chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, text TEXT NOT NULL, answer TEXT NOT NULL DEFAULT '', files TEXT NOT NULL DEFAULT '[]', usage TEXT NOT NULL DEFAULT 'null', progress_message_id INTEGER NOT NULL DEFAULT 0, delivered INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL CHECK(status IN ('queued','steering','steered','running','completed','failed','cancelled','interrupted')), error TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, delivery_text_parts INTEGER NOT NULL DEFAULT 0, delivery_rich_parts INTEGER NOT NULL DEFAULT 0, delivery_rich_documents_sent INTEGER NOT NULL DEFAULT 0, delivery_files_sent INTEGER NOT NULL DEFAULT 0, steer_confirmed INTEGER NOT NULL DEFAULT 0)"); err != nil {
+		return fmt.Errorf("create migrated jobs table: %w", err)
+	}
+	if _, err := tx.Exec("INSERT INTO jobs_steer_migration (" + columns + ") SELECT " + columns + " FROM jobs"); err != nil {
+		return fmt.Errorf("copy jobs during steer migration: %w", err)
+	}
+	if _, err := tx.Exec("DROP TABLE jobs"); err != nil {
+		return fmt.Errorf("replace old jobs table: %w", err)
+	}
+	if _, err := tx.Exec("ALTER TABLE jobs_steer_migration RENAME TO jobs"); err != nil {
+		return fmt.Errorf("finish jobs steer migration: %w", err)
+	}
+	if _, err := tx.Exec("CREATE INDEX IF NOT EXISTS jobs_status_id ON jobs(status, id)"); err != nil {
+		return fmt.Errorf("recreate job status index: %w", err)
+	}
+	return tx.Commit()
 }
 
 func (s *Store) ensureColumn(table, name, definition string) error {
@@ -256,6 +293,9 @@ func (s *Store) MarkInterrupted(ctx context.Context) ([]Job, error) {
 		return nil, err
 	}
 	_, err = s.db.ExecContext(ctx, "UPDATE jobs SET status='interrupted', error='process stopped during turn', updated_at=? WHERE status='running'", time.Now().UTC().Format(time.RFC3339Nano))
+	if err == nil {
+		_, err = s.db.ExecContext(ctx, "UPDATE jobs SET status='steered',error='steer delivery was uncertain after restart; not replayed to prevent duplicate execution',steer_confirmed=0,updated_at=? WHERE status='steering'", time.Now().UTC().Format(time.RFC3339Nano))
+	}
 	return jobs, err
 }
 
@@ -266,6 +306,30 @@ func (s *Store) StartJob(ctx context.Context, id int64) (bool, error) {
 	}
 	count, err := result.RowsAffected()
 	return count == 1, err
+}
+
+func (s *Store) BeginSteer(ctx context.Context, id int64) (bool, error) {
+	result, err := s.db.ExecContext(ctx, "UPDATE jobs SET status='steering',error='',steer_confirmed=0,updated_at=? WHERE id=? AND status='queued'", time.Now().UTC().Format(time.RFC3339Nano), id)
+	if err != nil {
+		return false, err
+	}
+	count, err := result.RowsAffected()
+	return count == 1, err
+}
+
+func (s *Store) ResolveSteer(ctx context.Context, id int64, outcome string) error {
+	status, confirmed, failure := "queued", false, ""
+	switch outcome {
+	case "steered":
+		status, confirmed = "steered", true
+	case "indeterminate":
+		status, failure = "steered", "steer delivery was uncertain; not replayed to prevent duplicate execution"
+	case "refused":
+	default:
+		return fmt.Errorf("unknown steer outcome %q", outcome)
+	}
+	_, err := s.db.ExecContext(ctx, "UPDATE jobs SET status=?,error=?,steer_confirmed=?,updated_at=? WHERE id=? AND status='steering'", status, failure, confirmed, time.Now().UTC().Format(time.RFC3339Nano), id)
+	return err
 }
 
 func (s *Store) SetProgressMessage(ctx context.Context, id int64, messageID int) error {
@@ -314,7 +378,7 @@ func (s *Store) ClearConversation(ctx context.Context) error {
 	if _, err := tx.ExecContext(ctx, "DELETE FROM messages"); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, "UPDATE jobs SET status='cancelled',error='conversation cleared',updated_at=? WHERE status='queued'", time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+	if _, err := tx.ExecContext(ctx, "UPDATE jobs SET status='cancelled',error='conversation cleared',updated_at=? WHERE status IN ('queued','steering')", time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, "DELETE FROM state WHERE key='conversation_summary' OR key LIKE 'provider_cursor_%'"); err != nil {

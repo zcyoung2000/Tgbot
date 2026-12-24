@@ -31,7 +31,7 @@ func TestTurnParsesStreamUsageAndToolEvents(t *testing.T) {
 		map[string]any{"type": "result", "subtype": "success", "session_id": "cb-session", "result": "final answer", "usage": map[string]int{"input_tokens": 900}, "total_cost_usd": 0, "_meta": map[string]any{"codebuddy.ai/turnUsage": snapshot}},
 	}
 	var script strings.Builder
-	script.WriteString("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$TGBOT_ARGS\"\ncat >/dev/null\n")
+	script.WriteString("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$TGBOT_ARGS\"\nIFS= read -r _\n")
 	for _, frame := range frames {
 		data, err := json.Marshal(frame)
 		if err != nil {

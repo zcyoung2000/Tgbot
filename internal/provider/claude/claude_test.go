@@ -79,6 +79,51 @@ printf '%s\n' '{"type":"system","subtype":"init","session_id":"session-123"}' '{
 	}
 }
 
+func TestSteerWritesASecondStreamInputIntoActiveTurn(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test installs a shell script as the fake CLI")
+	}
+	root := t.TempDir()
+	binDir := filepath.Join(root, "bin")
+	if err := os.Mkdir(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ready := filepath.Join(root, "ready")
+	cli := filepath.Join(binDir, "claude")
+	script := "#!/bin/sh\nIFS= read -r first || exit 2\ntouch " + ready + "\nprintf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"session-steer\"}'\nIFS= read -r second || exit 3\nprintf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"session-steer\",\"result\":\"updated drawing\"}'\n"
+	if err := os.WriteFile(cli, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	instance := New()
+	result := make(chan provider.TurnResult, 1)
+	errResult := make(chan error, 1)
+	go func() {
+		answer, err := instance.Turn(context.Background(), provider.TurnInput{Prompt: "draw a house"}, nil)
+		result <- answer
+		errResult <- err
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(ready); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("CLI did not accept initial stream input")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := instance.Steer(context.Background(), "make the roof blue"); got != provider.SteerAccepted {
+		t.Fatalf("steer outcome = %q", got)
+	}
+	if err := <-errResult; err != nil {
+		t.Fatal(err)
+	}
+	if answer := <-result; answer.Text != "updated drawing" {
+		t.Fatalf("answer = %+v", answer)
+	}
+}
+
 func TestTurnFallsBackWhenSessionIsUnavailable(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("test installs a shell script as the fake CLI")

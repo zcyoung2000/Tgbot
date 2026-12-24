@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -30,6 +31,14 @@ type StreamCLI struct {
 
 	mu     sync.Mutex
 	cancel context.CancelFunc
+	active *streamTurn
+}
+
+type streamTurn struct {
+	mu      sync.Mutex
+	stdin   io.WriteCloser
+	ready   bool
+	settled bool
 }
 
 func New() *Provider {
@@ -50,6 +59,39 @@ func (p *StreamCLI) Stop() error {
 		p.cancel()
 	}
 	return nil
+}
+
+func (p *StreamCLI) Steer(ctx context.Context, text string) provider.SteerOutcome {
+	p.mu.Lock()
+	active := p.active
+	p.mu.Unlock()
+	if active == nil {
+		return provider.SteerRefused
+	}
+	message, err := json.Marshal(map[string]any{
+		"type": "user",
+		"message": map[string]any{
+			"role":    "user",
+			"content": []map[string]string{{"type": "text", "text": text}},
+		},
+	})
+	if err != nil {
+		return provider.SteerRefused
+	}
+	active.mu.Lock()
+	defer active.mu.Unlock()
+	if !active.ready || active.settled {
+		return provider.SteerRefused
+	}
+	frame := append(message, '\n')
+	n, err := active.stdin.Write(frame)
+	if err == nil && n == len(frame) {
+		return provider.SteerAccepted
+	}
+	if n > 0 {
+		return provider.SteerIndeterminate
+	}
+	return provider.SteerRefused
 }
 
 func (p *StreamCLI) Turn(ctx context.Context, in provider.TurnInput, onEvent provider.EventHandler) (provider.TurnResult, error) {
@@ -80,7 +122,7 @@ var errMissingSession = errors.New("native session unavailable")
 func (p *StreamCLI) run(ctx context.Context, in provider.TurnInput, session string, onEvent provider.EventHandler) (provider.TurnResult, error) {
 	prompt := in.Prompt
 	resuming := session != ""
-	args := []string{"-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"}
+	args := []string{"-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages"}
 	args = append(args, p.PermissionArgs...)
 	if session != "" {
 		args = append(args, "--resume", session)
@@ -106,7 +148,10 @@ func (p *StreamCLI) run(ctx context.Context, in provider.TurnInput, session stri
 	cmd := exec.CommandContext(ctx, p.Command, args...)
 	cmd.Dir = in.CWD
 	cmd.Env = in.CommandEnv()
-	cmd.Stdin = strings.NewReader(prompt)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return provider.TurnResult{}, err
+	}
 	cmd.WaitDelay = 2 * time.Second
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -117,6 +162,35 @@ func (p *StreamCLI) run(ctx context.Context, in provider.TurnInput, session stri
 	if err := cmd.Start(); err != nil {
 		return provider.TurnResult{}, fmt.Errorf("start %s: %w", p.DisplayName, err)
 	}
+	active := &streamTurn{stdin: stdin}
+	p.mu.Lock()
+	p.active = active
+	p.mu.Unlock()
+	defer func() {
+		active.mu.Lock()
+		active.settled = true
+		_ = stdin.Close()
+		active.mu.Unlock()
+		p.mu.Lock()
+		if p.active == active {
+			p.active = nil
+		}
+		p.mu.Unlock()
+	}()
+	initial, err := json.Marshal(map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": []map[string]string{{"type": "text", "text": prompt}}}})
+	if err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return provider.TurnResult{}, err
+	}
+	if _, err := stdin.Write(append(initial, '\n')); err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return provider.TurnResult{}, fmt.Errorf("send %s prompt: %w", p.DisplayName, err)
+	}
+	active.mu.Lock()
+	active.ready = true
+	active.mu.Unlock()
 	var answer strings.Builder
 	var usage *provider.Usage
 	var messageUsage *tokenUsage
@@ -270,6 +344,13 @@ func (p *StreamCLI) run(ctx context.Context, in provider.TurnInput, session stri
 		case "result":
 			if !nested {
 				final = &event
+				active.mu.Lock()
+				active.settled = true
+				_ = stdin.Close()
+				active.mu.Unlock()
+				if event.Subtype == "success" {
+					break
+				}
 			}
 		}
 	}

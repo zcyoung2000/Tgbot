@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,8 +20,24 @@ import (
 type Provider struct {
 	mu          sync.Mutex
 	current     *exec.Cmd
+	active      *activeTurn
 	sessionFile string
 	agentDir    string
+}
+
+type activeTurn struct {
+	mu             sync.Mutex
+	writeMu        sync.Mutex
+	stdin          io.WriteCloser
+	promptAccepted bool
+	settled        bool
+	sequence       uint64
+	waiters        map[string]chan steerReply
+}
+
+type steerReply struct {
+	success bool
+	err     string
 }
 
 func New(dataDir string) *Provider {
@@ -30,6 +47,75 @@ func New(dataDir string) *Provider {
 	}
 }
 func (*Provider) Name() string { return "pi" }
+
+func (p *Provider) Steer(ctx context.Context, text string) provider.SteerOutcome {
+	p.mu.Lock()
+	active := p.active
+	p.mu.Unlock()
+	if active == nil {
+		return provider.SteerRefused
+	}
+	active.mu.Lock()
+	if !active.promptAccepted || active.settled {
+		active.mu.Unlock()
+		return provider.SteerRefused
+	}
+	active.sequence++
+	id := fmt.Sprintf("steer-%d", active.sequence)
+	reply := make(chan steerReply, 1)
+	active.waiters[id] = reply
+	active.mu.Unlock()
+
+	frame, err := json.Marshal(map[string]any{"id": id, "type": "steer", "message": text})
+	if err != nil {
+		active.removeWaiter(id)
+		return provider.SteerRefused
+	}
+	active.writeMu.Lock()
+	_, err = active.stdin.Write(append(frame, '\n'))
+	active.writeMu.Unlock()
+	if err != nil {
+		active.removeWaiter(id)
+		return provider.SteerRefused
+	}
+	select {
+	case result := <-reply:
+		if result.success {
+			return provider.SteerAccepted
+		}
+		return provider.SteerRefused
+	case <-ctx.Done():
+		active.removeWaiter(id)
+		return provider.SteerIndeterminate
+	}
+}
+
+func (t *activeTurn) removeWaiter(id string) {
+	t.mu.Lock()
+	delete(t.waiters, id)
+	t.mu.Unlock()
+}
+
+func (t *activeTurn) resolve(id string, reply steerReply) {
+	t.mu.Lock()
+	waiter := t.waiters[id]
+	delete(t.waiters, id)
+	t.mu.Unlock()
+	if waiter != nil {
+		waiter <- reply
+	}
+}
+
+func (t *activeTurn) finish() {
+	t.mu.Lock()
+	t.settled = true
+	waiters := t.waiters
+	t.waiters = make(map[string]chan steerReply)
+	t.mu.Unlock()
+	for _, waiter := range waiters {
+		waiter <- steerReply{err: "Pi turn ended before steer was acknowledged"}
+	}
+}
 
 func (p *Provider) Stop() error {
 	p.mu.Lock()
@@ -72,13 +158,17 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 	}
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
+	active := &activeTurn{stdin: stdin, waiters: make(map[string]chan steerReply)}
 	p.mu.Lock()
 	p.current = cmd
+	p.active = active
 	p.mu.Unlock()
 	defer func() {
+		active.finish()
 		p.mu.Lock()
 		if p.current == cmd {
 			p.current = nil
+			p.active = nil
 		}
 		p.mu.Unlock()
 	}()
@@ -95,7 +185,10 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 		_ = cmd.Wait()
 		return provider.TurnResult{}, err
 	}
-	if _, err = stdin.Write(append(request, '\n')); err != nil {
+	active.writeMu.Lock()
+	_, err = stdin.Write(append(request, '\n'))
+	active.writeMu.Unlock()
+	if err != nil {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 		return provider.TurnResult{}, fmt.Errorf("send Pi prompt: %w", err)
@@ -158,7 +251,14 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 			continue
 		}
 		kind, _ := frame["type"].(string)
-		if kind == "response" && frame["id"] == "turn-1" {
+		if kind == "response" {
+			id, _ := frame["id"].(string)
+			if id != "turn-1" {
+				success, _ := frame["success"].(bool)
+				message, _ := frame["error"].(string)
+				active.resolve(id, steerReply{success: success, err: message})
+				continue
+			}
 			if success, _ := frame["success"].(bool); !success {
 				reportError(piResponseError(frame))
 				_ = cmd.Process.Kill()
@@ -166,6 +266,9 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 				return provider.TurnResult{}, fmt.Errorf("Pi rejected prompt: %s", lastError)
 			}
 			accepted = true
+			active.mu.Lock()
+			active.promptAccepted = true
+			active.mu.Unlock()
 			if data, ok := frame["data"].(map[string]any); ok {
 				if disposition, _ := data["disposition"].(string); disposition == "handled" {
 					handled = true

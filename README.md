@@ -10,6 +10,7 @@ Installation and service setup are documented in [INSTALL.md](INSTALL.md).
 
 - Owner-only private chats, with group messages ignored.
 - Durable FIFO jobs keyed by Telegram update ID. Queued work survives restarts. A turn interrupted during execution is recorded and is never replayed automatically.
+- New text messages sent while any configured provider is working are delivered to its active turn when the provider's live-session protocol accepts steering. A definite rejection returns the message to the FIFO queue. An uncertain delivery is recorded without automatic replay to avoid running the same instruction twice.
 - SQLite transcript, provider cursors, a persisted reply/file outbox with reported token/cost usage, bounded conversation history, and a durable extractive summary of older messages.
 - Codex CLI, Claude Code CLI, CodeBuddy CLI, Pi RPC, and Antigravity ACP provider adapters. `/provider` accepts `codex`, `claude`, `codebuddy`, `pi`, and `agy` while retaining bounded application-level history. A clearly rejected native session falls back to a fresh session seeded from that history. Native vendor sessions remain provider-specific. CodeBuddy uses its stream-json headless CLI, MCP config, per-turn usage snapshot, and native resume session.
 - Multiple Antigravity Google accounts. Each named account has its own private GEMINI_HOME and Google sign-in. A Bot selects an account from its Provider menu, with model and ACP session state isolated per account. The CLI default account continues to use the service account's existing agy login.
@@ -44,6 +45,7 @@ The GitHub Actions workflow builds Linux and macOS binaries for amd64 and arm64 
 
 - /status shows the selected provider, model, and workspace.
 - /stop cancels the active provider turn and records it as cancelled.
+- A normal text message sent during an active turn is steered into that turn when supported by the selected provider. Messages the provider definitively rejects continue through the FIFO queue.
 - /start opens a persistent Telegram button menu. Its Provider button lists adapters whose CLI is installed for the running service, and its Model button queries the selected adapter's current catalog with pagination. The menu also shows the active provider and model.
 - /provider opens the provider selector. /provider <name> still selects a provider directly. The selector only lists installed provider CLIs.
 - The Provider selector lists each configured Antigravity account separately as agy · <account name>. /provider agy <account name> selects one directly. Account selection, model override, and native ACP cursor are stored per Bot.

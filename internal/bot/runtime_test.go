@@ -31,6 +31,50 @@ type testProvider struct {
 	turn func(context.Context, provider.TurnInput, provider.EventHandler) (provider.TurnResult, error)
 }
 
+type steerTestProvider struct {
+	outcome provider.SteerOutcome
+	text    string
+}
+
+func (p *steerTestProvider) Steer(_ context.Context, text string) provider.SteerOutcome {
+	p.text = text
+	return p.outcome
+}
+
+func TestRuntimeSteerReservationAndFallbackOutcomes(t *testing.T) {
+	for _, test := range []struct {
+		outcome  provider.SteerOutcome
+		steered  bool
+		runnable bool
+	}{
+		{outcome: provider.SteerAccepted, steered: true},
+		{outcome: provider.SteerRefused, runnable: true},
+		{outcome: provider.SteerIndeterminate, steered: true},
+	} {
+		t.Run(string(test.outcome), func(t *testing.T) {
+			db, err := store.Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			job, inserted, err := db.Enqueue(context.Background(), 500, 42, 9, "change the background")
+			if err != nil || !inserted {
+				t.Fatalf("enqueue = %v, %v", inserted, err)
+			}
+			steerer := &steerTestProvider{outcome: test.outcome}
+			runtime := &Runtime{config: config.BotConfig{ID: "steer-test"}, store: db, activeJob: 123, activeSteerer: steerer}
+			steered, outcome := runtime.trySteer(context.Background(), job)
+			if steered != test.steered || outcome != test.outcome || steerer.text != job.Text {
+				t.Fatalf("trySteer = %v, %q, text=%q", steered, outcome, steerer.text)
+			}
+			started, err := db.StartJob(context.Background(), job.ID)
+			if err != nil || started != test.runnable {
+				t.Fatalf("queued fallback runnable=%v, error=%v", started, err)
+			}
+		})
+	}
+}
+
 func (p testProvider) Name() string { return "test" }
 func (testProvider) Stop() error    { return nil }
 func (p testProvider) Turn(ctx context.Context, input provider.TurnInput, events provider.EventHandler) (provider.TurnResult, error) {

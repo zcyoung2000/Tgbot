@@ -1,7 +1,10 @@
 package codex
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -45,6 +48,41 @@ func TestTurnReadsFinalAssistantEvent(t *testing.T) {
 	if turnCount != 2 {
 		t.Fatalf("turn count = %d", turnCount)
 	}
+}
+
+func TestSteerUsesExpectedTurnIdAndTextInput(t *testing.T) {
+	inputReader, inputWriter := io.Pipe()
+	outputReader, outputWriter := io.Pipe()
+	defer inputReader.Close()
+	defer outputWriter.Close()
+	server := &appServer{stdin: inputWriter, pending: make(map[uint64]chan rpcReply), notifications: make(chan map[string]json.RawMessage, 1)}
+	go server.read(outputReader)
+	instance := New()
+	instance.activeTurn = &activeAppTurn{server: server, threadID: "thread-1", turnID: "turn-2"}
+	request := make(chan map[string]any, 1)
+	go func() {
+		line, err := bufio.NewReader(inputReader).ReadBytes('\n')
+		if err != nil {
+			return
+		}
+		var frame map[string]any
+		if json.Unmarshal(line, &frame) != nil {
+			return
+		}
+		request <- frame
+		response, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": frame["id"], "result": map[string]any{}})
+		_, _ = outputWriter.Write(append(response, '\n'))
+	}()
+	if outcome := instance.Steer(context.Background(), "make the roof blue"); outcome != provider.SteerAccepted {
+		t.Fatalf("steer outcome = %q", outcome)
+	}
+	frame := <-request
+	params := frame["params"].(map[string]any)
+	input := params["input"].([]any)
+	if frame["method"] != "turn/steer" || params["threadId"] != "thread-1" || params["expectedTurnId"] != "turn-2" || input[0].(map[string]any)["text"] != "make the roof blue" {
+		t.Fatalf("steer RPC = %#v", frame)
+	}
+	_ = inputWriter.Close()
 }
 
 func TestResumeOmitsNewSessionOnlyOptions(t *testing.T) {

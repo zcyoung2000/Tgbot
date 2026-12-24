@@ -196,6 +196,7 @@ func acpValueText(value any) string {
 type Provider struct {
 	mu         sync.Mutex
 	current    *exec.Cmd
+	steer      func(context.Context, string) provider.SteerOutcome
 	geminiHome string
 }
 
@@ -208,6 +209,16 @@ func (p *Provider) Stop() error {
 		return nil
 	}
 	return p.current.Process.Kill()
+}
+
+func (p *Provider) Steer(ctx context.Context, text string) provider.SteerOutcome {
+	p.mu.Lock()
+	steer := p.steer
+	p.mu.Unlock()
+	if steer == nil {
+		return provider.SteerRefused
+	}
+	return steer(ctx, text)
 }
 
 func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent provider.EventHandler) (provider.TurnResult, error) {
@@ -243,6 +254,32 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 		onEvent(provider.Event{Kind: "turn", Turn: 1})
 	}
 	connection := acp.NewClientSideConnection(acpClient, stdin, stdout)
+	var sessionMu sync.Mutex
+	var activeSession acp.SessionId
+	var active bool
+	p.mu.Lock()
+	p.steer = func(steerCtx context.Context, text string) provider.SteerOutcome {
+		sessionMu.Lock()
+		if !active || activeSession == "" {
+			sessionMu.Unlock()
+			return provider.SteerRefused
+		}
+		session := activeSession
+		sessionMu.Unlock()
+		go func() {
+			_, _ = connection.Prompt(steerCtx, acp.PromptRequest{SessionId: session, Prompt: []acp.ContentBlock{acp.TextBlock(text)}})
+		}()
+		return provider.SteerAccepted
+	}
+	p.mu.Unlock()
+	defer func() {
+		sessionMu.Lock()
+		active = false
+		sessionMu.Unlock()
+		p.mu.Lock()
+		p.steer = nil
+		p.mu.Unlock()
+	}()
 	connection.SetLogger(slog.New(slog.NewTextHandler(io.Discard, nil)))
 	initialize, err := connection.Initialize(ctx, acp.InitializeRequest{ProtocolVersion: acp.ProtocolVersionNumber, ClientInfo: &acp.Implementation{Name: "tgbot", Title: ptr("Tgbot"), Version: "0.1.0"}})
 	if err != nil {
@@ -285,6 +322,9 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 			return provider.TurnResult{}, stopAndWait(cmd, err)
 		}
 	}
+	sessionMu.Lock()
+	activeSession, active = session, true
+	sessionMu.Unlock()
 	prompt := in.Prompt
 	if !resumed {
 		if systemPrompt == nil && system != "" {

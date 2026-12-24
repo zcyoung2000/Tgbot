@@ -56,6 +56,7 @@ type Runtime struct {
 	activeJob      int64
 	activeStop     context.CancelFunc
 	activeDone     chan struct{}
+	activeSteerer  provider.Steerer
 	store          *store.Store
 	telegram       *tg.Bot
 	telegramID     int64
@@ -561,10 +562,45 @@ func (r *Runtime) handleUpdate(ctx context.Context, _ *tg.Bot, update *models.Up
 	if !inserted {
 		return
 	}
+	if steered, outcome := r.trySteer(ctx, job); steered {
+		message := "Added to the active task."
+		if outcome == provider.SteerIndeterminate {
+			message = "The active task may have received this message, but delivery could not be confirmed. It will not be replayed automatically."
+		}
+		_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage(message), nil)
+		return
+	}
 	select {
 	case r.queue <- job:
 	case <-ctx.Done():
 	}
+}
+
+func (r *Runtime) trySteer(ctx context.Context, job store.Job) (bool, provider.SteerOutcome) {
+	r.activeMu.Lock()
+	steerer := r.activeSteerer
+	active := r.activeJob != 0
+	r.activeMu.Unlock()
+	if !active || steerer == nil {
+		return false, provider.SteerRefused
+	}
+	started, err := r.store.BeginSteer(ctx, job.ID)
+	if err != nil {
+		slog.Error("reserve incoming steer", "bot", r.config.ID, "job", job.ID, "error", err)
+		return false, provider.SteerRefused
+	}
+	if !started {
+		return false, provider.SteerRefused
+	}
+	outcome := steerer.Steer(ctx, job.Text)
+	resolveCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	err = r.store.ResolveSteer(resolveCtx, job.ID, string(outcome))
+	cancel()
+	if err != nil {
+		slog.Error("resolve incoming steer", "bot", r.config.ID, "job", job.ID, "outcome", outcome, "error", err)
+		return true, provider.SteerIndeterminate
+	}
+	return outcome != provider.SteerRefused, outcome
 }
 
 func (r *Runtime) processQueue(ctx context.Context) {
@@ -606,6 +642,14 @@ func (r *Runtime) processQueue(ctx context.Context) {
 				r.clearActive(job.ID)
 				continue
 			}
+			r.providerMu.Lock()
+			steerer, _ := r.provider.(provider.Steerer)
+			r.providerMu.Unlock()
+			r.activeMu.Lock()
+			if r.activeJob == job.ID {
+				r.activeSteerer = steerer
+			}
+			r.activeMu.Unlock()
 			progressState := &turnProgress{startedAt: time.Now()}
 			progress, progressErr := r.sendRichMessage(ctx, job.ChatID, plainRichMessage(r.progressText(progressState.message(0))), nil)
 			var stopProgress chan struct{}
@@ -1034,6 +1078,7 @@ func (r *Runtime) clearActive(jobID int64) {
 	if r.activeJob == jobID {
 		done := r.activeDone
 		r.activeJob, r.activeStop, r.activeDone = 0, nil, nil
+		r.activeSteerer = nil
 		if done != nil {
 			close(done)
 		}

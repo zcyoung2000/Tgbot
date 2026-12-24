@@ -41,6 +41,51 @@ func TestTurnConsumesRPCTextAndPersistsSessionPath(t *testing.T) {
 	}
 }
 
+func TestSteerUsesPiRPCWhileTurnIsActive(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test installs a shell script as the fake CLI")
+	}
+	root := t.TempDir()
+	binDir := filepath.Join(root, "bin")
+	if err := os.Mkdir(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ready := filepath.Join(root, "ready")
+	cli := filepath.Join(binDir, "pi")
+	script := "#!/bin/sh\nIFS= read -r prompt\nprintf '%s\\n' '{\"id\":\"turn-1\",\"type\":\"response\",\"success\":true}'\ntouch " + ready + "\nIFS= read -r steer\nprintf '%s\\n' '{\"id\":\"steer-1\",\"type\":\"response\",\"success\":true}' '{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"text_delta\",\"delta\":\"updated\"}}' '{\"type\":\"turn_end\",\"message\":{\"role\":\"assistant\",\"stopReason\":\"stop\"}}' '{\"type\":\"agent_settled\",\"aborted\":false}'\n"
+	if err := os.WriteFile(cli, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	instance := New(filepath.Join(root, "data"))
+	result := make(chan provider.TurnResult, 1)
+	turnErr := make(chan error, 1)
+	go func() {
+		answer, err := instance.Turn(context.Background(), provider.TurnInput{Prompt: "draw a house"}, nil)
+		result <- answer
+		turnErr <- err
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(ready); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("Pi RPC did not accept initial prompt")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if outcome := instance.Steer(context.Background(), "make the roof blue"); outcome != provider.SteerAccepted {
+		t.Fatalf("steer outcome = %q", outcome)
+	}
+	if err := <-turnErr; err != nil {
+		t.Fatal(err)
+	}
+	if answer := <-result; answer.Text != "updated" {
+		t.Fatalf("answer = %+v", answer)
+	}
+}
+
 func TestTurnEmitsToolOutputLifecycle(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("test installs a shell script as the fake CLI")

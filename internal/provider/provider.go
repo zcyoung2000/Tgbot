@@ -92,6 +92,21 @@ type Provider interface {
 	Stop() error
 }
 
+// SteerOutcome distinguishes a confirmed injection, a safe rejection, and an
+// uncertain delivery that must not be replayed automatically.
+type SteerOutcome string
+
+const (
+	SteerAccepted      SteerOutcome = "steered"
+	SteerRefused       SteerOutcome = "refused"
+	SteerIndeterminate SteerOutcome = "indeterminate"
+)
+
+// Steerer is implemented by Providers that can accept a message during a turn.
+type Steerer interface {
+	Steer(context.Context, string) SteerOutcome
+}
+
 type Model struct {
 	ID   string
 	Name string

@@ -16,8 +16,9 @@ import (
 )
 
 type Provider struct {
-	mu      sync.Mutex
-	current *exec.Cmd
+	mu         sync.Mutex
+	current    *exec.Cmd
+	activeTurn *activeAppTurn
 }
 
 type codexItem struct {
@@ -51,7 +52,7 @@ func (p *Provider) Stop() error {
 	return p.current.Process.Kill()
 }
 
-func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent provider.EventHandler) (provider.TurnResult, error) {
+func (p *Provider) turnExecLegacy(ctx context.Context, in provider.TurnInput, onEvent provider.EventHandler) (provider.TurnResult, error) {
 	var previousCursor string
 	if len(in.Cursor) > 0 {
 		_ = json.Unmarshal(in.Cursor, &previousCursor)
