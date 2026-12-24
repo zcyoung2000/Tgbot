@@ -43,6 +43,20 @@ var deleteRemoteTelegramBot = func(ctx context.Context, api *tg.Client, username
 var createRemoteProjectBot = func(ctx context.Context, manager managedbot.Manager, api managedbot.API, bots []*tg.User, owner int64, name, username string) (*tg.User, error) {
 	return manager.Create(ctx, api, bots, owner, name, username)
 }
+
+const managedBotCreateInterval = 15 * time.Minute
+
+func reserveManagedBotCreation(v *credentials.Vault, manager managedbot.Manager, now time.Time) (managedbot.Manager, error) {
+	if manager.CreateNotBefore.After(now) {
+		return manager, fmt.Errorf("本地创建节奏控制中，请在 %s 后再创建下一个 Bot", manager.CreateNotBefore.Format(time.RFC3339))
+	}
+	manager.CreateNotBefore = now.Add(managedBotCreateInterval)
+	if err := v.Save("manager", manager); err != nil {
+		return manager, fmt.Errorf("无法保存 Bot 创建节奏状态，未发送创建请求: %w", err)
+	}
+	return manager, nil
+}
+
 var refreshRemoteProjectBot = func(ctx context.Context, manager managedbot.Manager, bots []*tg.User, owner, id int64) (string, error) {
 	return manager.Refresh(ctx, bots, owner, id)
 }
@@ -466,8 +480,26 @@ func (o options) register(ctx context.Context, v *credentials.Vault, cfg config.
 		if err := config.ValidateUniqueWorkspaces(prospective); err != nil {
 			return err
 		}
-		created, err := createRemoteProjectBot(ctx, manager, u.API(), bots, u.ID(), profile.Name, o.username)
+		if err := managedbot.Validate(profile.Name, o.username); err != nil {
+			return err
+		}
+		manager, err = reserveManagedBotCreation(v, manager, time.Now())
 		if err != nil {
+			return err
+		}
+		createManager := manager
+		createManager.CreateNotBefore = time.Time{}
+		created, err := createRemoteProjectBot(ctx, createManager, u.API(), bots, u.ID(), profile.Name, o.username)
+		if err != nil {
+			if retryAfter := managedbot.CreateRetryAfter(err); retryAfter > 0 {
+				retryAt := time.Now().Add(retryAfter + time.Second)
+				if retryAt.After(manager.CreateNotBefore) {
+					manager.CreateNotBefore = retryAt
+				}
+				if saveErr := v.Save("manager", manager); saveErr != nil {
+					return fmt.Errorf("%w。保存 Telegram 限流时间失败: %v", err, saveErr)
+				}
+			}
 			return err
 		}
 		profile.TelegramID = created.ID

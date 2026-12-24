@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gotd/td/telegram/auth/qrlogin"
 	"github.com/gotd/td/telegram/user"
@@ -75,6 +76,34 @@ func TestAdminLoginAndReadOnlyProjectListingBranches(t *testing.T) {
 	}
 	if err := admin("list", []string{"--config", badConfig}); err == nil {
 		t.Fatal("admin listed a malformed config")
+	}
+}
+
+func TestManagedBotCreationReservationPersistsAndEnforcesInterval(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "config"))
+	vault, err := credentials.Open(filepath.Join(root, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	manager, err := reserveManagedBotCreation(vault, managedbot.Manager{ID: 9, OwnerID: 7, Token: "9:token"}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var persisted managedbot.Manager
+	if err := vault.Load("manager", &persisted); err != nil {
+		t.Fatal(err)
+	}
+	if !persisted.CreateNotBefore.Equal(now.Add(managedBotCreateInterval)) {
+		t.Fatalf("persisted creation reservation = %s, want %s", persisted.CreateNotBefore, now.Add(managedBotCreateInterval))
+	}
+	if _, err := reserveManagedBotCreation(vault, manager, now.Add(time.Minute)); err == nil || !strings.Contains(err.Error(), "创建节奏控制") {
+		t.Fatalf("second immediate creation was not throttled: %v", err)
+	}
+	if _, err := reserveManagedBotCreation(vault, manager, now.Add(managedBotCreateInterval)); err != nil {
+		t.Fatalf("creation after interval was rejected: %v", err)
 	}
 }
 

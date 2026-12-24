@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
@@ -23,6 +24,13 @@ func TestCreateRejectsExistingBotBeforeTokenLookup(t *testing.T) {
 		if created != nil || err == nil || !strings.Contains(err.Error(), "已存在") {
 			t.Errorf("expected rejection of existing username %q, got %v", username, err)
 		}
+	}
+}
+
+func TestCreateHonorsPersistedCreationReservation(t *testing.T) {
+	manager := Manager{CreateNotBefore: time.Now().Add(time.Hour)}
+	if _, err := manager.Create(context.Background(), nil, nil, 0, "New", "new_bot"); err == nil || !strings.Contains(err.Error(), "创建节奏控制") {
+		t.Fatalf("creation reservation was not enforced: %v", err)
 	}
 }
 
@@ -230,8 +238,8 @@ func TestConfigureAndCreateRejectManagerAndTelegramFailures(t *testing.T) {
 		}
 	}
 	api := managedAPI{available: false}
-	if _, err := manager.Create(context.Background(), api, bots, 7, "New", "new_bot"); err == nil {
-		t.Fatal("accepted unavailable username")
+	if _, err := manager.Create(context.Background(), api, bots, 7, "New", "new_bot"); err == nil || !strings.Contains(err.Error(), "已被占用或不可用") {
+		t.Fatalf("unavailable username error = %v", err)
 	}
 	api.available = true
 	api.checkErr = errors.New("rpc")
@@ -240,11 +248,19 @@ func TestConfigureAndCreateRejectManagerAndTelegramFailures(t *testing.T) {
 	}
 	api.checkErr = nil
 	api.createErr = tgerr.New(400, "USERNAME_OCCUPIED")
-	if _, err := manager.Create(context.Background(), api, bots, 7, "New", "new_bot"); err == nil || !strings.Contains(err.Error(), "USERNAME_OCCUPIED") {
+	if _, err := manager.Create(context.Background(), api, bots, 7, "New", "new_bot"); err == nil || !strings.Contains(err.Error(), "用户名已被占用") {
 		t.Fatalf("classified create error = %v", err)
 	}
+	api.createErr = tgerr.New(420, "FLOOD_WAIT_3600")
+	if _, err := manager.Create(context.Background(), api, bots, 7, "New", "new_bot"); err == nil || !strings.Contains(err.Error(), "1 小时") || CreateRetryAfter(err) != time.Hour {
+		t.Fatalf("classified frequency limit = %v, retry=%s", err, CreateRetryAfter(err))
+	}
+	api.createErr = tgerr.New(400, "BOT_CREATE_LIMIT_EXCEEDED")
+	if _, err := manager.Create(context.Background(), api, bots, 7, "New", "new_bot"); err == nil || !strings.Contains(err.Error(), "数量已达到") {
+		t.Fatalf("classified bot count limit = %v", err)
+	}
 	api.createErr = errors.New("unknown")
-	if _, err := manager.Create(context.Background(), api, bots, 7, "New", "new_bot"); err == nil || !strings.Contains(err.Error(), "未确认") {
+	if _, err := manager.Create(context.Background(), api, bots, 7, "New", "new_bot"); err == nil || !strings.Contains(err.Error(), "可能已创建") {
 		t.Fatalf("unknown create error = %v", err)
 	}
 }

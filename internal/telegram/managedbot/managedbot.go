@@ -30,8 +30,24 @@ type botFatherAPI interface {
 }
 
 type Manager struct {
-	OwnerID, ID int64
-	Token       string
+	OwnerID, ID     int64
+	Token           string
+	CreateNotBefore time.Time `json:"create_not_before,omitempty"`
+}
+
+type CreateError struct {
+	Message    string
+	RetryAfter time.Duration
+}
+
+func (e *CreateError) Error() string { return e.Message }
+
+func CreateRetryAfter(err error) time.Duration {
+	var createErr *CreateError
+	if !errors.As(err, &createErr) {
+		return 0
+	}
+	return createErr.RetryAfter
 }
 
 var usernamePattern = regexp.MustCompile("^[a-zA-Z0-9_]{2,29}[bB][oO][tT]$")
@@ -149,6 +165,9 @@ func Configure(ctx context.Context, bots []*tg.User, owner int64, token string) 
 
 // A username match is never evidence of creation, even for the same manager.
 func (m Manager) Create(ctx context.Context, api API, bots []*tg.User, owner int64, name, username string) (*tg.User, error) {
+	if m.CreateNotBefore.After(time.Now()) {
+		return nil, &CreateError{Message: fmt.Sprintf("本地创建节奏控制中，请在 %s 后再创建下一个 Bot", m.CreateNotBefore.Format(time.RFC3339))}
+	}
 	if err := Validate(name, username); err != nil {
 		return nil, err
 	}
@@ -166,22 +185,54 @@ func (m Manager) Create(ctx context.Context, api API, bots []*tg.User, owner int
 		return nil, errors.New("请配置已启用 Bot Management Mode 的 Manager Bot")
 	}
 	available, err := api.BotsCheckUsername(ctx, &tg.BotsCheckUsernameRequest{Username: username})
-	if err != nil || !available {
-		return nil, errors.New("用户名不可用或 Telegram 无法确认该用户名")
+	if err != nil {
+		return nil, errors.New("Telegram 用户名可用性检查失败，尚未发送创建请求，请稍后重试")
+	}
+	if !available {
+		return nil, errors.New("该 Telegram 用户名已被占用或不可用，请换一个用户名")
 	}
 	created, err := api.BotsCreateBot(ctx, &tg.BotsCreateBotRequest{Name: name, Username: username, ManagerID: manager.AsInput()})
 	if err != nil {
-		if tgerr.Is(err, "BOT_CREATE_LIMIT_EXCEEDED", "USERNAME_OCCUPIED", "MANAGER_PERMISSION_MISSING", "USERNAME_INVALID") {
-			rpc, _ := tgerr.As(err)
-			return nil, fmt.Errorf("Telegram 创建失败 (%s)", rpc.Type)
+		if rpc, ok := tgerr.As(err); ok {
+			name := rpc.Type
+			switch {
+			case name == "BOT_CREATE_LIMIT_EXCEEDED":
+				return nil, &CreateError{Message: "Telegram Bot 数量已达到当前账号上限，请删除不再使用的 Bot 或使用有更高额度的账号"}
+			case name == "USERNAME_OCCUPIED":
+				return nil, &CreateError{Message: "Telegram 用户名已被占用，请换一个以 bot 结尾的用户名"}
+			case name == "USERNAME_INVALID":
+				return nil, &CreateError{Message: "Telegram 判定 Bot 用户名无效，请检查用户名格式"}
+			case name == "MANAGER_PERMISSION_MISSING":
+				return nil, &CreateError{Message: "Manager Bot 缺少创建 Bot 的权限，请检查 Bot Management Mode"}
+			case name == "FLOOD_WAIT" || name == "FLOOD_PREMIUM_WAIT":
+				seconds := int64(rpc.Argument)
+				if seconds < 0 {
+					seconds = 0
+				}
+				return nil, &CreateError{Message: fmt.Sprintf("Telegram 限制了 Bot 创建频率，请等待 %s 后再试", formatWait(seconds)), RetryAfter: time.Duration(seconds) * time.Second}
+			default:
+				return nil, &CreateError{Message: fmt.Sprintf("Telegram 拒绝创建 Bot (%s)", name)}
+			}
 		}
-		return nil, errors.New("创建结果未确认，未登记项目，请检查 Telegram 中的创建结果")
+		return nil, errors.New("Telegram 创建请求未确认，Bot 可能已创建。请先检查 Telegram 账号名下的 Bot，再决定是否重试")
 	}
 	u, ok := created.(*tg.User)
 	if !ok || u == nil || !u.Bot || u.ID <= 0 || find(bots, u.ID) != nil || !strings.EqualFold(u.Username, username) {
 		return nil, errors.New("Telegram 返回的 Bot 身份不匹配")
 	}
 	return u, nil
+}
+
+func formatWait(seconds int64) string {
+	if seconds < 60 {
+		return fmt.Sprintf("%d 秒", seconds)
+	}
+	minutes := (seconds + 59) / 60
+	if minutes < 60 {
+		return fmt.Sprintf("%d 分钟", minutes)
+	}
+	hours := (minutes + 59) / 60
+	return fmt.Sprintf("%d 小时", hours)
 }
 
 func (m Manager) Refresh(ctx context.Context, bots []*tg.User, owner, id int64) (string, error) {
