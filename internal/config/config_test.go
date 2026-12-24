@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"tgbot/internal/credentials"
@@ -161,6 +162,55 @@ func TestLoadRejectsDuplicateIDs(t *testing.T) {
 	}
 	if _, err := Load(path); err == nil {
 		t.Fatal("accepted duplicate project IDs")
+	}
+}
+
+func TestValidateUniqueWorkspacesRejectsSameAndSymlinkAliasedPaths(t *testing.T) {
+	root := t.TempDir()
+	workspace := filepath.Join(root, "workspace")
+	if err := os.Mkdir(workspace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(root, "alias")
+	if err := os.Symlink(workspace, alias); err != nil {
+		t.Fatal(err)
+	}
+	project := func(id, path string) Project {
+		return Project{Profile: BotConfig{ID: id, Workspace: path}}
+	}
+	for _, paths := range [][]Project{
+		{project("one", workspace), project("two", workspace)},
+		{project("one", workspace), project("two", alias)},
+	} {
+		if err := ValidateUniqueWorkspaces(paths); err == nil || !strings.Contains(err.Error(), "same workspace") {
+			t.Fatalf("duplicate workspace validation error = %v", err)
+		}
+	}
+	if err := ValidateUniqueWorkspaces([]Project{project("one", filepath.Join(root, "new", "one")), project("two", filepath.Join(root, "new", "two"))}); err != nil {
+		t.Fatalf("distinct not-yet-created workspaces rejected: %v", err)
+	}
+}
+
+func TestProjectsCanLoadExistingSharedWorkspaces(t *testing.T) {
+	root := t.TempDir()
+	vault, err := credentials.Open(filepath.Join(root, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := vault.Save("account-owner", int64(7)); err != nil {
+		t.Fatal(err)
+	}
+	sharedWorkspace := filepath.Join(root, "workspace")
+	projects := []Project{
+		{Profile: BotConfig{ID: "one", TelegramID: 101, OwnerID: 7, Provider: "pi", Workspace: sharedWorkspace}, Username: "one_bot", ManagerID: 99},
+		{Profile: BotConfig{ID: "two", TelegramID: 102, OwnerID: 7, Provider: "pi", Workspace: sharedWorkspace}, Username: "two_bot", ManagerID: 99},
+	}
+	if err := SaveProjects(vault, projects); err != nil {
+		t.Fatalf("existing shared workspaces should remain manageable: %v", err)
+	}
+	loaded, err := Projects(vault)
+	if err != nil || len(loaded) != 2 {
+		t.Fatalf("projects with shared workspaces = %d, error = %v", len(loaded), err)
 	}
 }
 

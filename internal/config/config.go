@@ -160,6 +160,64 @@ func SaveProjects(v *credentials.Vault, projects []Project) error {
 	return v.Save(createdRegistry, projects)
 }
 
+// ValidateUniqueWorkspaces rejects Bots whose workspace paths resolve to the
+// same directory. Native Skill discovery is project-scoped, so shared paths
+// would expose Bot-private Skills across runtimes.
+func ValidateUniqueWorkspaces(projects []Project) error {
+	seen := make(map[string]string, len(projects))
+	for _, project := range projects {
+		workspace, err := canonicalWorkspace(project.Profile.Workspace)
+		if err != nil {
+			return fmt.Errorf("bot %q workspace: %w", project.Profile.ID, err)
+		}
+		if other, exists := seen[workspace]; exists {
+			return fmt.Errorf("bots %q and %q use the same workspace %q; each Bot needs a separate workspace for private Skills", other, project.Profile.ID, project.Profile.Workspace)
+		}
+		seen[workspace] = project.Profile.ID
+	}
+	return nil
+}
+
+func canonicalWorkspace(workspace string) (string, error) {
+	if strings.TrimSpace(workspace) == "" {
+		return "", errors.New("workspace is required")
+	}
+	absolute, err := filepath.Abs(workspace)
+	if err != nil {
+		return "", err
+	}
+	absolute = filepath.Clean(absolute)
+	resolved, err := filepath.EvalSymlinks(absolute)
+	if err == nil {
+		return filepath.Clean(resolved), nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	// The workspace may not exist yet. Resolve the nearest existing ancestor
+	// so aliases through symlinked parents still compare as the same path.
+	ancestor := absolute
+	var suffix []string
+	for {
+		parent := filepath.Dir(ancestor)
+		if parent == ancestor {
+			return absolute, nil
+		}
+		suffix = append(suffix, filepath.Base(ancestor))
+		ancestor = parent
+		resolved, err = filepath.EvalSymlinks(ancestor)
+		if err == nil {
+			for i := len(suffix) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, suffix[i])
+			}
+			return filepath.Clean(resolved), nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+	}
+}
+
 func normalizeRegistry(v *credentials.Vault, projects []Project) error {
 	if len(projects) == 0 {
 		return nil

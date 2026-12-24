@@ -124,6 +124,24 @@ func TestManagerToolMaintainsPrivateMCPAndSkillLibraries(t *testing.T) {
 	if documents, err := own.List(); err != nil || len(documents) != 0 {
 		t.Fatalf("manager Skills = %#v, error = %v", documents, err)
 	}
+	globalDocument := strings.Replace(document, "summarize", "shared", 1)
+	if err := Execute([]string{"skill", "global", "add", "shared"}, strings.NewReader(globalDocument), &output); err != nil {
+		t.Fatal(err)
+	}
+	globalStore, err := skill.NewStore(filepath.Join(root, "skills"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved, err := globalStore.Get("shared"); err != nil || saved.Content != globalDocument {
+		t.Fatalf("global Skill = %#v, error = %v", saved, err)
+	}
+	output.Reset()
+	if err := Execute([]string{"skill", "global", "list"}, strings.NewReader(""), &output); err != nil || !strings.Contains(output.String(), "shared") {
+		t.Fatalf("global Skill list = %q, error = %v", output.String(), err)
+	}
+	if err := Execute([]string{"skill", "global", "delete", "shared"}, strings.NewReader(""), &output); err != nil {
+		t.Fatal(err)
+	}
 	if err := Execute([]string{"skill", "delete", "child", "summarize"}, strings.NewReader(""), &output); err != nil {
 		t.Fatal(err)
 	}

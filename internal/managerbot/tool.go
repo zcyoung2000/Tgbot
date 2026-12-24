@@ -163,6 +163,38 @@ func (s *server) dispatch(input request) response {
 		return s.create(*input.Create)
 	case "delete":
 		return s.delete(cfg, input.BotID)
+	case "global-skill-list", "global-skill-add", "global-skill-update", "global-skill-delete":
+		global, err := skill.NewStore(filepath.Join(cfg.DataDir, "skills"))
+		if err != nil {
+			return response{Error: err.Error()}
+		}
+		switch input.Action {
+		case "global-skill-list":
+			documents, err := global.List()
+			if err != nil {
+				return response{Error: err.Error()}
+			}
+			data, err := json.Marshal(documents)
+			if err != nil {
+				return response{Error: err.Error()}
+			}
+			return response{Message: string(data)}
+		case "global-skill-add":
+			if err := global.Create(input.Name, input.Content); err != nil {
+				return response{Error: err.Error()}
+			}
+			return response{Message: "Global Skill added"}
+		case "global-skill-update":
+			if err := global.Update(input.Name, input.Content); err != nil {
+				return response{Error: err.Error()}
+			}
+			return response{Message: "Global Skill updated"}
+		default:
+			if err := global.Delete(input.Name); err != nil {
+				return response{Error: err.Error()}
+			}
+			return response{Message: "Global Skill removed"}
+		}
 	case "mcp-list", "mcp-add", "mcp-delete", "skill-list", "skill-add", "skill-update", "skill-delete":
 		target, ok := findBot(cfg.Bots, input.BotID)
 		if !ok {
@@ -389,6 +421,36 @@ func parseArguments(arguments []string, stdin io.Reader) (request, error) {
 		}
 		return input, nil
 	case "skill":
+		if len(arguments) >= 3 && arguments[1] == "global" {
+			input := request{}
+			switch arguments[2] {
+			case "list":
+				if len(arguments) != 3 {
+					return request{}, errors.New(usage)
+				}
+				input.Action = "global-skill-list"
+			case "add", "update":
+				if len(arguments) != 4 {
+					return request{}, errors.New(usage)
+				}
+				content, err := io.ReadAll(io.LimitReader(stdin, skill.MaxDocumentBytes+1))
+				if err != nil {
+					return request{}, err
+				}
+				if len(content) > skill.MaxDocumentBytes {
+					return request{}, fmt.Errorf("Skill document exceeds %d bytes", skill.MaxDocumentBytes)
+				}
+				input.Action, input.Name, input.Content = "global-skill-"+arguments[2], arguments[3], string(content)
+			case "delete":
+				if len(arguments) != 4 {
+					return request{}, errors.New(usage)
+				}
+				input.Action, input.Name = "global-skill-delete", arguments[3]
+			default:
+				return request{}, errors.New(usage)
+			}
+			return input, nil
+		}
 		if len(arguments) < 3 {
 			return request{}, errors.New(usage)
 		}
@@ -515,4 +577,4 @@ func repeatedValues(arguments []string, name string) []string {
 	return values
 }
 
-const usage = "usage: tgbot-manager list | create --id ID --name NAME --username USERNAME --provider PROVIDER [--model MODEL] [--workspace PATH] | delete <bot-id> | mcp list <bot-id> | mcp add <bot-id> --name NAME --command COMMAND [--arg ARG ...] [--env KEY=VALUE ...] | mcp delete <bot-id> <name> | skill list <bot-id> | skill add <bot-id> <name> | skill update <bot-id> <name> | skill delete <bot-id> <name>"
+const usage = "usage: tgbot-manager list | create --id ID --name NAME --username USERNAME --provider PROVIDER [--model MODEL] [--workspace PATH] | delete <bot-id> | mcp list <bot-id> | mcp add <bot-id> --name NAME --command COMMAND [--arg ARG ...] [--env KEY=VALUE ...] | mcp delete <bot-id> <name> | skill global list | skill global add <name> | skill global update <name> | skill global delete <name> | skill list <bot-id> | skill add <bot-id> <name> | skill update <bot-id> <name> | skill delete <bot-id> <name>"

@@ -351,6 +351,9 @@ func (o options) update(ctx context.Context, v *credentials.Vault, cfg config.Co
 	if err := project.Profile.ValidateProject(); err != nil {
 		return err
 	}
+	if err := config.ValidateUniqueWorkspaces(projects); err != nil {
+		return err
+	}
 	if o.changed["telegram-name"] || o.changed["about"] || o.changed["description"] {
 		if err := updateRemoteBotInfo(ctx, api, bots, project.Profile.TelegramID, o.telegramName, o.about, o.description, o.changed); err != nil {
 			return err
@@ -457,6 +460,10 @@ func (o options) register(ctx context.Context, v *credentials.Vault, cfg config.
 		}
 		profile.Workspace = workspace
 		if err := profile.ValidateProject(); err != nil {
+			return err
+		}
+		prospective := append(append([]config.Project(nil), projects...), config.Project{Profile: profile, Username: o.username, ManagerID: manager.ID})
+		if err := config.ValidateUniqueWorkspaces(prospective); err != nil {
 			return err
 		}
 		created, err := createRemoteProjectBot(ctx, manager, u.API(), bots, u.ID(), profile.Name, o.username)

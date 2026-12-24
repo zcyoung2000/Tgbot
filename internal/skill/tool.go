@@ -24,10 +24,15 @@ type request struct {
 
 type response struct {
 	Documents []Document `json:"documents,omitempty"`
+	Document  *Document  `json:"document,omitempty"`
 	Error     string     `json:"error,omitempty"`
 }
 
 func Start(ctx context.Context, store *Store) (string, func(), error) {
+	return StartLibrary(ctx, NewLibrary(nil, store))
+}
+
+func StartLibrary(ctx context.Context, library *Library) (string, func(), error) {
 	directory, err := os.MkdirTemp("", "tgbot-skill-")
 	if err != nil {
 		return "", nil, err
@@ -63,7 +68,7 @@ func Start(ctx context.Context, store *Store) (string, func(), error) {
 			if err != nil {
 				return
 			}
-			serve(ctx, connection, store)
+			serve(ctx, connection, library)
 		}
 	}()
 	var stopOnce sync.Once
@@ -78,7 +83,7 @@ func Start(ctx context.Context, store *Store) (string, func(), error) {
 	return socket, stop, nil
 }
 
-func serve(ctx context.Context, connection net.Conn, store *Store) {
+func serve(ctx context.Context, connection net.Conn, library *Library) {
 	defer connection.Close()
 	_ = connection.SetDeadline(time.Now().Add(30 * time.Second))
 	var input request
@@ -94,17 +99,36 @@ func serve(ctx context.Context, connection net.Conn, store *Store) {
 	out := response{}
 	switch input.Action {
 	case "list":
-		documents, err := store.List()
+		documents, err := library.List()
 		out.Documents = documents
 		if err != nil {
 			out.Error = err.Error()
 		}
+	case "show":
+		document, err := library.Get(input.Name)
+		if err != nil {
+			out.Error = err.Error()
+		} else {
+			out.Document = &document
+		}
 	case "create":
-		out.Error = errorText(store.Create(input.Name, input.Content))
+		if library.Local == nil {
+			out.Error = "Bot skill library is unavailable"
+		} else {
+			out.Error = errorText(library.Local.Create(input.Name, input.Content))
+		}
 	case "update":
-		out.Error = errorText(store.Update(input.Name, input.Content))
+		if library.Local == nil {
+			out.Error = "Bot skill library is unavailable"
+		} else {
+			out.Error = errorText(library.Local.Update(input.Name, input.Content))
+		}
 	case "delete":
-		out.Error = errorText(store.Delete(input.Name))
+		if library.Local == nil {
+			out.Error = "Bot skill library is unavailable"
+		} else {
+			out.Error = errorText(library.Local.Delete(input.Name))
+		}
 	default:
 		out.Error = "unknown skill operation"
 	}
@@ -127,7 +151,7 @@ func Execute(arguments []string, stdin io.Reader, stdout io.Writer) error {
 		return errors.New(usage)
 	}
 	input := request{Action: arguments[0]}
-	if input.Action != "list" && input.Action != "create" && input.Action != "update" && input.Action != "delete" {
+	if input.Action != "list" && input.Action != "show" && input.Action != "create" && input.Action != "update" && input.Action != "delete" {
 		return errors.New(usage)
 	}
 	if input.Action != "list" {
@@ -170,18 +194,25 @@ func Execute(arguments []string, stdin io.Reader, stdout io.Writer) error {
 	}
 	if input.Action == "list" {
 		if len(result.Documents) == 0 {
-			_, err = io.WriteString(stdout, "No Bot-specific skills yet.\n")
+			_, err = io.WriteString(stdout, "No managed skills yet.\n")
 			return err
 		}
 		for _, document := range result.Documents {
-			if _, err := fmt.Fprintf(stdout, "%s\t%s\n", document.Name, document.Description); err != nil {
+			if _, err := fmt.Fprintf(stdout, "%s\t[%s] %s\n", document.Name, document.Source, document.Description); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
+	if input.Action == "show" {
+		if result.Document == nil {
+			return errors.New("skill not found")
+		}
+		_, err := io.WriteString(stdout, result.Document.Content)
+		return err
+	}
 	_, err = fmt.Fprintf(stdout, "Skill %s %s.\n", input.Name, map[string]string{"create": "created", "update": "updated", "delete": "deleted"}[input.Action])
 	return err
 }
 
-const usage = "usage: tgbot-skill list | create <name> | update <name> | delete <name>\nCreate and update read a complete SKILL.md document from stdin. Read skills from their native workspace paths."
+const usage = "usage: tgbot-skill list | show <name> | create <name> | update <name> | delete <name>\nCreate and update read a complete SKILL.md document from stdin."
