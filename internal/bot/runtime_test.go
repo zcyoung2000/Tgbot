@@ -146,6 +146,35 @@ func TestTelegramDeliveryRetriesPersistentlyAfterRetryAfter(t *testing.T) {
 	}
 }
 
+func TestTelegramRequestEnforcesChatSpacingAnd429Cooldown(t *testing.T) {
+	runtime := &Runtime{
+		config:              config.BotConfig{OwnerID: 42},
+		privateRateInterval: 20 * time.Millisecond,
+		globalRateInterval:  time.Millisecond,
+	}
+	ctx := context.Background()
+	if err := runtime.telegramRequest(ctx, 42, func(context.Context) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now()
+	err := runtime.telegramRequest(ctx, 42, func(context.Context) error {
+		return &tg.TooManyRequestsError{Message: "rate limited", RetryAfter: 1}
+	})
+	if telegramRetryAfter(err) != time.Second {
+		t.Fatalf("rate limit error = %v", err)
+	}
+	if elapsed := time.Since(started); elapsed < 15*time.Millisecond {
+		t.Fatalf("private chat requests were not spaced: %s", elapsed)
+	}
+	started = time.Now()
+	if err := runtime.telegramRequest(ctx, 42, func(context.Context) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(started); elapsed < time.Second {
+		t.Fatalf("429 cooldown did not block the chat: %s", elapsed)
+	}
+}
+
 func (p testProvider) Name() string { return "test" }
 func (testProvider) Stop() error    { return nil }
 func (p testProvider) Turn(ctx context.Context, input provider.TurnInput, events provider.EventHandler) (provider.TurnResult, error) {

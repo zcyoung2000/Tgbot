@@ -48,11 +48,17 @@ func (r *Runtime) sendRichMessage(ctx context.Context, chatID int64, message mod
 			message.Media = append(message.Media, models.InputRichMessageMedia{ID: document.ID, Media: &media})
 		}
 	}
-	return r.telegram.SendRichMessage(ctx, &tg.SendRichMessageParams{
-		ChatID:      chatID,
-		RichMessage: message,
-		ReplyMarkup: markup,
+	var sent *models.Message
+	err := r.telegramRequest(ctx, chatID, func(requestCtx context.Context) error {
+		var sendErr error
+		sent, sendErr = r.telegram.SendRichMessage(requestCtx, &tg.SendRichMessageParams{
+			ChatID:      chatID,
+			RichMessage: message,
+			ReplyMarkup: markup,
+		})
+		return sendErr
 	})
+	return sent, err
 }
 
 // Keep commands, file paths and provider errors literal, including Markdown punctuation.

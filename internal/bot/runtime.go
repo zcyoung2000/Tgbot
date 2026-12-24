@@ -38,30 +38,43 @@ import (
 )
 
 type Runtime struct {
-	config           config.BotConfig
-	dataDir          string
-	serviceDataDir   string
-	configPath       string
-	toolPath         string
-	skillStore       *skill.Store
-	globalSkills     *skill.Store
-	queue            chan store.Job
-	provider         provider.Provider
-	providerKey      string
-	providerMu       sync.Mutex
-	controlMu        sync.Mutex
-	control          controlMenuState
-	laneMu           sync.Mutex
-	activeMu         sync.Mutex
-	activeJob        int64
-	activeStop       context.CancelFunc
-	activeDone       chan struct{}
-	activeSteerer    provider.Steerer
-	deliveryMu       sync.Mutex
-	progressInterval time.Duration
-	store            *store.Store
-	telegram         *tg.Bot
-	telegramID       int64
+	config              config.BotConfig
+	dataDir             string
+	serviceDataDir      string
+	configPath          string
+	toolPath            string
+	skillStore          *skill.Store
+	globalSkills        *skill.Store
+	queue               chan store.Job
+	provider            provider.Provider
+	providerKey         string
+	providerMu          sync.Mutex
+	controlMu           sync.Mutex
+	control             controlMenuState
+	laneMu              sync.Mutex
+	activeMu            sync.Mutex
+	activeJob           int64
+	activeStop          context.CancelFunc
+	activeDone          chan struct{}
+	activeSteerer       provider.Steerer
+	deliveryMu          sync.Mutex
+	progressInterval    time.Duration
+	telegramRateMu      sync.Mutex
+	telegramRate        map[int64]*chatRateState
+	globalRateMu        sync.Mutex
+	globalNextSend      time.Time
+	privateRateInterval time.Duration
+	groupRateInterval   time.Duration
+	globalRateInterval  time.Duration
+	store               *store.Store
+	telegram            *tg.Bot
+	telegramID          int64
+}
+
+type chatRateState struct {
+	mu           sync.Mutex
+	nextAllowed  time.Time
+	blockedUntil time.Time
 }
 
 var createTelegramBot = func(token string, options ...tg.Option) (*tg.Bot, error) {
@@ -161,7 +174,7 @@ func NewRuntime(cfg config.BotConfig, dataRoot, configPath string) (*Runtime, er
 		_ = s.Close()
 		return nil, err
 	}
-	r := &Runtime{config: cfg, dataDir: root, serviceDataDir: serviceDataDir, configPath: configPath, toolPath: toolPath, skillStore: skillStore, globalSkills: globalSkills, queue: make(chan store.Job, 128), provider: providerInstance, providerKey: runtimeProviderKey(selected, agyAccountID), store: s}
+	r := &Runtime{config: cfg, dataDir: root, serviceDataDir: serviceDataDir, configPath: configPath, toolPath: toolPath, skillStore: skillStore, globalSkills: globalSkills, queue: make(chan store.Job, 128), provider: providerInstance, providerKey: runtimeProviderKey(selected, agyAccountID), store: s, privateRateInterval: 1100 * time.Millisecond, groupRateInterval: 3100 * time.Millisecond, globalRateInterval: 35 * time.Millisecond}
 	telegram, err := createTelegramBot(cfg.Token(), tg.WithSkipGetMe(), tg.WithHTTPClient(time.Minute, &http.Client{Timeout: telegramDeliveryTimeout}), tg.WithWorkers(1), tg.WithDefaultHandler(r.handleUpdate), tg.WithErrorsHandler(func(err error) {
 		slog.Error("Telegram client error", "bot", cfg.ID, "error", r.redact(err.Error()))
 	}))
@@ -359,7 +372,10 @@ func (r *Runtime) Run(ctx context.Context) {
 	}
 	for _, job := range interrupted {
 		if job.ProgressMessageID > 0 {
-			_, _ = r.telegram.DeleteMessage(ctx, &tg.DeleteMessageParams{ChatID: job.ChatID, MessageID: job.ProgressMessageID})
+			_ = r.telegramRequest(ctx, job.ChatID, func(requestCtx context.Context) error {
+				_, err := r.telegram.DeleteMessage(requestCtx, &tg.DeleteMessageParams{ChatID: job.ChatID, MessageID: job.ProgressMessageID})
+				return err
+			})
 		}
 		message := "The previous task was interrupted by a service restart and could not be resumed safely. Send a new message if you want to retry it."
 		if job.RecoveryCount >= store.MaxAutomaticRecoveries {
@@ -680,7 +696,10 @@ func (r *Runtime) processQueue(ctx context.Context) {
 			progressMessageID := job.ProgressMessageID
 			var progressErr error
 			if job.RecoveryCount > 0 && progressMessageID > 0 {
-				_, progressErr = r.telegram.EditMessageText(ctx, &tg.EditMessageTextParams{ChatID: job.ChatID, MessageID: progressMessageID, RichMessage: &progressMessage})
+				progressErr = r.telegramRequest(ctx, job.ChatID, func(requestCtx context.Context) error {
+					_, editErr := r.telegram.EditMessageText(requestCtx, &tg.EditMessageTextParams{ChatID: job.ChatID, MessageID: progressMessageID, RichMessage: &progressMessage})
+					return editErr
+				})
 			}
 			if progressMessageID == 0 || progressErr != nil {
 				progress, sendErr := r.sendRichMessage(ctx, job.ChatID, progressMessage, nil)
@@ -688,7 +707,10 @@ func (r *Runtime) processQueue(ctx context.Context) {
 				if sendErr == nil {
 					progressMessageID = progress.ID
 					if job.RecoveryCount > 0 && job.ProgressMessageID > 0 {
-						_, _ = r.telegram.DeleteMessage(ctx, &tg.DeleteMessageParams{ChatID: job.ChatID, MessageID: job.ProgressMessageID})
+						_ = r.telegramRequest(ctx, job.ChatID, func(requestCtx context.Context) error {
+							_, deleteErr := r.telegram.DeleteMessage(requestCtx, &tg.DeleteMessageParams{ChatID: job.ChatID, MessageID: job.ProgressMessageID})
+							return deleteErr
+						})
 					}
 				}
 			}
@@ -1350,8 +1372,11 @@ func (r *Runtime) refreshProgress(ctx context.Context, chatID int64, messageID i
 			}
 			editCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			message := plainRichMessage(r.progressText(progress.message(time.Since(progress.startedAt))))
-			_, err := r.telegram.EditMessageText(editCtx, &tg.EditMessageTextParams{
-				ChatID: chatID, MessageID: messageID, RichMessage: &message,
+			err := r.telegramRequest(editCtx, chatID, func(requestCtx context.Context) error {
+				_, editErr := r.telegram.EditMessageText(requestCtx, &tg.EditMessageTextParams{
+					ChatID: chatID, MessageID: messageID, RichMessage: &message,
+				})
+				return editErr
 			})
 			cancel()
 			if err != nil && ctx.Err() == nil {
@@ -1412,6 +1437,83 @@ func telegramRetryAfter(err error) time.Duration {
 	return time.Duration(rateLimit.RetryAfter) * time.Second
 }
 
+func (r *Runtime) telegramRequest(ctx context.Context, chatID int64, request func(context.Context) error) error {
+	state := r.rateState(chatID)
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	interval := r.privateRateInterval
+	if r.config.OwnerID != 0 && chatID != r.config.OwnerID {
+		interval = r.groupRateInterval
+	}
+	if waitUntil := laterTime(state.nextAllowed, state.blockedUntil); time.Until(waitUntil) > 0 {
+		timer := time.NewTimer(time.Until(waitUntil))
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			if remaining := time.Until(state.blockedUntil); remaining > 0 {
+				seconds := int((remaining + time.Second - 1) / time.Second)
+				return &tg.TooManyRequestsError{Message: "chat is cooling down after Telegram rate limit", RetryAfter: seconds}
+			}
+			return ctx.Err()
+		}
+	}
+	if err := r.waitGlobalTelegramSlot(ctx); err != nil {
+		return err
+	}
+	err := request(ctx)
+	now := time.Now()
+	state.nextAllowed = now.Add(interval)
+	if retryAfter := telegramRetryAfter(err); retryAfter > 0 {
+		state.blockedUntil = now.Add(retryAfter + time.Second)
+	}
+	return err
+}
+
+func (r *Runtime) rateState(chatID int64) *chatRateState {
+	r.telegramRateMu.Lock()
+	defer r.telegramRateMu.Unlock()
+	if r.telegramRate == nil {
+		r.telegramRate = make(map[int64]*chatRateState)
+	}
+	state := r.telegramRate[chatID]
+	if state == nil {
+		state = &chatRateState{}
+		r.telegramRate[chatID] = state
+	}
+	return state
+}
+
+func (r *Runtime) waitGlobalTelegramSlot(ctx context.Context) error {
+	r.globalRateMu.Lock()
+	now := time.Now()
+	slot := now
+	if r.globalNextSend.After(slot) {
+		slot = r.globalNextSend
+	}
+	if r.globalRateInterval > 0 {
+		r.globalNextSend = slot.Add(r.globalRateInterval)
+	}
+	r.globalRateMu.Unlock()
+	if delay := time.Until(slot); delay > 0 {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+func laterTime(first, second time.Time) time.Time {
+	if second.After(first) {
+		return second
+	}
+	return first
+}
+
 func (r *Runtime) deliverJobLocked(ctx context.Context, job store.Job) (deliveryErr error) {
 	defer func() {
 		if deliveryErr == nil {
@@ -1425,7 +1527,10 @@ func (r *Runtime) deliverJobLocked(ctx context.Context, job store.Job) (delivery
 	}()
 	if job.ProgressMessageID > 0 {
 		requestCtx, cancel := context.WithTimeout(ctx, telegramDeliveryTimeout)
-		_, err := r.telegram.DeleteMessage(requestCtx, &tg.DeleteMessageParams{ChatID: job.ChatID, MessageID: job.ProgressMessageID})
+		err := r.telegramRequest(requestCtx, job.ChatID, func(telegramCtx context.Context) error {
+			_, deleteErr := r.telegram.DeleteMessage(telegramCtx, &tg.DeleteMessageParams{ChatID: job.ChatID, MessageID: job.ProgressMessageID})
+			return deleteErr
+		})
 		cancel()
 		if err != nil {
 			slog.Warn("remove completed progress message", "bot", r.config.ID, "message", job.ProgressMessageID, "error", r.redact(err.Error()))
@@ -1579,8 +1684,10 @@ func (r *Runtime) sendWorkspaceFile(ctx context.Context, chatID int64, requested
 		return err
 	}
 	defer file.Close()
-	_, err = r.telegram.SendDocument(ctx, &tg.SendDocumentParams{ChatID: chatID, Document: &models.InputFileUpload{Filename: filepath.Base(path), Data: file}})
-	return err
+	return r.telegramRequest(ctx, chatID, func(requestCtx context.Context) error {
+		_, sendErr := r.telegram.SendDocument(requestCtx, &tg.SendDocumentParams{ChatID: chatID, Document: &models.InputFileUpload{Filename: filepath.Base(path), Data: file}})
+		return sendErr
+	})
 }
 
 func (r *Runtime) resolveLinkedFile(requested string) (string, error) {
