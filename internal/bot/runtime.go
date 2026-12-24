@@ -1558,8 +1558,10 @@ func laterTime(first, second time.Time) time.Time {
 func (r *Runtime) deliverJobLocked(ctx context.Context, job store.Job) (deliveryErr error) {
 	state := r.rateState(job.ChatID)
 	state.finalWaiting.Add(1)
-	defer state.finalWaiting.Add(-1)
 	defer func() {
+		if deliveryErr == nil {
+			state.finalWaiting.Store(0)
+		}
 		if deliveryErr == nil {
 			return
 		}

@@ -131,6 +131,13 @@ func TestTelegramDeliveryRetriesPersistentlyAfterRetryAfter(t *testing.T) {
 	if err := runtime.deliverJob(ctx, job); err == nil {
 		t.Fatalf("expected Telegram rate limit, calls=%d", calls.Load())
 	}
+	progressCalled := false
+	if err := runtime.telegramProgressRequest(ctx, job.ChatID, func(context.Context) error {
+		progressCalled = true
+		return nil
+	}); !errors.Is(err, errProgressSuperseded) || progressCalled {
+		t.Fatalf("pending final delivery did not suppress progress: err=%v called=%t", err, progressCalled)
+	}
 	pending, err := db.UndeliveredJobs(ctx)
 	if err != nil || len(pending) != 1 || pending[0].DeliveryAttempts != 1 {
 		t.Fatalf("failed delivery was not persisted: %+v, %v", pending, err)
@@ -143,6 +150,12 @@ func TestTelegramDeliveryRetriesPersistentlyAfterRetryAfter(t *testing.T) {
 	runtime.retryUndeliveredJobs(ctx)
 	if pending, err := db.UndeliveredJobs(ctx); err != nil || len(pending) != 0 || calls.Load() != 2 {
 		t.Fatalf("scheduled retry did not deliver reply: pending=%+v calls=%d error=%v", pending, calls.Load(), err)
+	}
+	if err := runtime.telegramProgressRequest(ctx, job.ChatID, func(context.Context) error {
+		progressCalled = true
+		return nil
+	}); err != nil || !progressCalled {
+		t.Fatalf("successful final delivery did not release progress: err=%v called=%t", err, progressCalled)
 	}
 }
 
