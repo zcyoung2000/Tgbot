@@ -353,7 +353,7 @@ func (r *Runtime) Run(ctx context.Context) {
 		if job.ProgressMessageID > 0 {
 			_, _ = r.telegram.DeleteMessage(ctx, &tg.DeleteMessageParams{ChatID: job.ChatID, MessageID: job.ProgressMessageID})
 		}
-		_, sendErr := r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: job.ChatID, Text: "The previous task was interrupted by a service restart. It was not replayed. Send a new message if you want to retry it."})
+		_, sendErr := r.sendRichMessage(ctx, job.ChatID, plainRichMessage("The previous task was interrupted by a service restart. It was not replayed. Send a new message if you want to retry it."), nil)
 		if sendErr != nil {
 			slog.Warn("notify interrupted turn", "bot", r.config.ID, "job", job.ID, "error", r.redact(sendErr.Error()))
 		}
@@ -407,7 +407,7 @@ func (r *Runtime) handleUpdate(ctx context.Context, _ *tg.Bot, update *models.Up
 	if m.Document != nil || len(m.Photo) > 0 {
 		path, fileErr := r.receiveFile(ctx, m, update.ID)
 		if fileErr != nil {
-			_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: m.Chat.ID, Text: "I could not receive that file: " + r.redact(fileErr.Error())})
+			_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("I could not receive that file: "+r.redact(fileErr.Error())), nil)
 			return
 		}
 		if text != "" {
@@ -417,7 +417,7 @@ func (r *Runtime) handleUpdate(ctx context.Context, _ *tg.Bot, update *models.Up
 	}
 	if text == "" {
 		if m.Audio != nil || m.Video != nil || m.Voice != nil || m.Animation != nil || m.Sticker != nil || m.VideoNote != nil || m.PaidMedia != nil {
-			_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: m.Chat.ID, Text: "This media type is not supported yet. Send a document, photo, or text message."})
+			_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("This media type is not supported yet. Send a document, photo, or text message."), nil)
 			return
 		} else {
 			return
@@ -432,25 +432,25 @@ func (r *Runtime) handleUpdate(ctx context.Context, _ *tg.Bot, update *models.Up
 		case "/start", "/help":
 			selected, model := r.selection(ctx)
 			text := fmt.Sprintf("Ready. Provider: %s\nModel: %s\nSend a task, or use the buttons below to change them.", r.providerDisplayName(ctx, selected), modelLabel(model))
-			_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: m.Chat.ID, Text: text, ReplyMarkup: r.mainKeyboard(ctx)})
+			_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage(text), r.mainKeyboard(ctx))
 			return
 		case "/menu":
-			_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: m.Chat.ID, Text: "Provider and model controls.", ReplyMarkup: r.mainKeyboard(ctx)})
+			_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("Provider and model controls."), r.mainKeyboard(ctx))
 			return
 		case "/status":
 			selected, model := r.selection(ctx)
-			_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: m.Chat.ID, Text: fmt.Sprintf("Bot: %s\nProvider: %s\nModel: %s\nWorkspace: %s", r.config.Name, r.providerDisplayName(ctx, selected), modelLabel(model), r.config.Workspace), ReplyMarkup: r.mainKeyboard(ctx)})
+			_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage(fmt.Sprintf("Bot: %s\nProvider: %s\nModel: %s\nWorkspace: %s", r.config.Name, r.providerDisplayName(ctx, selected), modelLabel(model), r.config.Workspace)), r.mainKeyboard(ctx))
 			return
 		case "/stop":
 			r.activeMu.Lock()
 			stop := r.activeStop
 			r.activeMu.Unlock()
 			if stop == nil {
-				_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: m.Chat.ID, Text: "No task is currently running."})
+				_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("No task is currently running."), nil)
 				return
 			}
 			stop()
-			_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: m.Chat.ID, Text: "Stop requested for the active task."})
+			_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("Stop requested for the active task."), nil)
 			return
 		case "/provider":
 			fields := strings.Fields(text)
@@ -460,7 +460,7 @@ func (r *Runtime) handleUpdate(ctx context.Context, _ *tg.Bot, update *models.Up
 			}
 			targetProvider := provider.CanonicalName(fields[1])
 			if targetProvider == "" {
-				_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: m.Chat.ID, Text: "Unsupported provider. Use /provider to view installed providers.", ReplyMarkup: r.mainKeyboard(ctx)})
+				_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("Unsupported provider. Use /provider to view installed providers."), r.mainKeyboard(ctx))
 				return
 			}
 			agyAccountID := ""
@@ -499,33 +499,33 @@ func (r *Runtime) handleUpdate(ctx context.Context, _ *tg.Bot, update *models.Up
 			}
 			if len(fields) == 2 && fields[1] == "default" {
 				if err := r.store.DeleteState(ctx, modelStateKey(selected, accountID)); err != nil {
-					_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: m.Chat.ID, Text: "Could not reset model selection."})
+					_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("Could not reset model selection."), nil)
 					return
 				}
-				_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: m.Chat.ID, Text: "Using the provider's default model.", ReplyMarkup: r.mainKeyboard(ctx)})
+				_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("Using the provider's default model."), r.mainKeyboard(ctx))
 				return
 			}
 			if err := r.store.SetState(ctx, modelStateKey(selected, accountID), strings.Join(fields[1:], " ")); err != nil {
-				_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: m.Chat.ID, Text: "Could not save model selection."})
+				_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("Could not save model selection."), nil)
 				return
 			}
-			_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: m.Chat.ID, Text: "Model updated for the next turn.", ReplyMarkup: r.mainKeyboard(ctx)})
+			_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("Model updated for the next turn."), r.mainKeyboard(ctx))
 			return
 		case "/clear", "/reset":
 			reset := strings.Fields(text)[0] == "/reset"
 			response, err := r.clearConversation(ctx, reset)
 			if err != nil {
-				_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: m.Chat.ID, Text: "Could not clear conversation state."})
+				_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("Could not clear conversation state."), nil)
 				return
 			}
-			_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: m.Chat.ID, Text: response})
+			_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage(response), nil)
 			return
 		case "/memory":
 			fields := strings.Fields(text)
 			if len(fields) > 1 && fields[1] == "add" {
 				entry := strings.TrimSpace(strings.TrimPrefix(text, "/memory add"))
 				if entry == "" || len([]rune(entry)) > 4000 {
-					_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: m.Chat.ID, Text: "Usage: /memory add <durable fact or preference, up to 4000 characters>"})
+					_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("Usage: /memory add <durable fact or preference, up to 4000 characters>"), nil)
 					return
 				}
 				file, err := os.OpenFile(filepath.Join(r.dataDir, "MEMORY.md"), os.O_APPEND|os.O_WRONLY, 0o600)
@@ -537,20 +537,20 @@ func (r *Runtime) handleUpdate(ctx context.Context, _ *tg.Bot, update *models.Up
 					}
 				}
 				if err != nil {
-					_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: m.Chat.ID, Text: "Could not update memory: " + err.Error()})
+					_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("Could not update memory: "+err.Error()), nil)
 				} else {
-					_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: m.Chat.ID, Text: "Memory updated."})
+					_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("Memory updated."), nil)
 				}
 				return
 			}
-			_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: m.Chat.ID, Text: "Long-term memory file: " + filepath.Join(r.dataDir, "MEMORY.md") + "\nAdd an entry with /memory add <text>."})
+			_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("Long-term memory file: "+filepath.Join(r.dataDir, "MEMORY.md")+"\nAdd an entry with /memory add <text>."), nil)
 			return
 		}
 	}
 	job, inserted, err := r.store.Enqueue(ctx, update.ID, m.Chat.ID, m.ID, text)
 	if err != nil {
 		slog.Error("persist incoming message", "bot", r.config.ID, "error", err)
-		_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: m.Chat.ID, Text: "I could not save this message. Please try again."})
+		_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("I could not save this message. Please try again."), nil)
 		return
 	}
 	if !inserted {
@@ -602,7 +602,7 @@ func (r *Runtime) processQueue(ctx context.Context) {
 				continue
 			}
 			progressState := &turnProgress{startedAt: time.Now()}
-			progress, progressErr := r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: job.ChatID, Text: r.progressText(progressState.message(0))})
+			progress, progressErr := r.sendRichMessage(ctx, job.ChatID, plainRichMessage(r.progressText(progressState.message(0))), nil)
 			var stopProgress chan struct{}
 			var progressStopped chan struct{}
 			if progressErr == nil {
@@ -1072,7 +1072,7 @@ func (r *Runtime) finishJob(ctx context.Context, job store.Job, answer string, f
 		slog.Error("persist turn result", "bot", r.config.ID, "job", job.ID, "update", job.UpdateID, "error", err)
 		return
 	}
-	job.Answer, job.Files, job.Usage = answer, files, usageJSON
+	job.Answer, job.Files, job.Usage, job.Status = answer, files, usageJSON, status
 	if err := r.deliverJob(ctx, job); err != nil {
 		slog.Error("deliver turn result", "bot", r.config.ID, "job", job.ID, "update", job.UpdateID, "error", r.redact(err.Error()))
 	}
@@ -1227,7 +1227,10 @@ func (r *Runtime) refreshProgress(ctx context.Context, chatID int64, messageID i
 			return
 		case <-ticker.C:
 			editCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			_, err := r.telegram.EditMessageText(editCtx, &tg.EditMessageTextParams{ChatID: chatID, MessageID: messageID, Text: r.progressText(progress.message(time.Since(progress.startedAt)))})
+			message := plainRichMessage(r.progressText(progress.message(time.Since(progress.startedAt))))
+			_, err := r.telegram.EditMessageText(editCtx, &tg.EditMessageTextParams{
+				ChatID: chatID, MessageID: messageID, RichMessage: &message,
+			})
 			cancel()
 			if err != nil && ctx.Err() == nil {
 				slog.Warn("update progress message", "bot", r.config.ID, "message", messageID, "error", r.redact(err.Error()))
@@ -1245,7 +1248,11 @@ func (r *Runtime) deliverJob(ctx context.Context, job store.Job) error {
 			slog.Warn("remove completed progress message", "bot", r.config.ID, "message", job.ProgressMessageID, "error", r.redact(err.Error()))
 		}
 	}
+	if job.DeliveryFilesSent > len(job.Files) {
+		return fmt.Errorf("delivery file progress %d exceeds file count %d", job.DeliveryFilesSent, len(job.Files))
+	}
 	validFiles := make([]bool, len(job.Files))
+	hasGeneratedFiles := false
 	answer := job.Answer
 	for index, path := range job.Files {
 		if _, err := r.resolveWorkspaceFile(path); err != nil {
@@ -1254,74 +1261,10 @@ func (r *Runtime) deliverJob(ctx context.Context, job store.Job) error {
 			continue
 		}
 		validFiles[index] = true
+		hasGeneratedFiles = true
 	}
-	answer, documents := r.extractWorkspaceFileReferences(answer)
-	textParts := telegramTextParts(answer)
-	hasGeneratedFiles := false
-	for _, valid := range validFiles {
-		hasGeneratedFiles = hasGeneratedFiles || valid
-	}
-	if job.DeliveryTextParts > len(textParts) {
-		return fmt.Errorf("delivery text progress %d exceeds reply parts %d", job.DeliveryTextParts, len(textParts))
-	}
-	if len(documents) > 0 {
-		if !job.DeliveryRichDocumentsSent {
-			requestCtx, cancel := context.WithTimeout(ctx, telegramDeliveryTimeout)
-			var err error
-			if job.DeliveryTextParts == 0 {
-				err = r.sendRichReply(requestCtx, job.ChatID, answer, documents, r.mainKeyboard(ctx))
-			} else {
-				// Finish jobs that began delivery before file links and attachments
-				// were combined into one Rich Message.
-				err = r.sendRichDocuments(requestCtx, job.ChatID, documents, r.mainKeyboard(ctx))
-			}
-			cancel()
-			if err != nil {
-				return fmt.Errorf("send referenced files and reply: %w", err)
-			}
-			if job.DeliveryTextParts == 0 {
-				if err := r.store.MarkRichReplyDelivered(ctx, job.ID, len(textParts)); err != nil {
-					return fmt.Errorf("persist rich reply delivery: %w", err)
-				}
-			} else if err := r.store.MarkRichDocumentsDelivered(ctx, job.ID); err != nil {
-				return fmt.Errorf("persist referenced files delivery: %w", err)
-			}
-		}
-	} else {
-		for index := job.DeliveryTextParts; index < len(textParts); index++ {
-			params := telegramTextParams(ctx, r, job.ChatID, textParts[index], index == len(textParts)-1 && !hasGeneratedFiles)
-			requestCtx, cancel := context.WithTimeout(ctx, telegramDeliveryTimeout)
-			_, err := r.telegram.SendMessage(requestCtx, params)
-			cancel()
-			if err != nil {
-				if params.ParseMode != "" && telegramParseError(err) {
-					params.Text = textParts[index]
-					params.ParseMode = ""
-					requestCtx, cancel = context.WithTimeout(ctx, telegramDeliveryTimeout)
-					_, retryErr := r.telegram.SendMessage(requestCtx, params)
-					cancel()
-					if retryErr == nil {
-						err = nil
-					} else {
-						err = retryErr
-					}
-				}
-				if err != nil {
-					return fmt.Errorf("send reply text part %d: %w", index+1, err)
-				}
-			}
-			if err := r.store.AdvanceDeliveryText(ctx, job.ID); err != nil {
-				return fmt.Errorf("persist sent reply text part %d: %w", index+1, err)
-			}
-		}
-		if !job.DeliveryRichDocumentsSent {
-			if err := r.store.MarkRichDocumentsDelivered(ctx, job.ID); err != nil {
-				return fmt.Errorf("persist referenced files delivery: %w", err)
-			}
-		}
-	}
-	if job.DeliveryFilesSent > len(job.Files) {
-		return fmt.Errorf("delivery file progress %d exceeds file count %d", job.DeliveryFilesSent, len(job.Files))
+	if err := r.deliverRichReply(ctx, job, answer, hasGeneratedFiles); err != nil {
+		return err
 	}
 	for index := job.DeliveryFilesSent; index < len(job.Files); index++ {
 		if validFiles[index] {
@@ -1506,62 +1449,4 @@ func (r *Runtime) resolveWorkspaceFile(requested string) (string, error) {
 		return "", errors.New("file exceeds the 49 MiB Telegram limit")
 	}
 	return path, nil
-}
-
-func telegramTextParts(answer string) []string {
-	if strings.TrimSpace(answer) == "" {
-		return nil
-	}
-	parts := make([]string, 0, 1)
-	for len(answer) > 0 {
-		part, rest := splitTelegramText(answer, 4000)
-		parts = append(parts, part)
-		answer = rest
-	}
-	return parts
-}
-
-func telegramTextParams(ctx context.Context, runtime *Runtime, chatID int64, part string, showKeyboard bool) *tg.SendMessageParams {
-	formatted, rendered := renderTelegramMarkdown(part)
-	params := &tg.SendMessageParams{ChatID: chatID, Text: formatted}
-	if rendered {
-		params.ParseMode = models.ParseModeHTML
-	}
-	if showKeyboard {
-		params.ReplyMarkup = runtime.mainKeyboard(ctx)
-	}
-	return params
-}
-
-func telegramParseError(err error) bool {
-	message := strings.ToLower(err.Error())
-	return strings.Contains(message, "can't parse entities") || strings.Contains(message, "unsupported start tag")
-}
-
-func splitTelegramText(text string, limit int) (string, string) {
-	if limit <= 0 {
-		return "", text
-	}
-	units := 0
-	end := 0
-	for offset := 0; offset < len(text); {
-		char, width := utf8.DecodeRuneInString(text[offset:])
-		charUnits := 1
-		if char > 0xFFFF {
-			charUnits = 2
-		}
-		if units+charUnits > limit {
-			break
-		}
-		units += charUnits
-		end = offset + width
-		offset = end
-	}
-	if end == len(text) {
-		return text, ""
-	}
-	if end == 0 {
-		return "", text
-	}
-	return text[:end], text[end:]
 }

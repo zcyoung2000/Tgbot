@@ -36,7 +36,7 @@ func newMenuTestRuntime(t *testing.T) *menuTestRuntime {
 	}
 	var sent []string
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
-		if filepath.Base(request.URL.Path) != "sendMessage" {
+		if filepath.Base(request.URL.Path) != "sendRichMessage" {
 			http.Error(w, "unexpected method", http.StatusNotFound)
 			return
 		}
@@ -44,10 +44,8 @@ func newMenuTestRuntime(t *testing.T) *menuTestRuntime {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		sent = append(sent, request.FormValue("text"))
-		w.Header().Set("Content-Type", "application/json")
-		body, _ := json.Marshal(map[string]any{"ok": true, "result": map[string]any{"message_id": len(sent), "date": 1, "chat": map[string]any{"id": 42, "type": "private"}, "text": request.FormValue("text")}})
-		_, _ = fmt.Fprintln(w, string(body))
+		sent = append(sent, readRichText(t, request))
+		writeRichResponse(w, len(sent), 42)
 	}))
 	telegram, err := tg.New("test-token", tg.WithSkipGetMe(), tg.WithServerURL(api.URL))
 	if err != nil {
@@ -96,10 +94,9 @@ func TestReplyKeyboardDynamicallyListsProvidersAndModels(t *testing.T) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		item := map[string]string{"text": request.FormValue("text"), "markup": request.FormValue("reply_markup")}
+		item := map[string]string{"text": readRichText(t, request), "markup": request.FormValue("reply_markup")}
 		sent = append(sent, item)
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": map[string]any{"message_id": len(sent), "date": 1, "chat": map[string]any{"id": 42, "type": "private"}, "text": item["text"]}})
+		writeRichResponse(w, len(sent), 42)
 	}))
 	defer server.Close()
 

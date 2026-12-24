@@ -15,7 +15,7 @@ import (
 	"sync"
 	"testing"
 	"time"
-	"unicode/utf16"
+	"unicode/utf8"
 
 	tg "github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
@@ -326,17 +326,14 @@ func TestRuntimeFormattingAndSecurityHelpersCoverBoundaries(t *testing.T) {
 	if strings.Contains(redacted, "abcdefghijklmnopqrstuvwxyz") || strings.Contains(redacted, "Bearer abcdef") {
 		t.Fatalf("progress secret was not redacted: %q", redacted)
 	}
-	if !telegramParseError(errors.New("Bad Request: can't parse entities")) || !telegramParseError(errors.New("unsupported start tag")) || telegramParseError(errors.New("timeout")) {
-		t.Fatal("Telegram parse error classification failed")
-	}
-	parts := telegramTextParts("one")
+	parts := telegramRichMessageParts("one")
 	if len(parts) != 1 || parts[0] != "one" {
 		t.Fatalf("text parts = %#v", parts)
 	}
-	if telegramTextParts("   ") != nil {
+	if telegramRichMessageParts("   ") != nil {
 		t.Fatal("blank text produced a part")
 	}
-	if first, rest := splitTelegramText("abc", 0); first != "" || rest != "abc" {
+	if first, rest := splitTelegramRichText("abc", 0); first != "" || rest != "abc" {
 		t.Fatalf("zero limit split = %q, %q", first, rest)
 	}
 }
@@ -578,57 +575,6 @@ func TestPreparePiAgentDirRejectsBlockedAndNonRegularPaths(t *testing.T) {
 	}
 }
 
-func TestRenderTelegramMarkdown(t *testing.T) {
-	got, ok := renderTelegramMarkdown("**Bold** and _italic_")
-	if !ok {
-		t.Fatal("markdown conversion failed")
-	}
-	if !strings.Contains(got, "<b>Bold</b>") || !strings.Contains(got, "<i>italic</i>") {
-		t.Fatalf("rendered Markdown = %q", got)
-	}
-	paragraphs, ok := renderTelegramMarkdown("First paragraph.\n\nSecond paragraph.")
-	if !ok || strings.Contains(paragraphs, "\n\n\n") {
-		t.Fatalf("paragraph spacing = %q", paragraphs)
-	}
-	list, ok := renderTelegramMarkdown("Summary:\n\n- First item\n\n- Second item")
-	if !ok {
-		t.Fatal("list conversion failed")
-	}
-	if want := "Summary:\n\n• First item\n• Second item"; list != want {
-		t.Fatalf("list spacing = %q, want %q", list, want)
-	}
-	nested, ok := renderTelegramMarkdown("- First\n  - Nested\n  - Nested again\n- Second")
-	if !ok {
-		t.Fatal("nested list conversion failed")
-	}
-	if want := "• First\n• Nested\n• Nested again\n• Second"; nested != want {
-		t.Fatalf("nested list spacing = %q, want %q", nested, want)
-	}
-	rule, ok := renderTelegramMarkdown("Before\n\n---\n\nAfter")
-	if !ok {
-		t.Fatal("horizontal rule conversion failed")
-	}
-	if want := "Before\n\n────────\n\nAfter"; rule != want {
-		t.Fatalf("horizontal rule rendering = %q, want %q", rule, want)
-	}
-	bulletText := "当前检查结果：\n\n\n\n• 第一项\n\n\n• 第二项\n\n\n\n结论段落。"
-	bullet, ok := renderTelegramMarkdown(bulletText)
-	if !ok {
-		t.Fatal("literal bullet conversion failed")
-	}
-	if want := "当前检查结果：\n\n• 第一项\n• 第二项\n\n结论段落。"; bullet != want {
-		t.Fatalf("literal bullet spacing = %q, want %q", bullet, want)
-	}
-	codeInput := string([]byte{96, 96, 96}) + "text\nline 1\n\n\nline 4\n" + string([]byte{96, 96, 96})
-	code, ok := renderTelegramMarkdown(codeInput)
-	if !ok {
-		t.Fatal("code block conversion failed")
-	}
-	if !strings.Contains(code, "line 1\n\n\nline 4") {
-		t.Fatalf("code block blank lines were changed = %q", code)
-	}
-}
-
 func TestExtractWorkspaceFileReferencesCreatesRichDocumentAttachments(t *testing.T) {
 	workspace := t.TempDir()
 	firstPath := filepath.Join(workspace, "reports", "summary.md")
@@ -774,7 +720,7 @@ func TestSendRichDocumentsUploadsMultipleDocumentBlocks(t *testing.T) {
 		t.Fatal(err)
 	}
 	runtime := &Runtime{telegram: telegram}
-	err = runtime.sendRichDocuments(context.Background(), 42, linkedDocuments, nil)
+	_, err = runtime.sendRichMessage(context.Background(), 42, models.InputRichMessage{}, nil, linkedDocuments...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -847,7 +793,7 @@ func TestSendRichReplyCombinesMarkdownAndMultipleLinkedFiles(t *testing.T) {
 	}
 	runtime := &Runtime{telegram: telegram}
 	documents := []linkedWorkspaceFile{{ID: "document_1", Path: first}, {ID: "document_2", Path: second}}
-	err = runtime.sendRichReply(context.Background(), 42, "Open ![first](tg://document?id=document_1) and ![second](tg://document?id=document_2).", documents, nil)
+	_, err = runtime.sendRichMessage(context.Background(), 42, models.InputRichMessage{Markdown: "Open ![first](tg://document?id=document_1) and ![second](tg://document?id=document_2)."}, nil, documents...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -856,19 +802,282 @@ func TestSendRichReplyCombinesMarkdownAndMultipleLinkedFiles(t *testing.T) {
 	}
 }
 
-func TestDeliveryRetryDoesNotResendAcceptedReplyText(t *testing.T) {
+func TestDeliverTelegramTable(t *testing.T) {
+	const table = "## 表格\n\n| 功能 | Markdown | 效果检查 |\n|---|---|---|\n" +
+		"| 粗体 | **文字** | 重点 |\n| 代码 | `code` | 等宽 |"
+	for _, test := range []struct {
+		name      string
+		answer    string
+		richError int
+		wantRetry bool
+	}{
+		{name: "TestBot", answer: table},
+		{name: "Muse comparison", answer: "## 一、官方方法\n\n| 方式 | 能力 | 限制 |\n|---|---|---|\n" +
+			"| **Custom connector（自定义连接器）** | 连接远程 MCP server / OpenAPI / CLI | 只能由 Muse 主动发起调用 |\n" +
+			"| **Muse Connector Platform** (`muse.ai/platform`) | 提交 HTTPS MCP 端点 | 面向公开发布的服务 |\n\n本地文档也印证了边界。"},
+		{name: "table across text boundary", answer: strings.Repeat("中", 3985) + "\n\n" + table + "\n\n结论"},
+		{name: "alignment without outer pipes", answer: "方式 | 能力\n:--- | ---:\nMuse | MCP"},
+		{name: "fenced example", answer: "```markdown\n" + table + "\n```"},
+		{name: "ordinary pipe", answer: "执行 `echo x | cat`"},
+		{name: "rich message rejected", answer: table, richError: 400, wantRetry: true},
+		{name: "temporary failure", answer: table, richError: 500, wantRetry: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := context.Background()
+			var calls []string
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				method := filepath.Base(req.URL.Path)
+				calls = append(calls, method)
+				if err := req.ParseMultipartForm(1 << 20); err != nil {
+					t.Error(err)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				if method == "sendRichMessage" {
+					var payload models.InputRichMessage
+					if err := json.Unmarshal([]byte(req.FormValue("rich_message")), &payload); err != nil {
+						t.Error(err)
+					}
+					if payload.Markdown != test.answer || len(payload.Media) != 0 || req.FormValue("reply_markup") == "" {
+						t.Error("expected the entire original Markdown with the keyboard and no media")
+					}
+					if test.richError != 0 {
+						w.WriteHeader(test.richError)
+						fmt.Fprintf(w, `{"ok":false,"error_code":%d,"description":"rich message rejected"}`, test.richError)
+						return
+					}
+				}
+				writeRichResponse(w, 1, 42)
+			}))
+			defer api.Close()
+			telegram, err := tg.New("test-token", tg.WithSkipGetMe(), tg.WithServerURL(api.URL))
+			if err != nil {
+				t.Fatal(err)
+			}
+			db, err := store.Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			job, _, err := db.Enqueue(ctx, 73, 42, 1, "table")
+			if err != nil {
+				t.Fatal(err)
+			}
+			job.Answer = test.answer
+			if err := db.CompleteJob(ctx, job.ID, job.Answer, nil, nil, "completed", "", "", nil); err != nil {
+				t.Fatal(err)
+			}
+			runtime := &Runtime{telegram: telegram, store: db, config: config.BotConfig{Provider: "codex"}}
+			err = runtime.deliverJob(ctx, job)
+			if (err != nil) != test.wantRetry || strings.Join(calls, " ") != "sendRichMessage" {
+				t.Fatalf("delivery calls = %v, error = %v", calls, err)
+			}
+			pending, err := db.UndeliveredJobs(ctx)
+			if err != nil || (len(pending) > 0) != test.wantRetry {
+				t.Fatalf("pending jobs = %d, error = %v", len(pending), err)
+			}
+			if test.wantRetry && (pending[0].DeliveryRichParts != 0 || pending[0].DeliveryRichDocumentsSent) {
+				t.Fatal("failed table delivery advanced the outbox")
+			}
+		})
+	}
+}
+
+func TestRichDeliveryResumesLegacyTextAndRetriesDocuments(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "report.md"), []byte("report"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	accepted := strings.Repeat("a", 4000)
+	table := "| 方式 | 能力 | 限制 |\n|---|---|---|\n| **Muse** | MCP | API |\n\n"
+	answer := accepted + table + "[报告](report.md)"
+	db, err := sql.Open("sqlite", filepath.Join(root, "conversation.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`CREATE TABLE jobs (id INTEGER PRIMARY KEY, update_id INTEGER, chat_id INTEGER,
+        message_id INTEGER, text TEXT, status TEXT, answer TEXT, delivery_text_parts INTEGER, updated_at TEXT);
+        INSERT INTO jobs VALUES (1, 22, 42, 5, 'task', 'completed', ?, 1, '')`, answer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	persistence, err := store.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer persistence.Close()
+
+	var calls int
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		calls++
+		if filepath.Base(req.URL.Path) != "sendRichMessage" {
+			t.Errorf("unexpected method %q", req.URL.Path)
+		}
+		switch calls {
+		case 1:
+			if got := readRichText(t, req); got != table+"报告" {
+				t.Errorf("expected a complete table followed by the document label, got %q", got)
+			}
+		case 2, 3:
+			if !strings.Contains(req.FormValue("rich_message"), "attach://report.md") || req.FormValue("reply_markup") == "" {
+				t.Error("expected the referenced document and keyboard")
+			}
+		default:
+			t.Errorf("unexpected request %d", calls)
+		}
+		if calls == 2 {
+			http.Error(w, "temporary failure", http.StatusInternalServerError)
+			return
+		}
+		writeRichResponse(w, calls, 42)
+	}))
+	defer api.Close()
+	telegram, err := tg.New("test-token", tg.WithSkipGetMe(), tg.WithServerURL(api.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime := &Runtime{telegram: telegram, store: persistence, config: config.BotConfig{Workspace: root, Provider: "codex"}}
+	pending, err := persistence.UndeliveredJobs(ctx)
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("outbox before first attempt: %d jobs, %v", len(pending), err)
+	}
+	if err := runtime.deliverJob(ctx, pending[0]); err == nil {
+		t.Fatal("attachment failure unexpectedly succeeded")
+	}
+	pending, err = persistence.UndeliveredJobs(ctx)
+	if err != nil || len(pending) != 1 || pending[0].DeliveryTextParts != 1 || pending[0].DeliveryRichParts != 1 || pending[0].DeliveryRichDocumentsSent {
+		t.Fatalf("legacy delivery progress after attachment failure = %+v, %v", pending, err)
+	}
+	if err := runtime.deliverJob(ctx, pending[0]); err != nil {
+		t.Fatalf("retrying legacy attachment delivery: %v", err)
+	}
+	if pending, err := persistence.UndeliveredJobs(ctx); err != nil || len(pending) != 0 || calls != 3 {
+		t.Fatalf("after retry: calls=%d pending=%d, %v", calls, len(pending), err)
+	}
+}
+
+func TestRichDeliveryResumesAfterLaterPartFailure(t *testing.T) {
+	ctx := context.Background()
+	intro := strings.Repeat("正文", 16380) + "\n\n"
+	table := "| 方式 | 能力 | 限制 |\n|---|---|---|\n| **Muse** | MCP | API |"
+	answer := intro + table
+	persistence, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer persistence.Close()
+	job, _, err := persistence.Enqueue(ctx, 23, 42, 1, "table")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := persistence.CompleteJob(ctx, job.ID, answer, nil, nil, "completed", "", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	var calls int
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		calls++
+		want := table
+		if calls == 1 {
+			want = intro
+		}
+		if got := readRichText(t, req); got != want {
+			t.Errorf("unexpected content on attempt %d (%d bytes)", calls, len(got))
+		}
+		if calls == 2 {
+			http.Error(w, "temporary failure", http.StatusInternalServerError)
+			return
+		}
+		writeRichResponse(w, calls, 42)
+	}))
+	defer api.Close()
+	telegram, err := tg.New("test-token", tg.WithSkipGetMe(), tg.WithServerURL(api.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime := &Runtime{telegram: telegram, store: persistence, config: config.BotConfig{Provider: "codex"}}
+	pending, err := persistence.UndeliveredJobs(ctx)
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("outbox = %+v, %v", pending, err)
+	}
+	if err := runtime.deliverJob(ctx, pending[0]); err == nil {
+		t.Fatal("second-part failure unexpectedly succeeded")
+	}
+	pending, err = persistence.UndeliveredJobs(ctx)
+	if err != nil || len(pending) != 1 || pending[0].DeliveryRichParts != 1 {
+		t.Fatalf("rich progress after second-part failure = %+v, %v", pending, err)
+	}
+	if err := runtime.deliverJob(ctx, pending[0]); err != nil {
+		t.Fatalf("retry second rich part: %v", err)
+	}
+	if calls != 3 {
+		t.Fatalf("sent %d Rich Messages, want first part and two attempts for the second", calls)
+	}
+}
+
+func TestRichDeliveryReplacesAlreadySentDocumentLinksOnRetry(t *testing.T) {
+	ctx := context.Background()
+	workspace := t.TempDir()
+	filePath := filepath.Join(workspace, "reference.md")
+	if err := os.WriteFile(filePath, []byte("reference"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	persistence, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer persistence.Close()
+	job, _, err := persistence.Enqueue(ctx, 72, 42, 1, "show file")
+	if err != nil {
+		t.Fatal(err)
+	}
+	answer := "Reply [reference](" + filePath + ")"
+	if err := persistence.CompleteJob(ctx, job.ID, answer, nil, nil, "completed", "", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := persistence.MarkRichReplyDelivered(ctx, job.ID, 0, true); err != nil {
+		t.Fatal(err)
+	}
+	var got string
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		if filepath.Base(request.URL.Path) != "sendRichMessage" {
+			t.Errorf("unexpected method %q", request.URL.Path)
+		}
+		got = readRichText(t, request)
+		if strings.Contains(got, "tg://document") {
+			t.Errorf("already sent document link remained in retry: %q", got)
+		}
+		writeRichResponse(w, 1, 42)
+	}))
+	defer api.Close()
+	telegram, err := tg.New("test-token", tg.WithSkipGetMe(), tg.WithServerURL(api.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime := &Runtime{telegram: telegram, store: persistence, config: config.BotConfig{Workspace: workspace, Provider: "codex"}}
+	pending, err := persistence.UndeliveredJobs(ctx)
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("pending jobs = %+v, %v", pending, err)
+	}
+	if err := runtime.deliverJob(ctx, pending[0]); err != nil {
+		t.Fatal(err)
+	}
+	if got != "Reply reference" {
+		t.Fatalf("retry text = %q, want %q", got, "Reply reference")
+	}
+}
+
+func TestDeliveryRetryResendsRejectedReplyWithDocument(t *testing.T) {
 	workspace := t.TempDir()
 	filePath := filepath.Join(workspace, "reference.md")
 	if err := os.WriteFile(filePath, []byte("private reference"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	var textMessages, richMessages int
+	var richMessages int
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		switch filepath.Base(request.URL.Path) {
-		case "sendMessage":
-			textMessages++
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte("{\"ok\":true,\"result\":{\"message_id\":1,\"date\":1,\"chat\":{\"id\":42,\"type\":\"private\"},\"text\":\"Reply\"}}"))
 		case "sendRichMessage":
 			richMessages++
 			if err := request.ParseMultipartForm(1 << 20); err != nil {
@@ -925,14 +1134,14 @@ func TestDeliveryRetryDoesNotResendAcceptedReplyText(t *testing.T) {
 		t.Fatal("first attachment attempt unexpectedly succeeded")
 	}
 	undelivered, err = persistence.UndeliveredJobs(context.Background())
-	if err != nil || len(undelivered) != 1 || undelivered[0].DeliveryTextParts != 0 {
+	if err != nil || len(undelivered) != 1 || undelivered[0].DeliveryRichParts != 0 {
 		t.Fatalf("text progress after first attempt = %+v, %v", undelivered, err)
 	}
 	if err := runtime.deliverJob(context.Background(), undelivered[0]); err != nil {
 		t.Fatalf("retry delivery: %v", err)
 	}
-	if textMessages != 0 || richMessages != 2 {
-		t.Fatalf("sendMessage requests = %d and sendRichMessage requests = %d, want 0 and 2", textMessages, richMessages)
+	if richMessages != 2 {
+		t.Fatalf("sendRichMessage requests = %d, want 2", richMessages)
 	}
 	undelivered, err = persistence.UndeliveredJobs(context.Background())
 	if err != nil || len(undelivered) != 0 {
@@ -940,29 +1149,23 @@ func TestDeliveryRetryDoesNotResendAcceptedReplyText(t *testing.T) {
 	}
 }
 
-func TestDeliveryFallbackProgressBoundsAndGeneratedAttachment(t *testing.T) {
+func TestDeliveryProgressBoundsAndGeneratedAttachment(t *testing.T) {
 	workspace := t.TempDir()
 	filePath := filepath.Join(workspace, "result.md")
 	if err := os.WriteFile(filePath, []byte("# Generated result"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	var textCalls, documentCalls, deleteCalls int
-	var parseModes []string
+	var richCalls, documentCalls, deleteCalls int
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch filepath.Base(request.URL.Path) {
-		case "sendMessage":
-			textCalls++
+		case "sendRichMessage":
+			richCalls++
 			if err := request.ParseMultipartForm(1 << 20); err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
-			parseModes = append(parseModes, request.FormValue("parse_mode"))
-			if textCalls == 1 {
-				_, _ = w.Write([]byte("{\"ok\":false,\"description\":\"Bad Request: can't parse entities\"}"))
-				return
-			}
-			_, _ = w.Write([]byte("{\"ok\":true,\"result\":{\"message_id\":2,\"date\":1,\"chat\":{\"id\":42,\"type\":\"private\"},\"text\":\"plain fallback\"}}"))
+			_, _ = w.Write([]byte("{\"ok\":true,\"result\":{\"message_id\":2,\"date\":1,\"chat\":{\"id\":42,\"type\":\"private\"},\"rich_message\":{\"blocks\":[]}}}"))
 		case "sendDocument":
 			documentCalls++
 			if err := request.ParseMultipartForm(1 << 20); err != nil {
@@ -1000,8 +1203,8 @@ func TestDeliveryFallbackProgressBoundsAndGeneratedAttachment(t *testing.T) {
 	if err := runtime.deliverJob(context.Background(), job); err != nil {
 		t.Fatal(err)
 	}
-	if textCalls != 2 || documentCalls != 1 || deleteCalls != 1 || len(parseModes) != 2 || parseModes[0] != "HTML" || parseModes[1] != "" {
-		t.Fatalf("delivery calls text=%d document=%d delete=%d parseModes=%#v", textCalls, documentCalls, deleteCalls, parseModes)
+	if richCalls != 1 || documentCalls != 1 || deleteCalls != 1 {
+		t.Fatalf("delivery calls rich=%d document=%d delete=%d", richCalls, documentCalls, deleteCalls)
 	}
 	badTextProgress := job
 	badTextProgress.DeliveryTextParts = 2
@@ -1183,17 +1386,22 @@ func TestProviderSwitchChecksTargetProvidersOwnModel(t *testing.T) {
 	}
 }
 
-func TestSplitTelegramTextKeepsUtf16MessageLengthWithinLimit(t *testing.T) {
-	message := strings.Repeat("😀", 2001) + "tail"
-	first, rest := splitTelegramText(message, 4000)
-	if got := len(utf16.Encode([]rune(first))); got > 4000 {
-		t.Fatalf("first chunk uses %d UTF-16 code units", got)
+func TestSplitTelegramRichTextKeepsRichMessageLengthWithinLimit(t *testing.T) {
+	message := strings.Repeat("😀", telegramRichMessageLimit+1) + "tail"
+	first, rest := splitTelegramRichText(message, telegramRichMessageLimit)
+	if got := utf8.RuneCountInString(first); got != telegramRichMessageLimit {
+		t.Fatalf("first chunk uses %d rich-message characters", got)
 	}
 	if first+rest != message {
 		t.Fatal("split changed the input text")
 	}
 	if !strings.HasPrefix(rest, "😀") {
 		t.Fatalf("split a surrogate pair: remainder=%q", rest)
+	}
+	legacyBoundary := strings.Repeat("a", 3999) + "😀tail"
+	remaining, err := remainingLegacyText(legacyBoundary, 1)
+	if err != nil || remaining != "😀tail" {
+		t.Fatalf("legacy remainder = %q, error = %v", remaining, err)
 	}
 }
 
@@ -1483,34 +1691,24 @@ func TestOwnerPrivateMessageRunsThroughQueueAndTelegramDelivery(t *testing.T) {
 		defer request.Body.Close()
 		method := filepath.Base(request.URL.Path)
 		switch method {
-		case "sendMessage":
-			var payload struct {
-				Text string `json:"text"`
-			}
-			if err := request.ParseMultipartForm(1 << 20); err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
-				return
-			}
-			payload.Text = request.FormValue("text")
+		case "sendRichMessage":
+			text := readRichText(t, request)
 			mu.Lock()
-			sentTexts = append(sentTexts, payload.Text)
+			sentTexts = append(sentTexts, text)
 			sentMarkups = append(sentMarkups, request.FormValue("reply_markup"))
 			messageID++
 			currentID := messageID
 			mu.Unlock()
-			w.Header().Set("Content-Type", "application/json")
-			response := fmt.Sprintf(`{"ok":true,"result":{"message_id":%d,"date":1,"chat":{"id":77,"type":"private"},"text":%s}}`, currentID, mustJSON(payload.Text))
-			_, _ = w.Write([]byte(response))
+			writeRichResponse(w, currentID, 77)
 		case "editMessageText":
 			if err := request.ParseMultipartForm(1 << 20); err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
 			mu.Lock()
-			editedTexts = append(editedTexts, request.FormValue("text"))
+			editedTexts = append(editedTexts, readRichText(t, request))
 			mu.Unlock()
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":1,"date":1,"chat":{"id":77,"type":"private"},"text":"edited"}}`))
+			writeRichResponse(w, 1, 77)
 		case "deleteMessage":
 			mu.Lock()
 			deletedMessages++
@@ -1616,12 +1814,12 @@ func TestProcessQueuePersistsProviderFailureAndOwnerCancellation(t *testing.T) {
 				method := filepath.Base(request.URL.Path)
 				w.Header().Set("Content-Type", "application/json")
 				switch method {
-				case "sendMessage":
+				case "sendRichMessage":
 					if err := request.ParseMultipartForm(1 << 20); err != nil {
 						http.Error(w, err.Error(), http.StatusBadRequest)
 						return
 					}
-					text := request.FormValue("text")
+					text := readRichText(t, request)
 					if strings.Contains(text, "injected provider failure") || strings.Contains(text, "Task stopped by owner.") {
 						mu.Lock()
 						sentFinal = text
@@ -1629,7 +1827,7 @@ func TestProcessQueuePersistsProviderFailureAndOwnerCancellation(t *testing.T) {
 						_, _ = w.Write([]byte(`{"ok":false,"description":"simulated Telegram delivery failure"}`))
 						return
 					}
-					_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":1,"date":1,"chat":{"id":77,"type":"private"},"text":"progress"}}`))
+					writeRichResponse(w, 1, 77)
 				case "deleteMessage":
 					_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
 				default:
@@ -1717,12 +1915,31 @@ func TestProcessQueuePersistsProviderFailureAndOwnerCancellation(t *testing.T) {
 	}
 }
 
-func mustJSON(value any) string {
-	data, err := json.Marshal(value)
-	if err != nil {
-		panic(err)
+func readRichText(t *testing.T, request *http.Request) string {
+	t.Helper()
+	if method := filepath.Base(request.URL.Path); method != "sendRichMessage" && method != "editMessageText" {
+		t.Errorf("unexpected rich message method %q", method)
 	}
-	return string(data)
+	if request.FormValue("text") != "" || request.FormValue("parse_mode") != "" {
+		t.Error("unexpected legacy text or parse mode in rich message request")
+	}
+	var message models.InputRichMessage
+	if err := json.Unmarshal([]byte(request.FormValue("rich_message")), &message); err != nil {
+		t.Errorf("decode rich message: %v", err)
+		return ""
+	}
+	if len(message.Blocks) == 1 && message.Blocks[0].InputRichBlockParagraph != nil {
+		return message.Blocks[0].InputRichBlockParagraph.Text.PlainText
+	}
+	if message.Markdown == "" {
+		t.Errorf("expected a literal paragraph or Markdown, got %+v", message)
+	}
+	return message.Markdown
+}
+
+func writeRichResponse(w http.ResponseWriter, messageID int, chatID int64) {
+	w.Header().Set("Content-Type", "application/json")
+	fmt.Fprintf(w, `{"ok":true,"result":{"message_id":%d,"date":1,"chat":{"id":%d,"type":"private"},"rich_message":{"blocks":[]}}}`, messageID, chatID)
 }
 
 type commandCapture struct {
@@ -1752,13 +1969,12 @@ func newCommandRuntime(t *testing.T) (*Runtime, *commandCapture) {
 			return
 		}
 		method := filepath.Base(request.URL.Path)
-		if method == "sendMessage" {
+		if method == "sendRichMessage" {
 			_ = request.ParseMultipartForm(1 << 20)
 			capture.mu.Lock()
-			capture.texts = append(capture.texts, request.FormValue("text"))
+			capture.texts = append(capture.texts, readRichText(t, request))
 			capture.mu.Unlock()
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte("{\"ok\":true,\"result\":{\"message_id\":1,\"date\":1,\"chat\":{\"id\":42,\"type\":\"private\"},\"text\":\"ok\"}}"))
+			writeRichResponse(w, 1, 42)
 			return
 		}
 		if method == "deleteMessage" {
@@ -2183,8 +2399,8 @@ func TestRuntimeRunRecoversInterruptedJobAndStopsTelegramPolling(t *testing.T) {
 			_, _ = w.Write([]byte("{\"ok\":true,\"result\":true}"))
 			return
 		}
-		if method == "sendMessage" {
-			_, _ = w.Write([]byte("{\"ok\":true,\"result\":{\"message_id\":1,\"date\":1,\"chat\":{\"id\":42,\"type\":\"private\"},\"text\":\"ok\"}}"))
+		if method == "sendRichMessage" {
+			writeRichResponse(w, 1, 42)
 			return
 		}
 		if method == "getUpdates" {
@@ -2218,7 +2434,7 @@ func TestRuntimeRunRecoversInterruptedJobAndStopsTelegramPolling(t *testing.T) {
 	mu.Lock()
 	gotMethods := append([]string(nil), methods...)
 	mu.Unlock()
-	for _, expected := range []string{"deleteMessage", "sendMessage", "getUpdates"} {
+	for _, expected := range []string{"deleteMessage", "sendRichMessage", "getUpdates"} {
 		found := false
 		for _, method := range gotMethods {
 			if method == expected {
@@ -2243,11 +2459,10 @@ func TestRefreshProgressEditsTelegramMessageAndStops(t *testing.T) {
 			return
 		}
 		select {
-		case edited <- request.FormValue("text"):
+		case edited <- readRichText(t, request):
 		default:
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte("{\"ok\":true,\"result\":{\"message_id\":9,\"date\":1,\"chat\":{\"id\":42,\"type\":\"private\"},\"text\":\"updated\"}}"))
+		writeRichResponse(w, 9, 42)
 	}))
 	defer api.Close()
 	telegram, err := tg.New("test-token", tg.WithSkipGetMe(), tg.WithServerURL(api.URL))

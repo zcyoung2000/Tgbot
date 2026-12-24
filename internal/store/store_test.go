@@ -201,7 +201,7 @@ func TestCompletedReplyRemainsInOutboxUntilDelivered(t *testing.T) {
 	if len(undelivered) != 1 || undelivered[0].Answer != "answer" || len(undelivered[0].Files) != 1 || undelivered[0].Files[0] != "generated.md" || string(undelivered[0].Usage) != string(usage) {
 		t.Fatalf("unexpected outbox: %+v", undelivered)
 	}
-	if err := s.MarkRichReplyDelivered(ctx, job.ID, 1); err != nil {
+	if err := s.MarkRichReplyDelivered(ctx, job.ID, 1, true); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.AdvanceDeliveryFiles(ctx, job.ID); err != nil {
@@ -211,7 +211,7 @@ func TestCompletedReplyRemainsInOutboxUntilDelivered(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(undelivered) != 1 || undelivered[0].DeliveryTextParts != 1 || !undelivered[0].DeliveryRichDocumentsSent || undelivered[0].DeliveryFilesSent != 1 {
+	if len(undelivered) != 1 || undelivered[0].DeliveryRichParts != 1 || !undelivered[0].DeliveryRichDocumentsSent || undelivered[0].DeliveryFilesSent != 1 {
 		t.Fatalf("delivery progress was not persisted: %+v", undelivered)
 	}
 	if err := s.MarkDelivered(ctx, job.ID); err != nil {
@@ -447,15 +447,14 @@ func TestDeliveryProgressAndStateDeletionCoverAllOutboxFields(t *testing.T) {
 	if err != nil || len(jobs) != 1 || jobs[0].Status != "failed" || jobs[0].ProgressMessageID != 55 {
 		t.Fatalf("failed outbox = %#v, %v", jobs, err)
 	}
-	for i := 0; i < 2; i++ {
-		if err := s.AdvanceDeliveryText(ctx, job.ID); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := s.MarkRichDocumentsDelivered(ctx, job.ID); err != nil {
+	if err := s.MarkRichReplyDelivered(ctx, job.ID, 1, false); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.MarkRichReplyDelivered(ctx, job.ID, 2); err != nil {
+	jobs, err = s.UndeliveredJobs(ctx)
+	if err != nil || len(jobs) != 1 || jobs[0].DeliveryRichParts != 1 || jobs[0].DeliveryRichDocumentsSent {
+		t.Fatalf("partial rich reply = %+v, %v", jobs, err)
+	}
+	if err := s.MarkRichReplyDelivered(ctx, job.ID, 2, true); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.AdvanceDeliveryFiles(ctx, job.ID); err != nil {

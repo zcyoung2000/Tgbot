@@ -15,7 +15,7 @@ Installation and service setup are documented in [INSTALL.md](INSTALL.md).
 - Multiple Antigravity Google accounts. Each named account has its own private GEMINI_HOME and Google sign-in. A Bot selects an account from its Provider menu, with model and ACP session state isolated per account. The CLI default account continues to use the service account's existing agy login.
 - Telegram document and photo downloads into the bot's private uploads directory. During a task, the Agent can call the tgbot-send <workspace-relative-path> terminal tool to send a workspace file directly to the owner.
 - A unified, Bot-private Skill library shared across Codex, Claude Code, CodeBuddy, Pi, and Antigravity. Tgbot links each Bot's Skills into the active workspace's native Skill directories and exposes CRUD through `tgbot-skill`.
-- Markdown links to local files are shown as their labels, followed by up to 10 distinct files attached as Telegram rich-message document blocks. Each Bot uploads its own private copy to the conversation. If a reply references more than 10 files, Tgbot attaches the first 10 and notes that the rest were omitted.
+- Replies use Telegram’s native Rich Message Markdown for tables, headings, lists and code. Local Markdown links embed up to 10 distinct documents in the reply. Split replies show file labels and send the documents together after the text. Each Bot uploads its own private copy to the conversation. If a reply references more than 10 files, Tgbot attaches the first 10 and notes that the rest were omitted.
 - /status, /stop, /provider, /model, /clear, /reset, and /memory commands.
 - CGO-free builds for Linux and macOS on amd64 and arm64.
 - Telegram account and Managed Bot foundations are included for in-product Bot creation. The account session uses MTProto and the Manager Bot obtains each created Bot Token through the official Bot API.
@@ -76,7 +76,7 @@ Manage registered project Bots with `tgbot list` and `tgbot show --bot project_a
 
 Telegram account setup, encrypted credential storage, Manager Bot setup, Managed Bot creation, and automatic runtime registration are integrated in the local CLI. The Telegram API application credentials are application identifiers. They are not a user login and cannot replace the one-time account authorization.
 
-Documents and photos are limited to 20 MiB each. Long-running turns refresh their Telegram progress message every second. Responses are split at Unicode boundaries within Telegram's UTF-16 message limit. Unsupported media inputs receive an explicit error.
+Documents and photos are limited to 20 MiB each. Long-running turns refresh their Telegram progress message every second. Replies longer than 32,768 characters split at paragraph, line or Unicode character boundaries. Unsupported media inputs receive an explicit error.
 
 ## Operations
 
@@ -151,7 +151,7 @@ For a consistent backup, stop Tgbot and copy the configured data directory, incl
 
 ## Delivery semantics and limits
 
-Inbound updates are idempotent by Telegram update ID. Queued jobs remain persisted and resume in order after restart. Completed answers and file paths are persisted before sending and retried from an outbox after restart. Telegram does not provide an idempotency key for sendMessage or sendDocument, so a crash after Telegram accepts a reply or attachment but before Tgbot records delivery can result in duplicate delivery. Running provider work is marked interrupted after restart and is not replayed automatically because it may already have modified project files.
+Inbound updates are idempotent by Telegram update ID. Queued jobs remain persisted and resume in order after restart. Completed answers and file paths are persisted before sending and retried from an outbox after restart. Telegram does not provide an idempotency key for sendRichMessage or sendDocument, so a crash after Telegram accepts a reply or attachment but before Tgbot records delivery can result in duplicate delivery. Running provider work is marked interrupted after restart and is not replayed automatically because it may already have modified project files.
 
 Live Telegram tests requiring a test token and deployment workspace must be run in the deployment environment. A local Bot API-compatible test covers private Owner handling, group rejection, Update deduplication, queued execution, and reply delivery. Optional authenticated adapter smoke tests can be run with TGBOT_LIVE_CLAUDE_TEST=1, TGBOT_LIVE_CODEBUDDY_TEST=1, TGBOT_LIVE_CODEX_TEST=1, TGBOT_LIVE_PI_TEST=1, or TGBOT_LIVE_ANTIGRAVITY_TEST=1. The CodeBuddy test checks a real CLI tool call and native session resume. Pi uses OpenRouter's free recursive/flint-v1.1 model. TGBOT_LIVE_PROVIDER_SWITCH_TEST=1 runs the full live Codex → Pi → Antigravity → Codex context-handoff chain. Local unit tests also cover persistence, context compaction, configuration, Codex/Claude/CodeBuddy/Pi event parsing, Claude and Codex-compatible session fallback, Pi cancellation, ACP resume rejection fallback, and the control socket.
 

@@ -12,7 +12,6 @@ import (
 	"tgbot/internal/provider"
 	"tgbot/internal/provider/antigravity"
 
-	tg "github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
 )
 
@@ -76,7 +75,7 @@ func (r *Runtime) handleControlText(ctx context.Context, chatID int64, text stri
 		return true
 	case text == hideMenuButton:
 		r.clearControlState()
-		_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: chatID, Text: "Menu hidden. Use /menu to show it again.", ReplyMarkup: models.ReplyKeyboardRemove{RemoveKeyboard: true}})
+		_, _ = r.sendRichMessage(ctx, chatID, plainRichMessage("Menu hidden. Use /menu to show it again."), models.ReplyKeyboardRemove{RemoveKeyboard: true})
 		return true
 	}
 
@@ -115,7 +114,7 @@ func (r *Runtime) handleControlText(ctx context.Context, chatID int64, text stri
 				ResizeKeyboard:        true,
 				InputFieldPlaceholder: "Enter model ID",
 			}
-			_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: chatID, Text: "Send a model ID from the selected CLI/provider.", ReplyMarkup: markup})
+			_, _ = r.sendRichMessage(ctx, chatID, plainRichMessage("Send a model ID from the selected CLI/provider."), markup)
 			return true
 		}
 		if text == nextPageButton || text == previousPageButton {
@@ -140,7 +139,7 @@ func (r *Runtime) handleControlText(ctx context.Context, chatID int64, text stri
 	if text == backButton || text == cancelButton {
 		r.control = controlMenuState{}
 		r.controlMu.Unlock()
-		_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: chatID, Text: "Provider and model unchanged.", ReplyMarkup: r.mainKeyboard(ctx)})
+		_, _ = r.sendRichMessage(ctx, chatID, plainRichMessage("Provider and model unchanged."), r.mainKeyboard(ctx))
 		return true
 	}
 	if state.mode == "custom-model" && !strings.HasPrefix(text, "/") {
@@ -212,11 +211,11 @@ func (r *Runtime) showProviderMenu(ctx context.Context, chatID int64) {
 	r.controlMu.Unlock()
 	if len(providers) == 0 {
 		r.clearControlState()
-		_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: chatID, Text: "No supported provider CLI is available on this service PATH.", ReplyMarkup: r.mainKeyboard(ctx)})
+		_, _ = r.sendRichMessage(ctx, chatID, plainRichMessage("No supported provider CLI is available on this service PATH."), r.mainKeyboard(ctx))
 		return
 	}
 	markup := models.ReplyKeyboardMarkup{Keyboard: keyboard, OneTimeKeyboard: true, ResizeKeyboard: true}
-	_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: chatID, Text: "Choose a provider and, for agy, the Google account.", ReplyMarkup: markup})
+	_, _ = r.sendRichMessage(ctx, chatID, plainRichMessage("Choose a provider and, for agy, the Google account."), markup)
 }
 
 func (r *Runtime) showModelMenu(ctx context.Context, chatID int64) {
@@ -268,7 +267,7 @@ func (r *Runtime) showCustomModelInput(ctx context.Context, chatID int64, select
 		OneTimeKeyboard: true,
 		ResizeKeyboard:  true,
 	}
-	_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: chatID, Text: message, ReplyMarkup: markup})
+	_, _ = r.sendRichMessage(ctx, chatID, plainRichMessage(message), markup)
 }
 
 func (r *Runtime) showModelPage(ctx context.Context, chatID int64, page int) {
@@ -319,9 +318,7 @@ func (r *Runtime) showModelPage(ctx context.Context, chatID int64, page int) {
 	r.control.modelChoices = state.modelChoices
 	r.controlMu.Unlock()
 	markup := models.ReplyKeyboardMarkup{Keyboard: keyboard, OneTimeKeyboard: true, ResizeKeyboard: true}
-	_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{
-		ChatID: chatID, Text: fmt.Sprintf("Choose a model reported by %s · page %d of %d.", r.providerDisplayName(ctx, state.modelProvider), page+1, maxPage+1), ReplyMarkup: markup,
-	})
+	_, _ = r.sendRichMessage(ctx, chatID, plainRichMessage(fmt.Sprintf("Choose a model reported by %s · page %d of %d.", r.providerDisplayName(ctx, state.modelProvider), page+1, maxPage+1)), markup)
 }
 
 func (r *Runtime) applyMenuProvider(ctx context.Context, chatID int64, target, accountID string) {
@@ -331,7 +328,7 @@ func (r *Runtime) applyMenuProvider(ctx context.Context, chatID int64, target, a
 		currentAccountID = selectedAntigravityAccount(ctx, r.store)
 	}
 	if current == target && currentAccountID == accountID {
-		_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: chatID, Text: "Provider is already " + r.providerDisplayName(ctx, current) + ".", ReplyMarkup: r.mainKeyboard(ctx)})
+		_, _ = r.sendRichMessage(ctx, chatID, plainRichMessage("Provider is already "+r.providerDisplayName(ctx, current)+"."), r.mainKeyboard(ctx))
 		return
 	}
 	if _, err := newProviderForAccount(target, r.dataDir, r.serviceDataDir, accountID); err != nil {
@@ -371,7 +368,7 @@ func (r *Runtime) applyMenuProvider(ctx context.Context, chatID int64, target, a
 		r.sendProviderError(ctx, chatID, "Could not save provider selection.")
 		return
 	}
-	_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: chatID, Text: "Provider switched to " + r.providerDisplayNameForAccount(target, accountID) + ". The next task will use the saved conversation history.", ReplyMarkup: r.mainKeyboard(ctx)})
+	_, _ = r.sendRichMessage(ctx, chatID, plainRichMessage("Provider switched to "+r.providerDisplayNameForAccount(target, accountID)+". The next task will use the saved conversation history."), r.mainKeyboard(ctx))
 }
 
 func removePiSession(dataDir string) error {
@@ -384,7 +381,7 @@ func removePiSession(dataDir string) error {
 
 func (r *Runtime) applyMenuModel(ctx context.Context, chatID int64, providerName, accountID, model string) {
 	if len([]rune(model)) > 128 || strings.ContainsAny(model, "\r\n") {
-		_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: chatID, Text: "Model ID must be at most 128 characters on one line. Try again.", ReplyMarkup: r.mainKeyboard(ctx)})
+		_, _ = r.sendRichMessage(ctx, chatID, plainRichMessage("Model ID must be at most 128 characters on one line. Try again."), r.mainKeyboard(ctx))
 		return
 	}
 	var err error
@@ -395,13 +392,13 @@ func (r *Runtime) applyMenuModel(ctx context.Context, chatID int64, providerName
 		err = r.store.SetState(ctx, key, model)
 	}
 	if err != nil {
-		_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: chatID, Text: "Could not save model selection.", ReplyMarkup: r.mainKeyboard(ctx)})
+		_, _ = r.sendRichMessage(ctx, chatID, plainRichMessage("Could not save model selection."), r.mainKeyboard(ctx))
 		return
 	}
 	if model == "" {
 		model = "provider default"
 	}
-	_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: chatID, Text: fmt.Sprintf("Using %s · %s for the next task.", r.providerDisplayNameForAccount(providerName, accountID), model), ReplyMarkup: r.mainKeyboard(ctx)})
+	_, _ = r.sendRichMessage(ctx, chatID, plainRichMessage(fmt.Sprintf("Using %s · %s for the next task.", r.providerDisplayNameForAccount(providerName, accountID), model)), r.mainKeyboard(ctx))
 }
 
 func (r *Runtime) providerDisplayName(ctx context.Context, name string) string {
@@ -429,7 +426,7 @@ func (r *Runtime) providerDisplayNameForAccount(name, accountID string) string {
 }
 
 func (r *Runtime) sendProviderError(ctx context.Context, chatID int64, message string) {
-	_, _ = r.telegram.SendMessage(ctx, &tg.SendMessageParams{ChatID: chatID, Text: message, ReplyMarkup: r.mainKeyboard(ctx)})
+	_, _ = r.sendRichMessage(ctx, chatID, plainRichMessage(message), r.mainKeyboard(ctx))
 }
 
 func modelLabel(model string) string {

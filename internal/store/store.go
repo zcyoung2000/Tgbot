@@ -30,7 +30,8 @@ type Job struct {
 	Answer                    string
 	ProgressMessageID         int
 	Delivered                 bool
-	DeliveryTextParts         int
+	DeliveryTextParts         int // Legacy count of 4,000 UTF-16 unit chunks.
+	DeliveryRichParts         int
 	DeliveryRichDocumentsSent bool
 	DeliveryFilesSent         int
 	Files                     []string
@@ -93,7 +94,17 @@ func (s *Store) migrate() error {
 	if _, err := s.db.Exec("CREATE UNIQUE INDEX IF NOT EXISTS messages_update_id ON messages(update_id)"); err != nil {
 		return fmt.Errorf("index update ids: %w", err)
 	}
-	for _, column := range []struct{ name, definition string }{{"answer", "TEXT NOT NULL DEFAULT ''"}, {"files", "TEXT NOT NULL DEFAULT '[]'"}, {"usage", "TEXT NOT NULL DEFAULT 'null'"}, {"progress_message_id", "INTEGER NOT NULL DEFAULT 0"}, {"delivered", "INTEGER NOT NULL DEFAULT 0"}, {"delivery_text_parts", "INTEGER NOT NULL DEFAULT 0"}, {"delivery_rich_documents_sent", "INTEGER NOT NULL DEFAULT 0"}, {"delivery_files_sent", "INTEGER NOT NULL DEFAULT 0"}} {
+	for _, column := range []struct{ name, definition string }{
+		{"answer", "TEXT NOT NULL DEFAULT ''"},
+		{"files", "TEXT NOT NULL DEFAULT '[]'"},
+		{"usage", "TEXT NOT NULL DEFAULT 'null'"},
+		{"progress_message_id", "INTEGER NOT NULL DEFAULT 0"},
+		{"delivered", "INTEGER NOT NULL DEFAULT 0"},
+		{"delivery_text_parts", "INTEGER NOT NULL DEFAULT 0"},
+		{"delivery_rich_parts", "INTEGER NOT NULL DEFAULT 0"},
+		{"delivery_rich_documents_sent", "INTEGER NOT NULL DEFAULT 0"},
+		{"delivery_files_sent", "INTEGER NOT NULL DEFAULT 0"},
+	} {
 		if err := s.ensureColumn("jobs", column.name, column.definition); err != nil {
 			return err
 		}
@@ -167,7 +178,7 @@ func (s *Store) Enqueue(ctx context.Context, updateID int64, chatID int64, messa
 }
 
 func (s *Store) QueuedJobs(ctx context.Context) ([]Job, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT id,update_id,chat_id,message_id,text,status,answer,files,usage,progress_message_id,delivered,delivery_text_parts,delivery_rich_documents_sent,delivery_files_sent FROM jobs WHERE status='queued' ORDER BY id")
+	rows, err := s.db.QueryContext(ctx, "SELECT id,update_id,chat_id,message_id,text,status,answer,files,usage,progress_message_id,delivered,delivery_text_parts,delivery_rich_parts,delivery_rich_documents_sent,delivery_files_sent FROM jobs WHERE status='queued' ORDER BY id")
 	if err != nil {
 		return nil, err
 	}
@@ -177,7 +188,7 @@ func (s *Store) QueuedJobs(ctx context.Context) ([]Job, error) {
 		var job Job
 		var files string
 		var usage string
-		if err := rows.Scan(&job.ID, &job.UpdateID, &job.ChatID, &job.MessageID, &job.Text, &job.Status, &job.Answer, &files, &usage, &job.ProgressMessageID, &job.Delivered, &job.DeliveryTextParts, &job.DeliveryRichDocumentsSent, &job.DeliveryFilesSent); err != nil {
+		if err := rows.Scan(&job.ID, &job.UpdateID, &job.ChatID, &job.MessageID, &job.Text, &job.Status, &job.Answer, &files, &usage, &job.ProgressMessageID, &job.Delivered, &job.DeliveryTextParts, &job.DeliveryRichParts, &job.DeliveryRichDocumentsSent, &job.DeliveryFilesSent); err != nil {
 			return nil, err
 		}
 		job.Usage = json.RawMessage(usage)
@@ -190,7 +201,7 @@ func (s *Store) QueuedJobs(ctx context.Context) ([]Job, error) {
 }
 
 func (s *Store) UndeliveredJobs(ctx context.Context) ([]Job, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT id,update_id,chat_id,message_id,text,status,answer,files,usage,progress_message_id,delivered,delivery_text_parts,delivery_rich_documents_sent,delivery_files_sent FROM jobs WHERE status IN ('completed','failed','cancelled') AND delivered=0 AND answer<>'' ORDER BY id")
+	rows, err := s.db.QueryContext(ctx, "SELECT id,update_id,chat_id,message_id,text,status,answer,files,usage,progress_message_id,delivered,delivery_text_parts,delivery_rich_parts,delivery_rich_documents_sent,delivery_files_sent FROM jobs WHERE status IN ('completed','failed','cancelled') AND delivered=0 AND answer<>'' ORDER BY id")
 	if err != nil {
 		return nil, err
 	}
@@ -200,7 +211,7 @@ func (s *Store) UndeliveredJobs(ctx context.Context) ([]Job, error) {
 		var job Job
 		var files string
 		var usage string
-		if err := rows.Scan(&job.ID, &job.UpdateID, &job.ChatID, &job.MessageID, &job.Text, &job.Status, &job.Answer, &files, &usage, &job.ProgressMessageID, &job.Delivered, &job.DeliveryTextParts, &job.DeliveryRichDocumentsSent, &job.DeliveryFilesSent); err != nil {
+		if err := rows.Scan(&job.ID, &job.UpdateID, &job.ChatID, &job.MessageID, &job.Text, &job.Status, &job.Answer, &files, &usage, &job.ProgressMessageID, &job.Delivered, &job.DeliveryTextParts, &job.DeliveryRichParts, &job.DeliveryRichDocumentsSent, &job.DeliveryFilesSent); err != nil {
 			return nil, err
 		}
 		job.Usage = json.RawMessage(usage)
@@ -217,18 +228,8 @@ func (s *Store) MarkDelivered(ctx context.Context, id int64) error {
 	return err
 }
 
-func (s *Store) AdvanceDeliveryText(ctx context.Context, id int64) error {
-	_, err := s.db.ExecContext(ctx, "UPDATE jobs SET delivery_text_parts=delivery_text_parts+1,updated_at=? WHERE id=?", time.Now().UTC().Format(time.RFC3339Nano), id)
-	return err
-}
-
-func (s *Store) MarkRichDocumentsDelivered(ctx context.Context, id int64) error {
-	_, err := s.db.ExecContext(ctx, "UPDATE jobs SET delivery_rich_documents_sent=1,updated_at=? WHERE id=?", time.Now().UTC().Format(time.RFC3339Nano), id)
-	return err
-}
-
-func (s *Store) MarkRichReplyDelivered(ctx context.Context, id int64, textParts int) error {
-	_, err := s.db.ExecContext(ctx, "UPDATE jobs SET delivery_text_parts=?,delivery_rich_documents_sent=1,updated_at=? WHERE id=?", textParts, time.Now().UTC().Format(time.RFC3339Nano), id)
+func (s *Store) MarkRichReplyDelivered(ctx context.Context, id int64, parts int, documentsSent bool) error {
+	_, err := s.db.ExecContext(ctx, "UPDATE jobs SET delivery_rich_parts=?,delivery_rich_documents_sent=?,updated_at=? WHERE id=?", parts, documentsSent, time.Now().UTC().Format(time.RFC3339Nano), id)
 	return err
 }
 
@@ -298,7 +299,7 @@ func (s *Store) CompleteJob(ctx context.Context, id int64, answer string, files 
 	if !json.Valid(usage) {
 		return fmt.Errorf("invalid usage JSON")
 	}
-	if _, err := tx.ExecContext(ctx, "UPDATE jobs SET status=?,error=?,answer=?,files=?,usage=?,delivered=0,delivery_text_parts=0,delivery_rich_documents_sent=0,delivery_files_sent=0,updated_at=? WHERE id=?", status, failure, answer, string(filesJSON), string(usage), time.Now().UTC().Format(time.RFC3339Nano), id); err != nil {
+	if _, err := tx.ExecContext(ctx, "UPDATE jobs SET status=?,error=?,answer=?,files=?,usage=?,delivered=0,delivery_text_parts=0,delivery_rich_parts=0,delivery_rich_documents_sent=0,delivery_files_sent=0,updated_at=? WHERE id=?", status, failure, answer, string(filesJSON), string(usage), time.Now().UTC().Format(time.RFC3339Nano), id); err != nil {
 		return err
 	}
 	return tx.Commit()
