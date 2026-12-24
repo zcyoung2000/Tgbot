@@ -31,11 +31,15 @@ func TestTurnFallsBackToFreshSessionWhenResumeIsRejected(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	var checkpoint json.RawMessage
 	result, err := New("").Turn(context.Background(), provider.TurnInput{
 		Prompt:  "continue",
 		History: "Earlier user and assistant turns",
 		CWD:     t.TempDir(),
 		Cursor:  json.RawMessage(`"expired-session"`),
+		OnCursor: func(cursor json.RawMessage) {
+			checkpoint = cursor
+		},
 	}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -45,6 +49,9 @@ func TestTurnFallsBackToFreshSessionWhenResumeIsRejected(t *testing.T) {
 	}
 	if string(result.Cursor) != `"fresh-session"` {
 		t.Fatalf("cursor = %s", result.Cursor)
+	}
+	if string(checkpoint) != `"fresh-session"` {
+		t.Fatalf("checkpoint cursor = %s", checkpoint)
 	}
 	if result.Usage == nil || result.Usage.InputTokens != 31 || result.Usage.OutputTokens != 7 {
 		t.Fatalf("usage = %+v", result.Usage)

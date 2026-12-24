@@ -212,6 +212,8 @@ func (p *StreamCLI) run(ctx context.Context, in provider.TurnInput, session stri
 		nested := event.ParentToolUseID != ""
 		if event.SessionID != "" && !nested {
 			session = event.SessionID
+			cursor, _ := json.Marshal(session)
+			in.CheckpointCursor(cursor)
 		}
 		if !nested && p.TurnUsageKey != "" && (event.Subtype == "usage_update" || event.Type == "result") {
 			if snapshot := turnUsageSnapshot(event.Meta[p.TurnUsageKey]); snapshot != nil {

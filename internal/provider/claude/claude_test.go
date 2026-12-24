@@ -2,6 +2,7 @@ package claude
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -24,7 +25,8 @@ func TestTurnParsesStreamJSONAndUsage(t *testing.T) {
 	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	var events []provider.Event
-	result, err := New().Turn(context.Background(), provider.TurnInput{Prompt: "hi", Model: "sonnet", System: "be concise", CWD: t.TempDir()}, func(event provider.Event) {
+	var checkpoint json.RawMessage
+	result, err := New().Turn(context.Background(), provider.TurnInput{Prompt: "hi", Model: "sonnet", System: "be concise", CWD: t.TempDir(), OnCursor: func(cursor json.RawMessage) { checkpoint = cursor }}, func(event provider.Event) {
 		events = append(events, event)
 	})
 	if err != nil {
@@ -32,6 +34,9 @@ func TestTurnParsesStreamJSONAndUsage(t *testing.T) {
 	}
 	if result.Text != "final answer" || string(result.Cursor) != "\"session-123\"" {
 		t.Fatalf("result = %+v", result)
+	}
+	if string(checkpoint) != `"session-123"` {
+		t.Fatalf("checkpoint cursor = %s", checkpoint)
 	}
 	if result.Usage == nil || result.Usage.InputTokens != 120 || result.Usage.CachedInputTokens != 30 || result.Usage.CacheWriteTokens != 20 || result.Usage.OutputTokens != 12 || result.Usage.Cost != 0.125 {
 		t.Fatalf("usage = %+v", result.Usage)

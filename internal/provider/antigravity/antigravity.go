@@ -280,6 +280,8 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 		session = created.SessionId
 		configOptions = created.ConfigOptions
 	}
+	cursor, _ := json.Marshal(session)
+	in.CheckpointCursor(cursor)
 	if in.Model != "" {
 		if err := setModel(ctx, connection, session, configOptions, in.Model); err != nil {
 			return provider.TurnResult{}, stopAndWait(cmd, err)
@@ -298,7 +300,6 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 	if err != nil {
 		return provider.TurnResult{}, stopAndWait(cmd, fmt.Errorf("Antigravity prompt: %w", err))
 	}
-	cursor, _ := json.Marshal(session)
 	_ = stdin.Close()
 	waitErr := cmd.Wait()
 	if ctx.Err() != nil {

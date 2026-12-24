@@ -223,6 +223,60 @@ func TestRunningJobsBecomeInterruptedAndQueuedJobsSurvive(t *testing.T) {
 	}
 }
 
+func TestRecoverInterruptedJobsRequireCheckpointAndRespectAttemptLimit(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	resumable, _, err := s.Enqueue(ctx, 101, 10, 1, "resume me")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if started, err := s.StartJobWithRecovery(ctx, resumable.ID, "codebuddy", "deepseek-v4.1-flash", "", json.RawMessage(`"session-1"`)); err != nil || !started {
+		t.Fatalf("start resumable job = %v, %v", started, err)
+	}
+	if err := s.SetProgressMessage(ctx, resumable.ID, 44); err != nil {
+		t.Fatal(err)
+	}
+	withoutCursor, _, err := s.Enqueue(ctx, 102, 10, 2, "do not replay blindly")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if started, err := s.StartJobWithRecovery(ctx, withoutCursor.ID, "codex", "", "", nil); err != nil || !started {
+		t.Fatalf("start no-cursor job = %v, %v", started, err)
+	}
+	limited, _, err := s.Enqueue(ctx, 103, 10, 3, "stop retrying")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if started, err := s.StartJobWithRecovery(ctx, limited.ID, "pi", "", "", json.RawMessage(`"sessions/pi.jsonl"`)); err != nil || !started {
+		t.Fatalf("start limited job = %v, %v", started, err)
+	}
+	if _, err := s.db.ExecContext(ctx, "UPDATE jobs SET recovery_count=? WHERE id=?", MaxAutomaticRecoveries, limited.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	recovered, skipped, err := s.RecoverInterrupted(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recovered) != 1 || recovered[0].ID != resumable.ID || recovered[0].RecoveryCount != 1 || recovered[0].ProgressMessageID != 44 || recovered[0].RecoveryProvider != "codebuddy" {
+		t.Fatalf("recovered jobs = %+v", recovered)
+	}
+	if len(skipped) != 2 {
+		t.Fatalf("skipped jobs = %+v", skipped)
+	}
+	queued, err := s.QueuedJobs(ctx)
+	if err != nil || len(queued) != 1 || queued[0].ID != resumable.ID || string(queued[0].RecoveryCursor) != `"session-1"` {
+		t.Fatalf("recovery queue = %+v, %v", queued, err)
+	}
+	if started, err := s.StartJob(ctx, resumable.ID); err != nil || !started {
+		t.Fatalf("recovered job was not runnable from queue: %v, %v", started, err)
+	}
+}
+
 func TestCompletedReplyRemainsInOutboxUntilDelivered(t *testing.T) {
 	s, err := Open(t.TempDir())
 	if err != nil {

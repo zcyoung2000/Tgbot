@@ -266,6 +266,8 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 				return provider.TurnResult{}, fmt.Errorf("Pi rejected prompt: %s", lastError)
 			}
 			accepted = true
+			cursor, _ := json.Marshal(p.sessionFile)
+			in.CheckpointCursor(cursor)
 			active.mu.Lock()
 			active.promptAccepted = true
 			active.mu.Unlock()

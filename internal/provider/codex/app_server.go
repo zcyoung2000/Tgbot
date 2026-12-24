@@ -253,6 +253,8 @@ func (p *Provider) appServerTurn(ctx context.Context, in provider.TurnInput, onE
 		}
 		threadID = response.Thread.ID
 	}
+	cursor, _ := json.Marshal(threadID)
+	in.CheckpointCursor(cursor)
 	active := &activeAppTurn{server: server, threadID: threadID}
 	p.mu.Lock()
 	p.activeTurn = active
@@ -276,7 +278,6 @@ func (p *Provider) appServerTurn(ctx context.Context, in provider.TurnInput, onE
 	if onEvent != nil {
 		onEvent(provider.Event{Kind: "turn", Turn: 1})
 	}
-	cursor, _ := json.Marshal(threadID)
 	var answer strings.Builder
 	for {
 		select {

@@ -154,6 +154,7 @@ func (p *Provider) turnExecLegacy(ctx context.Context, in provider.TurnInput, on
 				var id string
 				if json.Unmarshal(values["thread_id"], &id) == nil {
 					cursor, _ = json.Marshal(id)
+					in.CheckpointCursor(cursor)
 				}
 			}
 		}

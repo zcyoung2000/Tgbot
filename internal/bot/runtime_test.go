@@ -77,6 +77,19 @@ func TestRuntimeSteerReservationAndFallbackOutcomes(t *testing.T) {
 	}
 }
 
+func TestRecoveryPromptPreservesOriginalTaskAndChecksExistingSideEffects(t *testing.T) {
+	original := "Create the remaining Bots and migrate their Skills"
+	if got := recoveryPrompt(store.Job{Text: original}); got != original {
+		t.Fatalf("fresh task prompt changed to %q", got)
+	}
+	got := recoveryPrompt(store.Job{Text: original, RecoveryCount: 1})
+	for _, expected := range []string{"service restart", "current provider session", "inspect the current workspace/state", "avoid repeating side effects", original} {
+		if !strings.Contains(got, expected) {
+			t.Errorf("recovery prompt does not contain %q: %s", expected, got)
+		}
+	}
+}
+
 func (p testProvider) Name() string { return "test" }
 func (testProvider) Stop() error    { return nil }
 func (p testProvider) Turn(ctx context.Context, input provider.TurnInput, events provider.EventHandler) (provider.TurnResult, error) {

@@ -35,6 +35,11 @@ type Job struct {
 	DeliveryRichDocumentsSent bool
 	DeliveryFilesSent         int
 	SteerConfirmed            bool
+	RecoveryProvider          string
+	RecoveryModel             string
+	RecoveryAccountID         string
+	RecoveryCursor            json.RawMessage
+	RecoveryCount             int
 	Files                     []string
 	Usage                     json.RawMessage
 }
@@ -109,6 +114,11 @@ func (s *Store) migrate() error {
 		{"delivery_rich_documents_sent", "INTEGER NOT NULL DEFAULT 0"},
 		{"delivery_files_sent", "INTEGER NOT NULL DEFAULT 0"},
 		{"steer_confirmed", "INTEGER NOT NULL DEFAULT 0"},
+		{"recovery_provider", "TEXT NOT NULL DEFAULT ''"},
+		{"recovery_model", "TEXT NOT NULL DEFAULT ''"},
+		{"recovery_account_id", "TEXT NOT NULL DEFAULT ''"},
+		{"recovery_cursor", "TEXT NOT NULL DEFAULT ''"},
+		{"recovery_count", "INTEGER NOT NULL DEFAULT 0"},
 	} {
 		if err := s.ensureColumn("jobs", column.name, column.definition); err != nil {
 			return err
@@ -130,8 +140,8 @@ func (s *Store) migrateSteerStatuses() error {
 		return err
 	}
 	defer tx.Rollback()
-	const columns = "id,update_id,chat_id,message_id,text,answer,files,usage,progress_message_id,delivered,status,error,created_at,updated_at,delivery_text_parts,delivery_rich_parts,delivery_rich_documents_sent,delivery_files_sent,steer_confirmed"
-	if _, err := tx.Exec("CREATE TABLE jobs_steer_migration (id INTEGER PRIMARY KEY AUTOINCREMENT, update_id INTEGER NOT NULL UNIQUE, chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, text TEXT NOT NULL, answer TEXT NOT NULL DEFAULT '', files TEXT NOT NULL DEFAULT '[]', usage TEXT NOT NULL DEFAULT 'null', progress_message_id INTEGER NOT NULL DEFAULT 0, delivered INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL CHECK(status IN ('queued','steering','steered','running','completed','failed','cancelled','interrupted')), error TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, delivery_text_parts INTEGER NOT NULL DEFAULT 0, delivery_rich_parts INTEGER NOT NULL DEFAULT 0, delivery_rich_documents_sent INTEGER NOT NULL DEFAULT 0, delivery_files_sent INTEGER NOT NULL DEFAULT 0, steer_confirmed INTEGER NOT NULL DEFAULT 0)"); err != nil {
+	const columns = "id,update_id,chat_id,message_id,text,answer,files,usage,progress_message_id,delivered,status,error,created_at,updated_at,delivery_text_parts,delivery_rich_parts,delivery_rich_documents_sent,delivery_files_sent,steer_confirmed,recovery_provider,recovery_model,recovery_account_id,recovery_cursor,recovery_count"
+	if _, err := tx.Exec("CREATE TABLE jobs_steer_migration (id INTEGER PRIMARY KEY AUTOINCREMENT, update_id INTEGER NOT NULL UNIQUE, chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, text TEXT NOT NULL, answer TEXT NOT NULL DEFAULT '', files TEXT NOT NULL DEFAULT '[]', usage TEXT NOT NULL DEFAULT 'null', progress_message_id INTEGER NOT NULL DEFAULT 0, delivered INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL CHECK(status IN ('queued','steering','steered','running','completed','failed','cancelled','interrupted')), error TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, delivery_text_parts INTEGER NOT NULL DEFAULT 0, delivery_rich_parts INTEGER NOT NULL DEFAULT 0, delivery_rich_documents_sent INTEGER NOT NULL DEFAULT 0, delivery_files_sent INTEGER NOT NULL DEFAULT 0, steer_confirmed INTEGER NOT NULL DEFAULT 0, recovery_provider TEXT NOT NULL DEFAULT '', recovery_model TEXT NOT NULL DEFAULT '', recovery_account_id TEXT NOT NULL DEFAULT '', recovery_cursor TEXT NOT NULL DEFAULT '', recovery_count INTEGER NOT NULL DEFAULT 0)"); err != nil {
 		return fmt.Errorf("create migrated jobs table: %w", err)
 	}
 	if _, err := tx.Exec("INSERT INTO jobs_steer_migration (" + columns + ") SELECT " + columns + " FROM jobs"); err != nil {
@@ -215,7 +225,7 @@ func (s *Store) Enqueue(ctx context.Context, updateID int64, chatID int64, messa
 }
 
 func (s *Store) QueuedJobs(ctx context.Context) ([]Job, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT id,update_id,chat_id,message_id,text,status,answer,files,usage,progress_message_id,delivered,delivery_text_parts,delivery_rich_parts,delivery_rich_documents_sent,delivery_files_sent FROM jobs WHERE status='queued' ORDER BY id")
+	rows, err := s.db.QueryContext(ctx, "SELECT id,update_id,chat_id,message_id,text,status,answer,files,usage,progress_message_id,delivered,delivery_text_parts,delivery_rich_parts,delivery_rich_documents_sent,delivery_files_sent,recovery_provider,recovery_model,recovery_account_id,recovery_cursor,recovery_count FROM jobs WHERE status='queued' ORDER BY id")
 	if err != nil {
 		return nil, err
 	}
@@ -225,10 +235,14 @@ func (s *Store) QueuedJobs(ctx context.Context) ([]Job, error) {
 		var job Job
 		var files string
 		var usage string
-		if err := rows.Scan(&job.ID, &job.UpdateID, &job.ChatID, &job.MessageID, &job.Text, &job.Status, &job.Answer, &files, &usage, &job.ProgressMessageID, &job.Delivered, &job.DeliveryTextParts, &job.DeliveryRichParts, &job.DeliveryRichDocumentsSent, &job.DeliveryFilesSent); err != nil {
+		var cursor string
+		if err := rows.Scan(&job.ID, &job.UpdateID, &job.ChatID, &job.MessageID, &job.Text, &job.Status, &job.Answer, &files, &usage, &job.ProgressMessageID, &job.Delivered, &job.DeliveryTextParts, &job.DeliveryRichParts, &job.DeliveryRichDocumentsSent, &job.DeliveryFilesSent, &job.RecoveryProvider, &job.RecoveryModel, &job.RecoveryAccountID, &cursor, &job.RecoveryCount); err != nil {
 			return nil, err
 		}
 		job.Usage = json.RawMessage(usage)
+		if cursor != "" {
+			job.RecoveryCursor = json.RawMessage(cursor)
+		}
 		if err := json.Unmarshal([]byte(files), &job.Files); err != nil {
 			return nil, err
 		}
@@ -300,12 +314,87 @@ func (s *Store) MarkInterrupted(ctx context.Context) ([]Job, error) {
 }
 
 func (s *Store) StartJob(ctx context.Context, id int64) (bool, error) {
-	result, err := s.db.ExecContext(ctx, "UPDATE jobs SET status='running',error='',updated_at=? WHERE id=? AND status='queued'", time.Now().UTC().Format(time.RFC3339Nano), id)
+	return s.StartJobWithRecovery(ctx, id, "", "", "", nil)
+}
+
+func (s *Store) StartJobWithRecovery(ctx context.Context, id int64, providerName, model, accountID string, cursor json.RawMessage) (bool, error) {
+	result, err := s.db.ExecContext(ctx, "UPDATE jobs SET status='running',error='',recovery_provider=?,recovery_model=?,recovery_account_id=?,recovery_cursor=?,updated_at=? WHERE id=? AND status='queued'", providerName, model, accountID, string(cursor), time.Now().UTC().Format(time.RFC3339Nano), id)
 	if err != nil {
 		return false, err
 	}
 	count, err := result.RowsAffected()
 	return count == 1, err
+}
+
+func (s *Store) CheckpointJobCursor(ctx context.Context, id int64, cursor json.RawMessage) error {
+	if !validRecoveryCursor(cursor) {
+		return fmt.Errorf("invalid provider recovery cursor")
+	}
+	_, err := s.db.ExecContext(ctx, "UPDATE jobs SET recovery_cursor=?,updated_at=? WHERE id=? AND status='running'", string(cursor), time.Now().UTC().Format(time.RFC3339Nano), id)
+	return err
+}
+
+const MaxAutomaticRecoveries = 3
+
+func validRecoveryCursor(cursor json.RawMessage) bool {
+	return len(cursor) > 0 && json.Valid(cursor) && strings.TrimSpace(string(cursor)) != "null"
+}
+
+func (s *Store) RecoverInterrupted(ctx context.Context) (recovered []Job, skipped []Job, err error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, "SELECT id,update_id,chat_id,message_id,text,status,progress_message_id,recovery_provider,recovery_model,recovery_account_id,recovery_cursor,recovery_count FROM jobs WHERE status='running' ORDER BY id")
+	if err != nil {
+		return nil, nil, err
+	}
+	for rows.Next() {
+		var job Job
+		var cursor string
+		if err := rows.Scan(&job.ID, &job.UpdateID, &job.ChatID, &job.MessageID, &job.Text, &job.Status, &job.ProgressMessageID, &job.RecoveryProvider, &job.RecoveryModel, &job.RecoveryAccountID, &cursor, &job.RecoveryCount); err != nil {
+			rows.Close()
+			return nil, nil, err
+		}
+		if cursor != "" {
+			job.RecoveryCursor = json.RawMessage(cursor)
+		}
+		recoverable := job.RecoveryProvider != "" && validRecoveryCursor(job.RecoveryCursor) && job.RecoveryCount < MaxAutomaticRecoveries
+		if recoverable {
+			job.Status = "queued"
+			job.RecoveryCount++
+			recovered = append(recovered, job)
+		} else {
+			job.Status = "interrupted"
+			skipped = append(skipped, job)
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return nil, nil, err
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	for _, job := range recovered {
+		if _, err := tx.ExecContext(ctx, "UPDATE jobs SET status='queued',error=?,recovery_count=?,updated_at=? WHERE id=? AND status='running'", fmt.Sprintf("service restart; automatic resume attempt %d of %d", job.RecoveryCount, MaxAutomaticRecoveries), job.RecoveryCount, now, job.ID); err != nil {
+			return nil, nil, err
+		}
+	}
+	for _, job := range skipped {
+		reason := "process stopped during turn; no resumable provider session was checkpointed"
+		if job.RecoveryCount >= MaxAutomaticRecoveries {
+			reason = fmt.Sprintf("automatic resume limit reached after %d attempts", MaxAutomaticRecoveries)
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE jobs SET status='interrupted',error=?,updated_at=? WHERE id=? AND status='running'", reason, now, job.ID); err != nil {
+			return nil, nil, err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE jobs SET status='steered',error='steer delivery was uncertain after restart; not replayed to prevent duplicate execution',steer_confirmed=0,updated_at=? WHERE status='steering'", now); err != nil {
+		return nil, nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, nil, err
+	}
+	return recovered, skipped, nil
 }
 
 func (s *Store) BeginSteer(ctx context.Context, id int64) (bool, error) {

@@ -351,7 +351,7 @@ func verifyWorkspaceAccess(workspace string) error {
 
 func (r *Runtime) Run(ctx context.Context) {
 	defer r.Close()
-	interrupted, err := r.store.MarkInterrupted(ctx)
+	_, interrupted, err := r.store.RecoverInterrupted(ctx)
 	if err != nil {
 		slog.Error("recover interrupted turns", "bot", r.config.ID, "error", err)
 	}
@@ -359,7 +359,11 @@ func (r *Runtime) Run(ctx context.Context) {
 		if job.ProgressMessageID > 0 {
 			_, _ = r.telegram.DeleteMessage(ctx, &tg.DeleteMessageParams{ChatID: job.ChatID, MessageID: job.ProgressMessageID})
 		}
-		_, sendErr := r.sendRichMessage(ctx, job.ChatID, plainRichMessage("The previous task was interrupted by a service restart. It was not replayed. Send a new message if you want to retry it."), nil)
+		message := "The previous task was interrupted by a service restart and could not be resumed safely. Send a new message if you want to retry it."
+		if job.RecoveryCount >= store.MaxAutomaticRecoveries {
+			message = "The previous task was interrupted repeatedly and reached the automatic resume limit. Send a new message if you want to retry it."
+		}
+		_, sendErr := r.sendRichMessage(ctx, job.ChatID, plainRichMessage(message), nil)
 		if sendErr != nil {
 			slog.Warn("notify interrupted turn", "bot", r.config.ID, "job", job.ID, "error", r.redact(sendErr.Error()))
 		}
@@ -616,8 +620,33 @@ func (r *Runtime) processQueue(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
+			if job.RecoveryCount > 0 {
+				delay := time.Duration(1<<job.RecoveryCount) * time.Second
+				timer := time.NewTimer(delay)
+				select {
+				case <-timer.C:
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				}
+			}
+			selected, model := r.selection(ctx)
+			agyAccountID := ""
+			if job.RecoveryCount > 0 {
+				selected, model, agyAccountID = job.RecoveryProvider, job.RecoveryModel, job.RecoveryAccountID
+			} else if selected == "antigravity" {
+				agyAccountID = selectedAntigravityAccount(ctx, r.store)
+			}
+			var recoveryCursor json.RawMessage
+			if job.RecoveryCount > 0 {
+				recoveryCursor = job.RecoveryCursor
+			} else if found, stateErr := r.store.GetState(ctx, providerCursorKey(selected, agyAccountID), &recoveryCursor); stateErr != nil {
+				slog.Warn("read provider cursor before turn", "bot", r.config.ID, "provider", selected, "error", stateErr)
+			} else if !found {
+				recoveryCursor = nil
+			}
 			r.laneMu.Lock()
-			started, err := r.store.StartJob(ctx, job.ID)
+			started, err := r.store.StartJobWithRecovery(ctx, job.ID, selected, model, agyAccountID, recoveryCursor)
 			if err != nil {
 				r.laneMu.Unlock()
 				slog.Error("mark turn running", "bot", r.config.ID, "job", job.ID, "error", err)
@@ -632,11 +661,7 @@ func (r *Runtime) processQueue(ctx context.Context) {
 			r.activeJob, r.activeStop, r.activeDone = job.ID, turnCancel, make(chan struct{})
 			r.activeMu.Unlock()
 			r.laneMu.Unlock()
-			selected, model := r.selection(ctx)
-			agyAccountID := ""
-			if selected == "antigravity" {
-				agyAccountID = selectedAntigravityAccount(ctx, r.store)
-			}
+			job.RecoveryProvider, job.RecoveryModel, job.RecoveryAccountID, job.RecoveryCursor = selected, model, agyAccountID, recoveryCursor
 			slog.Info("turn started", "bot", r.config.ID, "job", job.ID, "update", job.UpdateID, "provider", selected)
 			if err := r.ensureProvider(selected, agyAccountID); err != nil {
 				safeError := r.redact(err.Error())
@@ -655,17 +680,32 @@ func (r *Runtime) processQueue(ctx context.Context) {
 			}
 			r.activeMu.Unlock()
 			progressState := &turnProgress{startedAt: time.Now()}
-			progress, progressErr := r.sendRichMessage(ctx, job.ChatID, plainRichMessage(r.progressText(progressState.message(0))), nil)
+			progressMessage := plainRichMessage(r.progressText(progressState.message(0)))
+			progressMessageID := job.ProgressMessageID
+			var progressErr error
+			if job.RecoveryCount > 0 && progressMessageID > 0 {
+				_, progressErr = r.telegram.EditMessageText(ctx, &tg.EditMessageTextParams{ChatID: job.ChatID, MessageID: progressMessageID, RichMessage: &progressMessage})
+			}
+			if progressMessageID == 0 || progressErr != nil {
+				progress, sendErr := r.sendRichMessage(ctx, job.ChatID, progressMessage, nil)
+				progressErr = sendErr
+				if sendErr == nil {
+					progressMessageID = progress.ID
+					if job.RecoveryCount > 0 && job.ProgressMessageID > 0 {
+						_, _ = r.telegram.DeleteMessage(ctx, &tg.DeleteMessageParams{ChatID: job.ChatID, MessageID: job.ProgressMessageID})
+					}
+				}
+			}
 			var stopProgress chan struct{}
 			var progressStopped chan struct{}
 			if progressErr == nil {
-				job.ProgressMessageID = progress.ID
-				if err := r.store.SetProgressMessage(ctx, job.ID, progress.ID); err != nil {
+				job.ProgressMessageID = progressMessageID
+				if err := r.store.SetProgressMessage(ctx, job.ID, progressMessageID); err != nil {
 					slog.Warn("persist progress message id", "bot", r.config.ID, "job", job.ID, "error", err)
 				}
 				stopProgress = make(chan struct{})
 				progressStopped = make(chan struct{})
-				go r.refreshProgress(turnCtx, job.ChatID, progress.ID, progressState, stopProgress, progressStopped)
+				go r.refreshProgress(turnCtx, job.ChatID, progressMessageID, progressState, stopProgress, progressStopped)
 			} else {
 				slog.Warn("send progress message", "bot", r.config.ID, "job", job.ID, "error", r.redact(progressErr.Error()))
 			}
@@ -722,9 +762,13 @@ func (r *Runtime) handleMessage(ctx context.Context, item store.Job, selected, m
 	boundedMemory := truncateText(string(memory), 6000)
 	boundedHistory := truncateText(contextText.String(), 18000)
 	var cursor json.RawMessage
-	_, err = r.store.GetState(ctx, providerCursorKey(selected, agyAccountID), &cursor)
-	if err != nil {
-		return "", nil, nil, fmt.Errorf("read provider cursor: %w", err)
+	if item.RecoveryCount > 0 {
+		cursor = item.RecoveryCursor
+	} else {
+		_, err = r.store.GetState(ctx, providerCursorKey(selected, agyAccountID), &cursor)
+		if err != nil {
+			return "", nil, nil, fmt.Errorf("read provider cursor: %w", err)
+		}
 	}
 	r.providerMu.Lock()
 	activeProvider := r.provider
@@ -803,7 +847,14 @@ func (r *Runtime) handleMessage(ctx context.Context, item store.Job, selected, m
 		}
 	}
 	system += "\n\nWhen referring to a local file in your reply, use a Markdown link with the file path as its destination, such as [report.pdf](reports/report.pdf). Relative paths are resolved inside the configured workspace. Absolute local paths are allowed for files elsewhere on this machine. Wrap destinations containing spaces in angle brackets. Tgbot replaces valid local-file links with their labels and attaches the files as Telegram rich-message document blocks after the reply. Only link files that you verified are readable and present. Do not show raw local paths or put linked file paths in code spans. Use tgbot-send only when the owner asks you to send a file as a separate Telegram attachment."
-	result, runErr := activeProvider.Turn(ctx, provider.TurnInput{Prompt: item.Text, System: system, History: boundedHistory, Model: model, CWD: r.config.Workspace, Cursor: cursor, ToolPath: filepath.Dir(r.toolPath), SendSocket: socket, SkillSocket: skillSocket, ManagerSocket: managerSocket, MCPServers: mcpServers, AgentDir: agentDir}, func(event provider.Event) {
+	prompt := recoveryPrompt(item)
+	result, runErr := activeProvider.Turn(ctx, provider.TurnInput{Prompt: prompt, System: system, History: boundedHistory, Model: model, CWD: r.config.Workspace, Cursor: cursor, ToolPath: filepath.Dir(r.toolPath), SendSocket: socket, SkillSocket: skillSocket, ManagerSocket: managerSocket, MCPServers: mcpServers, AgentDir: agentDir, OnCursor: func(cursor json.RawMessage) {
+		checkpointCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if err := r.store.CheckpointJobCursor(checkpointCtx, item.ID, cursor); err != nil {
+			slog.Warn("checkpoint provider recovery cursor", "bot", r.config.ID, "job", item.ID, "provider", selected, "error", err)
+		}
+	}}, func(event provider.Event) {
 		if event.Kind == "tool" {
 			slog.Info("provider activity", "bot", r.config.ID, "job", item.ID, "tool", event.Tool)
 		}
@@ -829,6 +880,13 @@ func (r *Runtime) handleMessage(ctx context.Context, item store.Job, selected, m
 		return "", result.Cursor, result.Usage, errors.New("provider returned an empty reply")
 	}
 	return result.Text, result.Cursor, result.Usage, nil
+}
+
+func recoveryPrompt(job store.Job) string {
+	if job.RecoveryCount == 0 {
+		return job.Text
+	}
+	return fmt.Sprintf("This task was interrupted by a Tgbot service restart. Resume the existing task from the current provider session and inspect the current workspace/state before taking action. Preserve and verify completed work, avoid repeating side effects such as creating resources or copying files that already exist, and continue only the unfinished steps. If the prior action's outcome is uncertain, inspect its result before retrying.\n\nOriginal request:\n%s", job.Text)
 }
 
 func (r *Runtime) skillPrompt(providerName string) (string, error) {

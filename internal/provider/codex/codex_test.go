@@ -28,7 +28,8 @@ func TestTurnReadsFinalAssistantEvent(t *testing.T) {
 	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	var turnCount int
-	answer, err := New().Turn(context.Background(), provider.TurnInput{Prompt: "hi", CWD: t.TempDir()}, func(event provider.Event) {
+	var checkpoint json.RawMessage
+	answer, err := New().Turn(context.Background(), provider.TurnInput{Prompt: "hi", CWD: t.TempDir(), OnCursor: func(cursor json.RawMessage) { checkpoint = cursor }}, func(event provider.Event) {
 		if event.Kind == "turn" {
 			turnCount = event.Turn
 		}
@@ -44,6 +45,9 @@ func TestTurnReadsFinalAssistantEvent(t *testing.T) {
 	}
 	if string(answer.Cursor) != `"thread-123"` {
 		t.Fatalf("cursor = %s", answer.Cursor)
+	}
+	if string(checkpoint) != `"thread-123"` {
+		t.Fatalf("checkpoint cursor = %s", checkpoint)
 	}
 	if turnCount != 2 {
 		t.Fatalf("turn count = %d", turnCount)

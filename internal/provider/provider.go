@@ -32,6 +32,14 @@ type TurnInput struct {
 	ManagerSocket string
 	MCPServers    []MCPServer
 	AgentDir      string
+	OnCursor      func(json.RawMessage)
+}
+
+func (in TurnInput) CheckpointCursor(cursor json.RawMessage) {
+	if in.OnCursor == nil || len(cursor) == 0 || !json.Valid(cursor) {
+		return
+	}
+	in.OnCursor(append(json.RawMessage(nil), cursor...))
 }
 
 type MCPServer struct {

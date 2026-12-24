@@ -2,6 +2,7 @@ package pi
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,7 +26,8 @@ func TestTurnConsumesRPCTextAndPersistsSessionPath(t *testing.T) {
 	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	dataDir := t.TempDir()
-	result, err := New(dataDir).Turn(context.Background(), provider.TurnInput{Prompt: "hi", CWD: t.TempDir()}, nil)
+	var checkpoint json.RawMessage
+	result, err := New(dataDir).Turn(context.Background(), provider.TurnInput{Prompt: "hi", CWD: t.TempDir(), OnCursor: func(cursor json.RawMessage) { checkpoint = cursor }}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,6 +37,9 @@ func TestTurnConsumesRPCTextAndPersistsSessionPath(t *testing.T) {
 	expectedCursor := "\"" + filepath.Join(dataDir, "sessions", "pi.jsonl") + "\""
 	if string(result.Cursor) != expectedCursor {
 		t.Fatalf("cursor = %s", result.Cursor)
+	}
+	if string(checkpoint) != expectedCursor {
+		t.Fatalf("checkpoint cursor = %s", checkpoint)
 	}
 	if result.Usage == nil || result.Usage.InputTokens != 40 || result.Usage.OutputTokens != 8 || result.Usage.CachedInputTokens != 10 || result.Usage.CacheWriteTokens != 3 || result.Usage.Cost < 0.024 {
 		t.Fatalf("usage = %+v", result.Usage)
