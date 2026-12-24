@@ -95,7 +95,7 @@ The control socket uses mode 0600. It is stored under dataDir when the path fits
 
 Run tgbot mcp-server --config /path/to/bots.json as the operating-system account that owns the encrypted Tgbot Telegram login. The command starts an independent stdio MCP server. It calls Telegram's user API directly and does not connect to the running Tgbot service or its Unix control socket.
 
-The MCP server exposes list_bots, send_message, and wait_for_replies. list_bots reads the Bots managed by the logged-in Telegram account. send_message accepts a Bot ID or username and sends a text message directly to that Bot. It waits up to 30 seconds by default, accepts wait_seconds from 1 to 600, and accepts 0 to return immediately with the sent message ID. When no reply arrives before the wait expires, call wait_for_replies with that sent_message_id.
+The MCP server exposes list_bots, send_message, and get_chat_history. list_bots reads the Bots managed by the logged-in Telegram account. send_message accepts a Bot ID or username, sends a text message directly to that Bot, and returns immediately with the sent_message_id. get_chat_history reads incoming and outgoing messages from the selected Bot chat. It returns the newest 20 messages by default, accepts a limit from 1 to 100, and supports paging toward older messages with before_message_id set to the previous page's next_before_message_id.
 
 Configure an MCP client to launch the command. Set HOME and, when used by the Tgbot profile, XDG_CONFIG_HOME and TGBOT_PROFILE_DIR to the same values used by the account holding the Tgbot credentials. This lets the MCP process open the same encrypted account session and master key.
 
@@ -115,7 +115,7 @@ Configure an MCP client to launch the command. Set HOME and, when used by the Tg
       }
     }
 
-The Telegram user account must have a prior conversation with each Bot before it can send that Bot a message. Telegram does not permit a user account to start a Bot conversation through the API.
+The Telegram user account must have a prior conversation with each Bot before it can send that Bot a message. Telegram does not permit a user account to start a Bot conversation through the API. Bot replies appear in get_chat_history after the Bot sends them.
 
 Add and sign in to independent Antigravity accounts with the agy CLI installed for the service account:
 

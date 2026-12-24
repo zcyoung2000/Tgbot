@@ -9,7 +9,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"github.com/gotd/td/tg"
@@ -17,9 +16,9 @@ import (
 )
 
 const (
-	defaultWaitSeconds = 30
-	maxWaitSeconds     = 600
-	maxMessageRunes    = 4096
+	defaultHistoryLimit = 20
+	maxHistoryLimit     = 100
+	maxMessageRunes     = 4096
 )
 
 // TelegramAPI is the subset of Telegram's MTProto client used by this MCP
@@ -48,24 +47,22 @@ type Bot struct {
 	Name     string `json:"name"`
 }
 
-type Reply struct {
+type ChatMessage struct {
 	MessageID int    `json:"message_id"`
 	Text      string `json:"text"`
 	Date      int    `json:"date"`
+	Direction string `json:"direction"`
 }
 
 type SendResult struct {
-	Bot           Bot     `json:"bot"`
-	SentMessageID int     `json:"sent_message_id"`
-	Replies       []Reply `json:"replies,omitempty"`
-	TimedOut      bool    `json:"timed_out"`
+	Bot           Bot `json:"bot"`
+	SentMessageID int `json:"sent_message_id"`
 }
 
-type WaitResult struct {
-	Bot            Bot     `json:"bot"`
-	AfterMessageID int     `json:"after_message_id"`
-	Replies        []Reply `json:"replies,omitempty"`
-	TimedOut       bool    `json:"timed_out"`
+type ChatHistory struct {
+	Bot          Bot           `json:"bot"`
+	Messages     []ChatMessage `json:"messages"`
+	NextBeforeID int           `json:"next_before_message_id,omitempty"`
 }
 
 func (s *Service) ListBots(ctx context.Context) ([]Bot, error) {
@@ -123,40 +120,39 @@ func (s *Service) SendMessage(ctx context.Context, identifier, text string) (Sen
 	return SendResult{Bot: botInfo(bot), SentMessageID: sentID}, nil
 }
 
-func (s *Service) SendMessageAndWait(ctx context.Context, identifier, text string, waitSeconds int) (SendResult, error) {
-	wait, err := normalizeWaitSeconds(waitSeconds)
-	if err != nil {
-		return SendResult{}, err
+func (s *Service) GetChatHistory(ctx context.Context, identifier string, limit, beforeID int) (ChatHistory, error) {
+	if limit == 0 {
+		limit = defaultHistoryLimit
 	}
-	result, err := s.SendMessage(ctx, identifier, text)
-	if err != nil || wait == 0 {
-		return result, err
+	if limit < 1 || limit > maxHistoryLimit {
+		return ChatHistory{}, fmt.Errorf("limit must be between 1 and %d", maxHistoryLimit)
 	}
-	waitResult, err := s.WaitForReplies(ctx, identifier, result.SentMessageID, wait)
-	if err != nil {
-		return SendResult{}, err
-	}
-	result.Replies, result.TimedOut = waitResult.Replies, waitResult.TimedOut
-	return result, nil
-}
-
-func (s *Service) WaitForReplies(ctx context.Context, identifier string, afterID, waitSeconds int) (WaitResult, error) {
-	if afterID <= 0 {
-		return WaitResult{}, errors.New("after_message_id must be positive")
-	}
-	wait, err := normalizeWaitSeconds(waitSeconds)
-	if err != nil {
-		return WaitResult{}, err
+	if beforeID < 0 {
+		return ChatHistory{}, errors.New("before_message_id must not be negative")
 	}
 	bot, err := s.findBot(ctx, identifier)
 	if err != nil {
-		return WaitResult{}, err
+		return ChatHistory{}, err
 	}
-	replies, err, found := s.pollReplies(ctx, bot, afterID, wait)
+	messages, err := s.history(ctx, bot, limit, beforeID)
 	if err != nil {
-		return WaitResult{}, err
+		return ChatHistory{}, err
 	}
-	return WaitResult{Bot: botInfo(bot), AfterMessageID: afterID, Replies: replies, TimedOut: !found}, nil
+	result := ChatHistory{Bot: botInfo(bot), Messages: make([]ChatMessage, 0, len(messages))}
+	for _, message := range messages {
+		if strings.TrimSpace(message.Message) == "" {
+			continue
+		}
+		direction := "incoming"
+		if message.Out {
+			direction = "outgoing"
+		}
+		result.Messages = append(result.Messages, ChatMessage{MessageID: message.ID, Text: message.Message, Date: message.Date, Direction: direction})
+	}
+	if len(messages) == limit {
+		result.NextBeforeID = messages[len(messages)-1].ID
+	}
+	return result, nil
 }
 
 func (s *Service) ownedBots(ctx context.Context) ([]*tg.User, error) {
@@ -191,54 +187,16 @@ func (s *Service) findBot(ctx context.Context, identifier string) (*tg.User, err
 	return nil, fmt.Errorf("Bot %q is not in the Telegram account's managed Bot list", identifier)
 }
 
-func (s *Service) pollReplies(ctx context.Context, bot *tg.User, afterID, waitSeconds int) ([]Reply, error, bool) {
-	deadline := time.NewTimer(time.Duration(waitSeconds) * time.Second)
-	defer deadline.Stop()
-	ticker := time.NewTicker(500 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		replies, err := s.repliesAfter(ctx, bot, afterID)
-		if err != nil {
-			return nil, err, false
-		}
-		if len(replies) > 0 {
-			return replies, nil, true
-		}
-		if waitSeconds == 0 {
-			return nil, nil, false
-		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err(), false
-		case <-deadline.C:
-			return nil, nil, false
-		case <-ticker.C:
-		}
-	}
-}
-
-func (s *Service) repliesAfter(ctx context.Context, bot *tg.User, afterID int) ([]Reply, error) {
-	messages, err := s.history(ctx, bot, afterID)
-	if err != nil {
-		return nil, err
-	}
-	replies := make([]Reply, 0, len(messages))
-	for _, message := range messages {
-		if message.ID <= afterID || message.Out || strings.TrimSpace(message.Message) == "" {
-			continue
-		}
-		replies = append(replies, Reply{MessageID: message.ID, Text: message.Message, Date: message.Date})
-	}
-	sort.Slice(replies, func(i, j int) bool { return replies[i].MessageID < replies[j].MessageID })
-	return replies, nil
-}
-
-func (s *Service) history(ctx context.Context, bot *tg.User, afterID int) ([]*tg.Message, error) {
+func (s *Service) history(ctx context.Context, bot *tg.User, limit, beforeID int) ([]*tg.Message, error) {
 	peer := bot.AsInputPeer()
 	if peer == nil || peer.AccessHash == 0 {
 		return nil, fmt.Errorf("Telegram did not provide an access hash for Bot %q", botIdentifier(bot))
 	}
-	result, err := s.api.MessagesGetHistory(ctx, &tg.MessagesGetHistoryRequest{Peer: peer, Limit: 100, MinID: afterID})
+	request := &tg.MessagesGetHistoryRequest{Peer: peer, Limit: limit}
+	if beforeID > 0 {
+		request.MaxID = beforeID
+	}
+	result, err := s.api.MessagesGetHistory(ctx, request)
 	if err != nil {
 		return nil, fmt.Errorf("read Telegram replies from %q: %w", botIdentifier(bot), err)
 	}
@@ -306,28 +264,17 @@ func sentMessageIDFromUpdates(updates []tg.UpdateClass) int {
 	return 0
 }
 
-func normalizeWaitSeconds(value int) (int, error) {
-	if value == 0 {
-		return 0, nil
-	}
-	if value < 0 || value > maxWaitSeconds {
-		return 0, fmt.Errorf("wait_seconds must be between 0 and %d", maxWaitSeconds)
-	}
-	return value, nil
-}
-
 type listBotsInput struct{}
 
 type sendMessageInput struct {
-	BotID       string `json:"bot_id" jsonschema:"Bot ID or username returned by list_bots"`
-	Message     string `json:"message" jsonschema:"Text to send directly to the selected Telegram Bot"`
-	WaitSeconds *int   `json:"wait_seconds,omitempty" jsonschema:"Seconds to wait for a Bot reply, from 0 to 600. The default is 30. Use 0 to send without waiting"`
+	BotID   string `json:"bot_id" jsonschema:"Bot ID or username returned by list_bots"`
+	Message string `json:"message" jsonschema:"Text to send directly to the selected Telegram Bot"`
 }
 
-type waitForRepliesInput struct {
-	BotID          string `json:"bot_id" jsonschema:"Bot ID or username returned by list_bots"`
-	AfterMessageID int    `json:"after_message_id" jsonschema:"The sent_message_id returned by send_message"`
-	WaitSeconds    *int   `json:"wait_seconds,omitempty" jsonschema:"Seconds to wait for replies, from 0 to 600. The default is 30"`
+type chatHistoryInput struct {
+	BotID           string `json:"bot_id" jsonschema:"Bot ID or username returned by list_bots"`
+	Limit           int    `json:"limit,omitempty" jsonschema:"Number of messages to return, from 1 to 100. Defaults to 20"`
+	BeforeMessageID int    `json:"before_message_id,omitempty" jsonschema:"Return messages older than this message ID to retrieve an earlier page"`
 }
 
 func NewServer(service *Service) (*mcp.Server, error) {
@@ -344,24 +291,16 @@ func NewServer(service *Service) (*mcp.Server, error) {
 	})
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "send_message",
-		Description: "Send a text message directly to one of the listed Telegram Bots. Optionally wait for its reply.",
+		Description: "Send a text message directly to one of the listed Telegram Bots and return immediately with the sent message ID.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, input sendMessageInput) (*mcp.CallToolResult, SendResult, error) {
-		wait := defaultWaitSeconds
-		if input.WaitSeconds != nil {
-			wait = *input.WaitSeconds
-		}
-		result, err := service.SendMessageAndWait(ctx, input.BotID, input.Message, wait)
+		result, err := service.SendMessage(ctx, input.BotID, input.Message)
 		return nil, result, err
 	})
 	mcp.AddTool(server, &mcp.Tool{
-		Name:        "wait_for_replies",
-		Description: "Wait for replies from a Telegram Bot after a sent message.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, input waitForRepliesInput) (*mcp.CallToolResult, WaitResult, error) {
-		wait := defaultWaitSeconds
-		if input.WaitSeconds != nil {
-			wait = *input.WaitSeconds
-		}
-		result, err := service.WaitForReplies(ctx, input.BotID, input.AfterMessageID, wait)
+		Name:        "get_chat_history",
+		Description: "Read recent incoming and outgoing text messages from a listed Telegram Bot chat. Use before_message_id with next_before_message_id to retrieve older pages.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, input chatHistoryInput) (*mcp.CallToolResult, ChatHistory, error) {
+		result, err := service.GetChatHistory(ctx, input.BotID, input.Limit, input.BeforeMessageID)
 		return nil, result, err
 	})
 	return server, nil

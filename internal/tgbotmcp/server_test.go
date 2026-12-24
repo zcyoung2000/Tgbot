@@ -2,23 +2,22 @@ package tgbotmcp
 
 import (
 	"context"
-	"errors"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/gotd/td/tg"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 type fakeTelegram struct {
-	mu       sync.Mutex
-	bots     []tg.UserClass
-	history  []tg.MessageClass
-	sentText string
-	sentPeer tg.InputPeerClass
-	listErr  error
-	sendErr  error
+	mu              sync.Mutex
+	bots            []tg.UserClass
+	history         []tg.MessageClass
+	sentText        string
+	sentPeer        tg.InputPeerClass
+	historyRequests []*tg.MessagesGetHistoryRequest
+	listErr         error
+	sendErr         error
 }
 
 func testBot(id int64, username string, accessHash int64) *tg.User {
@@ -36,10 +35,19 @@ func (f *fakeTelegram) BotsGetAdminedBots(context.Context) ([]tg.UserClass, erro
 func (f *fakeTelegram) MessagesGetHistory(_ context.Context, request *tg.MessagesGetHistoryRequest) (tg.MessagesMessagesClass, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if request.MinID != 0 {
-		return &tg.MessagesMessages{Messages: f.history}, nil
+	f.historyRequests = append(f.historyRequests, request)
+	var messages []tg.MessageClass
+	for _, item := range f.history {
+		message, ok := item.(*tg.Message)
+		if !ok || message == nil || (request.MaxID > 0 && message.ID >= request.MaxID) {
+			continue
+		}
+		messages = append(messages, item)
+		if len(messages) == request.Limit {
+			break
+		}
 	}
-	return &tg.MessagesMessages{}, nil
+	return &tg.MessagesMessages{Messages: messages}, nil
 }
 
 func (f *fakeTelegram) MessagesSendMessage(_ context.Context, request *tg.MessagesSendMessageRequest) (tg.UpdatesClass, error) {
@@ -78,26 +86,21 @@ func TestListBotsReturnsOnlyBotsInTelegramAccountList(t *testing.T) {
 	}
 }
 
-func TestSendMessageTargetsListedBotAndWaitsForIncomingReply(t *testing.T) {
+func TestSendMessageTargetsListedBotAndReturnsWithoutPolling(t *testing.T) {
 	api := &fakeTelegram{bots: []tg.UserClass{testBot(30, "helper_bot", 91)}}
-	api.history = []tg.MessageClass{
-		&tg.Message{ID: 20, Out: true, Message: "request"},
-		&tg.Message{ID: 21, Out: false, Message: "first answer", Date: 123},
-		&tg.Message{ID: 22, Out: false, Message: "second answer", Date: 124},
-	}
 	service, err := NewService(api)
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := service.SendMessageAndWait(context.Background(), "@HELPER_BOT", "  do the task  ", 1)
+	result, err := service.SendMessage(context.Background(), "@HELPER_BOT", "  do the task  ")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.Bot.ID != 30 || result.SentMessageID != 20 || result.TimedOut || len(result.Replies) != 2 {
+	if result.Bot.ID != 30 || result.SentMessageID != 20 {
 		t.Fatalf("send result = %#v", result)
 	}
-	if result.Replies[0].MessageID != 21 || result.Replies[0].Text != "first answer" || result.Replies[1].MessageID != 22 {
-		t.Fatalf("replies = %#v", result.Replies)
+	if len(api.historyRequests) != 0 {
+		t.Fatalf("send_message polled chat history: %#v", api.historyRequests)
 	}
 	if api.sentText != "do the task" {
 		t.Fatalf("sent message = %q", api.sentText)
@@ -108,7 +111,7 @@ func TestSendMessageTargetsListedBotAndWaitsForIncomingReply(t *testing.T) {
 	}
 }
 
-func TestSendMessageRejectsUnknownBotAndInvalidWaitBeforeSending(t *testing.T) {
+func TestSendMessageRejectsUnknownBotBeforeSending(t *testing.T) {
 	api := &fakeTelegram{bots: []tg.UserClass{testBot(30, "helper_bot", 91)}}
 	service, err := NewService(api)
 	if err != nil {
@@ -117,34 +120,50 @@ func TestSendMessageRejectsUnknownBotAndInvalidWaitBeforeSending(t *testing.T) {
 	if _, err := service.SendMessage(context.Background(), "not_owned_bot", "hello"); err == nil {
 		t.Fatal("sent a message to a Bot not returned by Telegram's managed list")
 	}
-	if _, err := service.SendMessageAndWait(context.Background(), "helper_bot", "hello", maxWaitSeconds+1); err == nil {
-		t.Fatal("accepted an invalid wait duration")
-	}
 	if api.sentText != "" {
 		t.Fatalf("sent before validating wait duration: %q", api.sentText)
 	}
 }
 
-func TestWaitForRepliesHonorsTimeoutAndCancellation(t *testing.T) {
+func TestGetChatHistoryReturnsBothDirectionsAndSupportsOlderPages(t *testing.T) {
+	api := &fakeTelegram{bots: []tg.UserClass{testBot(30, "helper_bot", 91)}, history: []tg.MessageClass{
+		&tg.Message{ID: 40, Out: true, Message: "latest request", Date: 140},
+		&tg.Message{ID: 39, Message: "latest reply", Date: 139},
+		&tg.Message{ID: 38, Out: true, Message: "older request", Date: 138},
+	}}
+	service, err := NewService(api)
+	if err != nil {
+		t.Fatal(err)
+	}
+	latest, err := service.GetChatHistory(context.Background(), "helper_bot", 2, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(latest.Messages) != 2 || latest.Messages[0].MessageID != 40 || latest.Messages[0].Direction != "outgoing" || latest.Messages[1].Direction != "incoming" || latest.NextBeforeID != 39 {
+		t.Fatalf("latest page = %#v", latest)
+	}
+	older, err := service.GetChatHistory(context.Background(), "helper_bot", 2, latest.NextBeforeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(older.Messages) != 1 || older.Messages[0].MessageID != 38 || older.NextBeforeID != 0 {
+		t.Fatalf("older page = %#v", older)
+	}
+	if api.historyRequests[1].MaxID != 39 || api.historyRequests[0].Limit != 2 {
+		t.Fatalf("history requests = %#v", api.historyRequests)
+	}
+}
+
+func TestGetChatHistoryRejectsInvalidPageArguments(t *testing.T) {
 	api := &fakeTelegram{bots: []tg.UserClass{testBot(30, "helper_bot", 91)}}
 	service, err := NewService(api)
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := service.WaitForReplies(context.Background(), "helper_bot", 20, 0)
-	if err != nil || !result.TimedOut || len(result.Replies) != 0 {
-		t.Fatalf("zero-wait result = %#v, %v", result, err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if _, err := service.WaitForReplies(ctx, "helper_bot", 20, 1); !errors.Is(err, context.Canceled) {
-		t.Fatalf("cancelled wait error = %v", err)
-	}
-	if _, err := service.WaitForReplies(context.Background(), "helper_bot", 0, 1); err == nil {
-		t.Fatal("accepted a zero sent-message ID")
-	}
-	if _, err := service.WaitForReplies(context.Background(), "helper_bot", 20, maxWaitSeconds+1); err == nil {
-		t.Fatal("accepted an excessive wait duration")
+	for _, test := range []struct{ limit, before int }{{limit: -1}, {limit: maxHistoryLimit + 1}, {limit: 1, before: -1}} {
+		if _, err := service.GetChatHistory(context.Background(), "helper_bot", test.limit, test.before); err == nil {
+			t.Errorf("accepted invalid history page %#v", test)
+		}
 	}
 }
 
@@ -181,32 +200,15 @@ func TestMCPServerExposesDirectTelegramTools(t *testing.T) {
 	if err != nil || listed.GetError() != nil {
 		t.Fatalf("list_bots result = %#v, %v", listed, err)
 	}
-	zero := 0
-	sent, err := clientSession.CallTool(context.Background(), &mcp.CallToolParams{Name: "send_message", Arguments: map[string]any{"bot_id": "helper_bot", "message": "hello", "wait_seconds": zero}})
+	sent, err := clientSession.CallTool(context.Background(), &mcp.CallToolParams{Name: "send_message", Arguments: map[string]any{"bot_id": "helper_bot", "message": "hello"}})
 	if err != nil || sent.IsError {
 		t.Fatalf("send_message result = %#v, %v", sent, err)
 	}
 	if api.sentText != "hello" {
 		t.Fatalf("MCP did not send the message through Telegram: %q", api.sentText)
 	}
-	invalidWait, err := clientSession.CallTool(context.Background(), &mcp.CallToolParams{Name: "send_message", Arguments: map[string]any{"bot_id": "helper_bot", "message": "hello", "wait_seconds": 601}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !invalidWait.IsError {
-		t.Fatalf("invalid wait was accepted: %#v", invalidWait)
-	}
-}
-
-func TestPollingReturnsPromptlyAfterReply(t *testing.T) {
-	api := &fakeTelegram{bots: []tg.UserClass{testBot(30, "helper_bot", 91)}, history: []tg.MessageClass{&tg.Message{ID: 21, Message: "reply"}}}
-	service, err := NewService(api)
-	if err != nil {
-		t.Fatal(err)
-	}
-	started := time.Now()
-	result, err := service.WaitForReplies(context.Background(), "helper_bot", 20, 5)
-	if err != nil || result.TimedOut || len(result.Replies) != 1 || time.Since(started) > time.Second {
-		t.Fatalf("reply wait = %#v, %v, elapsed=%v", result, err, time.Since(started))
+	history, err := clientSession.CallTool(context.Background(), &mcp.CallToolParams{Name: "get_chat_history", Arguments: map[string]any{"bot_id": "helper_bot", "limit": 10}})
+	if err != nil || history.IsError {
+		t.Fatalf("get_chat_history failed: %#v, %v", history, err)
 	}
 }
