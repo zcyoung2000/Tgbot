@@ -75,7 +75,10 @@ type chatRateState struct {
 	mu           sync.Mutex
 	nextAllowed  time.Time
 	blockedUntil time.Time
+	finalWaiting atomic.Int64
 }
+
+var errProgressSuperseded = errors.New("progress update superseded by final delivery")
 
 var createTelegramBot = func(token string, options ...tg.Option) (*tg.Bot, error) {
 	return tg.New(token, options...)
@@ -696,13 +699,13 @@ func (r *Runtime) processQueue(ctx context.Context) {
 			progressMessageID := job.ProgressMessageID
 			var progressErr error
 			if job.RecoveryCount > 0 && progressMessageID > 0 {
-				progressErr = r.telegramRequest(ctx, job.ChatID, func(requestCtx context.Context) error {
+				progressErr = r.telegramProgressRequest(ctx, job.ChatID, func(requestCtx context.Context) error {
 					_, editErr := r.telegram.EditMessageText(requestCtx, &tg.EditMessageTextParams{ChatID: job.ChatID, MessageID: progressMessageID, RichMessage: &progressMessage})
 					return editErr
 				})
 			}
 			if progressMessageID == 0 || progressErr != nil {
-				progress, sendErr := r.sendRichMessage(ctx, job.ChatID, progressMessage, nil)
+				progress, sendErr := r.sendProgressMessage(ctx, job.ChatID, progressMessage)
 				progressErr = sendErr
 				if sendErr == nil {
 					progressMessageID = progress.ID
@@ -1353,33 +1356,43 @@ func progressText(elapsed time.Duration, steps int64) string {
 
 func (r *Runtime) refreshProgress(ctx context.Context, chatID int64, messageID int, progress *turnProgress, stop <-chan struct{}, stopped chan<- struct{}) {
 	defer close(stopped)
-	interval := r.progressInterval
-	if interval <= 0 {
-		interval = 10 * time.Second
-	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	interval := progressRefreshInterval(r.progressInterval, 0)
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
 	var blockedUntil time.Time
+	lastMessage := ""
 	for {
 		select {
 		case <-stop:
 			return
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-timer.C:
+			elapsed := time.Since(progress.startedAt)
+			interval = progressRefreshInterval(r.progressInterval, elapsed)
+			timer.Reset(interval)
 			if time.Now().Before(blockedUntil) {
 				continue
 			}
 			editCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			message := plainRichMessage(r.progressText(progress.message(time.Since(progress.startedAt))))
-			err := r.telegramRequest(editCtx, chatID, func(requestCtx context.Context) error {
+			text := r.progressText(progress.message(elapsed))
+			if text == lastMessage || r.rateState(chatID).finalWaiting.Load() > 0 {
+				cancel()
+				continue
+			}
+			message := plainRichMessage(text)
+			err := r.telegramProgressRequest(editCtx, chatID, func(requestCtx context.Context) error {
 				_, editErr := r.telegram.EditMessageText(requestCtx, &tg.EditMessageTextParams{
 					ChatID: chatID, MessageID: messageID, RichMessage: &message,
 				})
 				return editErr
 			})
 			cancel()
-			if err != nil && ctx.Err() == nil {
+			if err == nil {
+				lastMessage = text
+			} else if errors.Is(err, errProgressSuperseded) {
+				continue
+			} else if ctx.Err() == nil {
 				if retryAfter := telegramRetryAfter(err); retryAfter > 0 {
 					blockedUntil = time.Now().Add(retryAfter + time.Second)
 					slog.Warn("Telegram rate-limited progress updates", "bot", r.config.ID, "message", messageID, "retry_after", retryAfter)
@@ -1388,6 +1401,20 @@ func (r *Runtime) refreshProgress(ctx context.Context, chatID int64, messageID i
 				}
 			}
 		}
+	}
+}
+
+func progressRefreshInterval(configured time.Duration, elapsed time.Duration) time.Duration {
+	if configured > 0 {
+		return configured
+	}
+	switch {
+	case elapsed < 2*time.Minute:
+		return 5 * time.Second
+	case elapsed < 10*time.Minute:
+		return 10 * time.Second
+	default:
+		return 20 * time.Second
 	}
 }
 
@@ -1438,9 +1465,23 @@ func telegramRetryAfter(err error) time.Duration {
 }
 
 func (r *Runtime) telegramRequest(ctx context.Context, chatID int64, request func(context.Context) error) error {
+	return r.telegramRequestWithPriority(ctx, chatID, false, request)
+}
+
+func (r *Runtime) telegramProgressRequest(ctx context.Context, chatID int64, request func(context.Context) error) error {
+	return r.telegramRequestWithPriority(ctx, chatID, true, request)
+}
+
+func (r *Runtime) telegramRequestWithPriority(ctx context.Context, chatID int64, progress bool, request func(context.Context) error) error {
 	state := r.rateState(chatID)
+	if progress && state.finalWaiting.Load() > 0 {
+		return errProgressSuperseded
+	}
 	state.mu.Lock()
 	defer state.mu.Unlock()
+	if progress && state.finalWaiting.Load() > 0 {
+		return errProgressSuperseded
+	}
 	interval := r.privateRateInterval
 	if r.config.OwnerID != 0 && chatID != r.config.OwnerID {
 		interval = r.groupRateInterval
@@ -1515,6 +1556,9 @@ func laterTime(first, second time.Time) time.Time {
 }
 
 func (r *Runtime) deliverJobLocked(ctx context.Context, job store.Job) (deliveryErr error) {
+	state := r.rateState(job.ChatID)
+	state.finalWaiting.Add(1)
+	defer state.finalWaiting.Add(-1)
 	defer func() {
 		if deliveryErr == nil {
 			return

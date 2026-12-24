@@ -175,6 +175,35 @@ func TestTelegramRequestEnforcesChatSpacingAnd429Cooldown(t *testing.T) {
 	}
 }
 
+func TestTelegramFinalDeliverySupersedesProgressRequests(t *testing.T) {
+	runtime := &Runtime{config: config.BotConfig{ID: "priority-test"}}
+	state := runtime.rateState(42)
+	state.finalWaiting.Add(1)
+	called := false
+	err := runtime.telegramProgressRequest(context.Background(), 42, func(context.Context) error {
+		called = true
+		return nil
+	})
+	if !errors.Is(err, errProgressSuperseded) || called {
+		t.Fatalf("progress request while final is pending = %v, called=%t", err, called)
+	}
+}
+
+func TestProgressRefreshIntervalStepsUpForLongTurns(t *testing.T) {
+	for _, test := range []struct {
+		elapsed time.Duration
+		want    time.Duration
+	}{
+		{elapsed: 0, want: 5 * time.Second},
+		{elapsed: 2 * time.Minute, want: 10 * time.Second},
+		{elapsed: 10 * time.Minute, want: 20 * time.Second},
+	} {
+		if got := progressRefreshInterval(0, test.elapsed); got != test.want {
+			t.Errorf("progress interval after %s = %s, want %s", test.elapsed, got, test.want)
+		}
+	}
+}
+
 func (p testProvider) Name() string { return "test" }
 func (testProvider) Stop() error    { return nil }
 func (p testProvider) Turn(ctx context.Context, input provider.TurnInput, events provider.EventHandler) (provider.TurnResult, error) {
@@ -2628,5 +2657,57 @@ func TestRefreshProgressEditsTelegramMessageAndStops(t *testing.T) {
 	}
 	if !strings.HasPrefix(message, "Working ") {
 		t.Fatalf("edited progress = %q", message)
+	}
+}
+
+func TestRefreshProgressCoalescesActivitiesAndSkipsUnchangedContent(t *testing.T) {
+	var edits atomic.Int64
+	var latest atomic.Value
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		if filepath.Base(request.URL.Path) != "editMessageText" {
+			http.Error(w, "unexpected method", http.StatusNotFound)
+			return
+		}
+		if err := request.ParseMultipartForm(1 << 20); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		latest.Store(readRichText(t, request))
+		edits.Add(1)
+		writeRichResponse(w, 9, 42)
+	}))
+	defer api.Close()
+	telegram, err := tg.New("test-token", tg.WithSkipGetMe(), tg.WithServerURL(api.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime := &Runtime{telegram: telegram, progressInterval: 20 * time.Millisecond, globalRateInterval: time.Millisecond}
+	progress := &turnProgress{startedAt: time.Now()}
+	progress.observe(provider.Event{Kind: "tool", Tool: "read_file"})
+	progress.observe(provider.Event{Kind: "tool", Tool: "grep"})
+	progress.observe(provider.Event{Kind: "tool", Tool: "write_file"})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stop, done := make(chan struct{}), make(chan struct{})
+	go runtime.refreshProgress(ctx, 42, 9, progress, stop, done)
+	deadline := time.After(time.Second)
+	for edits.Load() == 0 {
+		select {
+		case <-deadline:
+			close(stop)
+			<-done
+			t.Fatal("progress edit did not arrive")
+		default:
+			time.Sleep(time.Millisecond)
+		}
+	}
+	if got := latest.Load().(string); !strings.Contains(got, "Updating files") {
+		t.Fatalf("coalesced progress did not retain latest activity: %q", got)
+	}
+	time.Sleep(30 * time.Millisecond)
+	close(stop)
+	<-done
+	if got := edits.Load(); got != 1 {
+		t.Fatalf("unchanged coalesced progress sent %d edits, want 1", got)
 	}
 }

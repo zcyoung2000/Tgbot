@@ -17,6 +17,14 @@ import (
 )
 
 func (r *Runtime) sendRichMessage(ctx context.Context, chatID int64, message models.InputRichMessage, markup models.ReplyMarkup, documents ...linkedWorkspaceFile) (*models.Message, error) {
+	return r.sendRichMessageWithPriority(ctx, chatID, false, message, markup, documents...)
+}
+
+func (r *Runtime) sendProgressMessage(ctx context.Context, chatID int64, message models.InputRichMessage) (*models.Message, error) {
+	return r.sendRichMessageWithPriority(ctx, chatID, true, message, nil)
+}
+
+func (r *Runtime) sendRichMessageWithPriority(ctx context.Context, chatID int64, progress bool, message models.InputRichMessage, markup models.ReplyMarkup, documents ...linkedWorkspaceFile) (*models.Message, error) {
 	usedNames := make(map[string]struct{}, len(documents))
 	for _, document := range documents {
 		file, err := os.Open(document.Path)
@@ -49,7 +57,11 @@ func (r *Runtime) sendRichMessage(ctx context.Context, chatID int64, message mod
 		}
 	}
 	var sent *models.Message
-	err := r.telegramRequest(ctx, chatID, func(requestCtx context.Context) error {
+	request := r.telegramRequest
+	if progress {
+		request = r.telegramProgressRequest
+	}
+	err := request(ctx, chatID, func(requestCtx context.Context) error {
 		var sendErr error
 		sent, sendErr = r.telegram.SendRichMessage(requestCtx, &tg.SendRichMessageParams{
 			ChatID:      chatID,
