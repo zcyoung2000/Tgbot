@@ -11,13 +11,25 @@ import (
 var nativeSkillDirectories = []string{".agents/skills", ".claude/skills", ".codebuddy/skills"}
 
 func (s *Store) SyncWorkspaceLinks(workspace string) error {
-	documents, err := s.List()
+	return NewLibrary(nil, s).SyncWorkspaceLinks(workspace)
+}
+
+// SyncWorkspaceLinks publishes the merged library into each supported
+// Provider-native project Skill directory. Bot Skills override Global Skills.
+func (l *Library) SyncWorkspaceLinks(workspace string) error {
+	documents, err := l.List()
 	if err != nil {
 		return err
 	}
 	desired := make(map[string]string, len(documents))
 	for _, document := range documents {
-		desired[document.Name] = filepath.Join(s.root, document.Name)
+		source := l.Global
+		if document.Source == "bot" {
+			source = l.Local
+		}
+		if source != nil {
+			desired[document.Name] = filepath.Join(source.root, document.Name)
+		}
 	}
 	var failures []error
 	for _, relative := range nativeSkillDirectories {
@@ -29,7 +41,7 @@ func (s *Store) SyncWorkspaceLinks(workspace string) error {
 		if directory == "" {
 			continue
 		}
-		if err := s.syncNativeDirectory(directory, desired); err != nil {
+		if err := syncNativeDirectory(directory, desired, l.Global, l.Local); err != nil {
 			failures = append(failures, err)
 		}
 	}
@@ -74,7 +86,7 @@ func ensureNativeDirectory(workspace, relative string, create bool) (string, err
 	return directory, nil
 }
 
-func (s *Store) syncNativeDirectory(directory string, desired map[string]string) error {
+func syncNativeDirectory(directory string, desired map[string]string, stores ...*Store) error {
 	entries, err := os.ReadDir(directory)
 	if err != nil {
 		return fmt.Errorf("read native skill directory %s: %w", directory, err)
@@ -93,9 +105,8 @@ func (s *Store) syncNativeDirectory(directory string, desired map[string]string)
 		if err != nil {
 			continue
 		}
-		ownedTarget := filepath.Join(s.root, name)
-		if target == ownedTarget {
-			if _, exists := desired[name]; !exists {
+		if isManagedSkillTarget(name, target, stores) {
+			if wanted, exists := desired[name]; !exists || wanted != target {
 				if err := os.Remove(link); err != nil {
 					return fmt.Errorf("remove stale native Skill link %s: %w", link, err)
 				}
@@ -111,8 +122,16 @@ func (s *Store) syncNativeDirectory(directory string, desired map[string]string)
 				if readErr == nil && current == target {
 					continue
 				}
+				if readErr == nil && isManagedSkillTarget(name, current, stores) {
+					if err := os.Remove(link); err != nil {
+						return fmt.Errorf("replace native Skill link %s: %w", link, err)
+					}
+				} else {
+					continue
+				}
+			} else {
+				continue
 			}
-			continue
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("inspect native Skill link %s: %w", link, err)
 		}
@@ -121,6 +140,15 @@ func (s *Store) syncNativeDirectory(directory string, desired map[string]string)
 		}
 	}
 	return nil
+}
+
+func isManagedSkillTarget(name, target string, stores []*Store) bool {
+	for _, store := range stores {
+		if store != nil && target == filepath.Join(store.root, name) {
+			return true
+		}
+	}
+	return false
 }
 
 func resolvedLinkTarget(directory, link string) (string, error) {

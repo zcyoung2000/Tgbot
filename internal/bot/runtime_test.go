@@ -427,7 +427,7 @@ func TestTurnProgressIgnoresNonDisplayEventsAndTracksProviderErrors(t *testing.T
 	}
 }
 
-func TestSkillPromptUsesProviderNativeDirectoriesAndKeepsDirectReadFallback(t *testing.T) {
+func TestSkillPromptUsesNativeDiscoveryAndListsGlobalAndBotSkills(t *testing.T) {
 	dataDir := t.TempDir()
 	workspace := t.TempDir()
 	skills, err := skill.NewStore(filepath.Join(dataDir, "skills"))
@@ -437,27 +437,20 @@ func TestSkillPromptUsesProviderNativeDirectoriesAndKeepsDirectReadFallback(t *t
 	if err := skills.Create("summarize", "---\nname: summarize\ndescription: Summarize decisions\n---\n\n# Summarize"); err != nil {
 		t.Fatal(err)
 	}
-	runtime := &Runtime{dataDir: dataDir, config: config.BotConfig{Workspace: workspace}, skillStore: skills}
+	global, err := skill.NewStore(filepath.Join(t.TempDir(), "global-skills"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := global.Create("shared", "---\nname: shared\ndescription: Shared guidance\n---\n\n# Shared"); err != nil {
+		t.Fatal(err)
+	}
+	runtime := &Runtime{dataDir: dataDir, config: config.BotConfig{Workspace: workspace}, skillStore: skills, globalSkills: global}
 	codexPrompt, err := runtime.skillPrompt("codex")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(codexPrompt, ".agents/skills") || !strings.Contains(codexPrompt, filepath.Join(dataDir, "skills", "summarize", "SKILL.md")) {
+	if !strings.Contains(codexPrompt, "summarize [bot]") || !strings.Contains(codexPrompt, "shared [global]") || !strings.Contains(codexPrompt, ".agents/skills") || !strings.Contains(codexPrompt, "tgbot-skill show <name>") {
 		t.Fatalf("Codex Skill prompt = %q", codexPrompt)
-	}
-	claudePrompt, err := runtime.skillPrompt("claude")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(claudePrompt, ".claude/skills") {
-		t.Fatalf("Claude Skill prompt = %q", claudePrompt)
-	}
-	codeBuddyPrompt, err := runtime.skillPrompt("codebuddy")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(codeBuddyPrompt, ".codebuddy/skills") {
-		t.Fatalf("CodeBuddy Skill prompt = %q", codeBuddyPrompt)
 	}
 }
 

@@ -18,6 +18,67 @@ type Document struct {
 	Name        string `json:"name"`
 	Description string `json:"description"`
 	Content     string `json:"content,omitempty"`
+	Source      string `json:"source,omitempty"`
+}
+
+// Library combines shared and Bot-private stores. Bot-private documents override
+// shared documents with the same name. Mutations remain scoped to Local.
+type Library struct {
+	Global *Store
+	Local  *Store
+}
+
+func NewLibrary(global, local *Store) *Library { return &Library{Global: global, Local: local} }
+
+func (l *Library) List() ([]Document, error) {
+	merged := make(map[string]Document)
+	if l.Global != nil {
+		documents, err := l.Global.List()
+		if err != nil {
+			return nil, err
+		}
+		for _, document := range documents {
+			document.Source = "global"
+			merged[document.Name] = document
+		}
+	}
+	if l.Local != nil {
+		documents, err := l.Local.List()
+		if err != nil {
+			return nil, err
+		}
+		for _, document := range documents {
+			document.Source = "bot"
+			merged[document.Name] = document
+		}
+	}
+	result := make([]Document, 0, len(merged))
+	for _, document := range merged {
+		result = append(result, document)
+	}
+	sort.Slice(result, func(i, j int) bool { return result[i].Name < result[j].Name })
+	return result, nil
+}
+
+func (l *Library) Get(name string) (Document, error) {
+	if l.Local != nil {
+		document, err := l.Local.Get(name)
+		if err == nil {
+			document.Source = "bot"
+			return document, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return Document{}, err
+		}
+	}
+	if l.Global != nil {
+		document, err := l.Global.Get(name)
+		if err == nil {
+			document.Source = "global"
+		}
+		return document, err
+	}
+	return Document{}, os.ErrNotExist
 }
 
 type Store struct {

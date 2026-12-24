@@ -49,6 +49,71 @@ func TestStoreCRUDAndBotIsolation(t *testing.T) {
 	}
 }
 
+func TestLibraryMergesGlobalSkillsAndBotOverrides(t *testing.T) {
+	global, err := NewStore(filepath.Join(t.TempDir(), "global"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	local, err := NewStore(filepath.Join(t.TempDir(), "local"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	shared := strings.Replace(validSkill, "summarize", "shared", 1)
+	if err := global.Create("shared", shared); err != nil {
+		t.Fatal(err)
+	}
+	if err := global.Create("summarize", validSkill); err != nil {
+		t.Fatal(err)
+	}
+	override := strings.Replace(validSkill, "Produce a concise summary", "Bot-specific summary", 1)
+	if err := local.Create("summarize", override); err != nil {
+		t.Fatal(err)
+	}
+	library := NewLibrary(global, local)
+	documents, err := library.List()
+	if err != nil || len(documents) != 2 || documents[0].Name != "shared" || documents[0].Source != "global" || documents[1].Name != "summarize" || documents[1].Source != "bot" {
+		t.Fatalf("merged documents = %#v, error = %v", documents, err)
+	}
+	document, err := library.Get("summarize")
+	if err != nil || document.Source != "bot" || document.Description != "Bot-specific summary" {
+		t.Fatalf("override = %#v, error = %v", document, err)
+	}
+	document, err = library.Get("shared")
+	if err != nil || document.Source != "global" || document.Content != shared {
+		t.Fatalf("shared = %#v, error = %v", document, err)
+	}
+}
+
+func TestSkillToolListsAndShowsMergedLibrary(t *testing.T) {
+	global, err := NewStore(filepath.Join(t.TempDir(), "global"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	local, err := NewStore(filepath.Join(t.TempDir(), "local"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := global.Create("summarize", validSkill); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	socket, stop, err := StartLibrary(ctx, NewLibrary(global, local))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	t.Setenv(socketEnvironment, socket)
+	var output strings.Builder
+	if err := Execute([]string{"list"}, strings.NewReader(""), &output); err != nil || !strings.Contains(output.String(), "summarize\t[global]") {
+		t.Fatalf("skill list = %q, error = %v", output.String(), err)
+	}
+	output.Reset()
+	if err := Execute([]string{"show", "summarize"}, strings.NewReader(""), &output); err != nil || output.String() != validSkill {
+		t.Fatalf("skill show = %q, error = %v", output.String(), err)
+	}
+}
+
 func TestStoreRejectsInvalidNamesAndDocuments(t *testing.T) {
 	store, err := NewStore(t.TempDir())
 	if err != nil {
@@ -216,6 +281,39 @@ func TestSyncWorkspaceLinksDoesNotCreateEmptyNativeDirectories(t *testing.T) {
 	}
 }
 
+func TestLibrarySyncPublishesGlobalSkillsAndBotOverridesNatively(t *testing.T) {
+	workspace := t.TempDir()
+	global, err := NewStore(filepath.Join(t.TempDir(), "global"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	local, err := NewStore(filepath.Join(t.TempDir(), "local"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := global.Create("shared", strings.Replace(validSkill, "summarize", "shared", 1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := global.Create("summarize", validSkill); err != nil {
+		t.Fatal(err)
+	}
+	if err := local.Create("summarize", strings.Replace(validSkill, "Produce a concise summary", "Bot override", 1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := NewLibrary(global, local).SyncWorkspaceLinks(workspace); err != nil {
+		t.Fatal(err)
+	}
+	for _, relative := range nativeSkillDirectories {
+		directory := filepath.Join(workspace, filepath.FromSlash(relative))
+		for name, store := range map[string]*Store{"shared": global, "summarize": local} {
+			target, err := os.Readlink(filepath.Join(directory, name))
+			if err != nil || target != filepath.Join(store.root, name) {
+				t.Fatalf("%s/%s -> %q, error=%v", relative, name, target, err)
+			}
+		}
+	}
+}
+
 func TestSyncWorkspaceLinksDoesNotTraverseSymlinkedNativeDirectory(t *testing.T) {
 	workspace := t.TempDir()
 	store, err := NewStore(filepath.Join(t.TempDir(), "skills"))
@@ -258,7 +356,7 @@ func TestToolSocketSupportsCreateListUpdateDelete(t *testing.T) {
 		t.Fatal(err)
 	}
 	output.Reset()
-	if err := Execute([]string{"list"}, strings.NewReader(""), &output); err != nil || !strings.Contains(output.String(), "summarize\tProduce a concise summary") {
+	if err := Execute([]string{"list"}, strings.NewReader(""), &output); err != nil || !strings.Contains(output.String(), "summarize\t[bot] Produce a concise summary") {
 		t.Fatalf("list output = %q, error = %v", output.String(), err)
 	}
 	updated := strings.Replace(validSkill, "Produce a concise summary", "Updated summary", 1)
@@ -268,8 +366,8 @@ func TestToolSocketSupportsCreateListUpdateDelete(t *testing.T) {
 	if err := Execute([]string{"delete", "summarize"}, strings.NewReader(""), &output); err != nil {
 		t.Fatal(err)
 	}
-	if err := Execute([]string{"show", "summarize"}, strings.NewReader(""), &output); err == nil || !strings.Contains(err.Error(), "usage: tgbot-skill") {
-		t.Fatalf("removed show command error = %v", err)
+	if err := Execute([]string{"show", "summarize"}, strings.NewReader(""), &output); err == nil || !strings.Contains(err.Error(), "file does not exist") {
+		t.Fatalf("deleted skill show error = %v", err)
 	}
 }
 
@@ -294,7 +392,7 @@ func TestSkillToolServeRejectsMalformedCancelledAndUnknownRequests(t *testing.T)
 			server, client := net.Pipe()
 			_ = client.SetDeadline(time.Now().Add(time.Second))
 			done := make(chan struct{})
-			go func() { serve(test.ctx, server, store); close(done) }()
+			go func() { serve(test.ctx, server, NewLibrary(nil, store)); close(done) }()
 			if _, err := client.Write([]byte(test.data)); err != nil {
 				t.Fatal(err)
 			}

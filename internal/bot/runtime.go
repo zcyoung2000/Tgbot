@@ -44,6 +44,7 @@ type Runtime struct {
 	configPath     string
 	toolPath       string
 	skillStore     *skill.Store
+	globalSkills   *skill.Store
 	queue          chan store.Job
 	provider       provider.Provider
 	providerKey    string
@@ -103,6 +104,10 @@ func NewRuntime(cfg config.BotConfig, dataRoot, configPath string) (*Runtime, er
 	if err != nil {
 		return nil, fmt.Errorf("initialize Bot skills: %w", err)
 	}
+	globalSkills, err := skill.NewStore(filepath.Join(dataRoot, "skills"))
+	if err != nil {
+		return nil, fmt.Errorf("initialize global Skills: %w", err)
+	}
 	memoryPath := filepath.Join(root, "MEMORY.md")
 	if _, err := os.Stat(memoryPath); os.IsNotExist(err) {
 		if err := os.WriteFile(memoryPath, []byte("# Long-term memory\n\nDurable facts and preferences for this Bot.\n"), 0o600); err != nil {
@@ -153,7 +158,7 @@ func NewRuntime(cfg config.BotConfig, dataRoot, configPath string) (*Runtime, er
 		_ = s.Close()
 		return nil, err
 	}
-	r := &Runtime{config: cfg, dataDir: root, serviceDataDir: serviceDataDir, configPath: configPath, toolPath: toolPath, skillStore: skillStore, queue: make(chan store.Job, 128), provider: providerInstance, providerKey: runtimeProviderKey(selected, agyAccountID), store: s}
+	r := &Runtime{config: cfg, dataDir: root, serviceDataDir: serviceDataDir, configPath: configPath, toolPath: toolPath, skillStore: skillStore, globalSkills: globalSkills, queue: make(chan store.Job, 128), provider: providerInstance, providerKey: runtimeProviderKey(selected, agyAccountID), store: s}
 	telegram, err := createTelegramBot(cfg.Token(), tg.WithSkipGetMe(), tg.WithHTTPClient(time.Minute, &http.Client{Timeout: telegramDeliveryTimeout}), tg.WithWorkers(1), tg.WithDefaultHandler(r.handleUpdate), tg.WithErrorsHandler(func(err error) {
 		slog.Error("Telegram client error", "bot", cfg.ID, "error", r.redact(err.Error()))
 	}))
@@ -687,10 +692,10 @@ func (r *Runtime) handleMessage(ctx context.Context, item store.Job, selected, m
 	if err := r.ensureSkillStore(); err != nil {
 		return "", nil, nil, err
 	}
-	if err := r.skillStore.SyncWorkspaceLinks(r.config.Workspace); err != nil {
+	if err := skill.NewLibrary(r.globalSkills, r.skillStore).SyncWorkspaceLinks(r.config.Workspace); err != nil {
 		slog.Warn("sync native Skill links", "bot", r.config.ID, "error", r.redact(err.Error()))
 	}
-	skillSocket, stopSkillTool, err := skill.Start(ctx, r.skillStore)
+	skillSocket, stopSkillTool, err := skill.StartLibrary(ctx, skill.NewLibrary(r.globalSkills, r.skillStore))
 	if err != nil {
 		return "", nil, nil, fmt.Errorf("start Skill management tool: %w", err)
 	}
@@ -708,7 +713,7 @@ func (r *Runtime) handleMessage(ctx context.Context, item store.Job, selected, m
 			return "", nil, nil, fmt.Errorf("start Bot management tool: %w", err)
 		}
 		defer stopManagerTool()
-		system += "\n\nThis Bot is a Tgbot Manager. Use tgbot-manager list to inspect other Bots, create --id ID --name NAME --username USERNAME --provider PROVIDER to create one, and delete <bot-id> to delete it from Tgbot and Telegram through BotFather. Use tgbot-manager mcp list <bot-id>, mcp add <bot-id> --name NAME --command COMMAND [--arg ARG ...] [--env KEY=VALUE ...], and mcp delete <bot-id> <name> to manage that Bot's private MCP servers. Use tgbot-manager skill list <bot-id>, skill add <bot-id> <name>, skill update <bot-id> <name>, and skill delete <bot-id> <name> to manage that Bot's private Skills. Skill add and update read a complete SKILL.md document from stdin. Use @env:VARIABLE_NAME for MCP environment values that should come from the Tgbot service environment. Only create, delete, or modify other Bots when the owner explicitly asks. MCP server and Skill definitions are private to the target Bot and take effect on its next turn.\n"
+		system += "\n\nThis Bot is a Tgbot Manager. Use tgbot-manager list to inspect other Bots, create --id ID --name NAME --username USERNAME --provider PROVIDER to create one, and delete <bot-id> to delete it from Tgbot and Telegram through BotFather. Use tgbot-manager mcp list <bot-id>, mcp add <bot-id> --name NAME --command COMMAND [--arg ARG ...] [--env KEY=VALUE ...], and mcp delete <bot-id> <name> to manage that Bot's private MCP servers. Use tgbot-manager skill global list|add|update|delete to manage shared Skills, and skill list|add|update|delete <bot-id> to manage a Bot's private Skills. Skill add and update read a complete SKILL.md document from stdin. Use @env:VARIABLE_NAME for MCP environment values that should come from the Tgbot service environment. Only create, delete, or modify Bots or Skills when the owner explicitly asks. MCP server and Skill changes take effect on the next turn.\n"
 	}
 	configuredMCPServers, err := mcpserver.NewStore(r.dataDir).List()
 	if err != nil {
@@ -779,31 +784,31 @@ func (r *Runtime) handleMessage(ctx context.Context, item store.Job, selected, m
 }
 
 func (r *Runtime) skillPrompt(providerName string) (string, error) {
-	documents, err := r.skillStore.List()
+	documents, err := skill.NewLibrary(r.globalSkills, r.skillStore).List()
 	if err != nil {
 		return "", fmt.Errorf("list Bot skills: %w", err)
 	}
 	var prompt strings.Builder
 	nativeDirectory := ".agents/skills"
-	discovery := "This Bot's Skill folders are linked into %s in the project workspace for native Skill discovery. For a matching task, read the exact Bot-owned SKILL.md path listed below. The Provider may also surface the same Skill through its native mechanism."
 	if providerName == "claude" {
 		nativeDirectory = ".claude/skills"
 	}
 	if providerName == "codebuddy" {
 		nativeDirectory = ".codebuddy/skills"
 	}
-	if providerName == "antigravity" {
-		discovery = "This Bot's Skill folders are linked into %s in the project workspace. ACP Skill discovery depends on the runtime, so read the exact Bot-owned SKILL.md path listed below when a task matches."
-	}
-	fmt.Fprintf(&prompt, "This Bot has a private Skill library. %s Use tgbot-skill list, create <name>, update <name>, and delete <name> to manage this Bot's private library. Read Skill content directly from its SKILL.md file. create and update read a complete SKILL.md document from stdin. A document begins with YAML frontmatter containing name and description, followed by Markdown instructions.\n", fmt.Sprintf(discovery, nativeDirectory))
+	fmt.Fprintf(&prompt, "Use Tgbot's merged Skill library through the Provider's native Skill discovery in %s. Global Skills are shared by all Bots; Bot Skills override Global Skills with the same name. When a matching Skill is surfaced, follow its SKILL.md instructions. Use tgbot-skill list to inspect the managed inventory and tgbot-skill show <name> as a direct-read fallback. Use tgbot-skill create/update/delete to manage this Bot's private Skills; these changes never modify Global Skills. Create and update read a complete SKILL.md document from stdin.\n", nativeDirectory)
 	if len(documents) == 0 {
 		prompt.WriteString("Current skills: none.\n")
 		return prompt.String(), nil
 	}
 	prompt.WriteString("Current skills for this Bot:\n")
 	for _, document := range documents {
-		path := filepath.Join(r.dataDir, "skills", document.Name, "SKILL.md")
-		fmt.Fprintf(&prompt, "- %s: %s — %q\n", document.Name, document.Description, path)
+		storeDir := r.serviceDataDir
+		if document.Source == "bot" {
+			storeDir = r.dataDir
+		}
+		path := filepath.Join(storeDir, "skills", document.Name, "SKILL.md")
+		fmt.Fprintf(&prompt, "- %s [%s]: %s — %s\n", document.Name, document.Source, document.Description, path)
 	}
 	return prompt.String(), nil
 }
@@ -907,14 +912,20 @@ func preparePiAgentDir(botDataDir string, servers []provider.MCPServer) (string,
 }
 
 func (r *Runtime) ensureSkillStore() error {
-	if r.skillStore != nil {
-		return nil
+	if r.skillStore == nil {
+		store, err := skill.NewStore(filepath.Join(r.dataDir, "skills"))
+		if err != nil {
+			return fmt.Errorf("initialize Bot skills: %w", err)
+		}
+		r.skillStore = store
 	}
-	store, err := skill.NewStore(filepath.Join(r.dataDir, "skills"))
-	if err != nil {
-		return fmt.Errorf("initialize Bot skills: %w", err)
+	if r.globalSkills == nil {
+		global, err := skill.NewStore(filepath.Join(r.serviceDataDir, "skills"))
+		if err != nil {
+			return fmt.Errorf("initialize global Skills: %w", err)
+		}
+		r.globalSkills = global
 	}
-	r.skillStore = store
 	return nil
 }
 
