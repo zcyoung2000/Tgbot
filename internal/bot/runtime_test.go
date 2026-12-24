@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -87,6 +88,61 @@ func TestRecoveryPromptPreservesOriginalTaskAndChecksExistingSideEffects(t *test
 		if !strings.Contains(got, expected) {
 			t.Errorf("recovery prompt does not contain %q: %s", expected, got)
 		}
+	}
+}
+
+func TestTelegramDeliveryRetriesPersistentlyAfterRetryAfter(t *testing.T) {
+	var calls atomic.Int32
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		if filepath.Base(request.URL.Path) != "sendRichMessage" {
+			http.Error(w, "unexpected method", http.StatusNotFound)
+			return
+		}
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"ok":false,"error_code":429,"description":"Too Many Requests","parameters":{"retry_after":1}}`))
+			return
+		}
+		writeRichResponse(w, 51, 42)
+	}))
+	defer api.Close()
+	telegram, err := tg.New("test-token", tg.WithSkipGetMe(), tg.WithServerURL(api.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	job, _, err := db.Enqueue(ctx, 712, 42, 8, "finish and reply")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if started, err := db.StartJob(ctx, job.ID); err != nil || !started {
+		t.Fatalf("start job = %v, %v", started, err)
+	}
+	if err := db.CompleteJob(ctx, job.ID, "the answer", nil, nil, "completed", "", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	job.Answer, job.Status = "the answer", "completed"
+	runtime := &Runtime{telegram: telegram, store: db, config: config.BotConfig{ID: "delivery-retry"}}
+	if err := runtime.deliverJob(ctx, job); err == nil {
+		t.Fatalf("expected Telegram rate limit, calls=%d", calls.Load())
+	}
+	pending, err := db.UndeliveredJobs(ctx)
+	if err != nil || len(pending) != 1 || pending[0].DeliveryAttempts != 1 {
+		t.Fatalf("failed delivery was not persisted: %+v, %v", pending, err)
+	}
+	due, err := db.DueUndeliveredJobs(ctx, time.Now())
+	if err != nil || len(due) != 0 {
+		t.Fatalf("429 retry was not delayed: %+v, %v", due, err)
+	}
+	time.Sleep(2100 * time.Millisecond)
+	runtime.retryUndeliveredJobs(ctx)
+	if pending, err := db.UndeliveredJobs(ctx); err != nil || len(pending) != 0 || calls.Load() != 2 {
+		t.Fatalf("scheduled retry did not deliver reply: pending=%+v calls=%d error=%v", pending, calls.Load(), err)
 	}
 }
 
@@ -2521,7 +2577,7 @@ func TestRefreshProgressEditsTelegramMessageAndStops(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	runtime := &Runtime{telegram: telegram}
+	runtime := &Runtime{telegram: telegram, progressInterval: 10 * time.Millisecond}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	stop := make(chan struct{})
@@ -2530,7 +2586,7 @@ func TestRefreshProgressEditsTelegramMessageAndStops(t *testing.T) {
 	var message string
 	select {
 	case message = <-edited:
-	case <-time.After(2500 * time.Millisecond):
+	case <-time.After(time.Second):
 		close(stop)
 		<-done
 		t.Fatal("progress message was not edited")

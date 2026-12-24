@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestMessagesPersistInChronologicalOrder(t *testing.T) {
@@ -325,6 +326,46 @@ func TestCompletedReplyRemainsInOutboxUntilDelivered(t *testing.T) {
 	}
 	if len(undelivered) != 0 {
 		t.Fatalf("delivered job remained in outbox: %+v", undelivered)
+	}
+}
+
+func TestUndeliveredRepliesRespectPersistentRetrySchedule(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	job, _, err := s.Enqueue(ctx, 711, 42, 7, "send the result")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if started, err := s.StartJob(ctx, job.ID); err != nil || !started {
+		t.Fatalf("start job = %v, %v", started, err)
+	}
+	if err := s.CompleteJob(ctx, job.ID, "finished", nil, nil, "completed", "", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordDeliveryFailure(ctx, job.ID, 2*time.Second, "Telegram retry_after 2"); err != nil {
+		t.Fatal(err)
+	}
+	all, err := s.UndeliveredJobs(ctx)
+	if err != nil || len(all) != 1 || all[0].DeliveryAttempts != 1 || all[0].DeliveryRetryAt == "" || all[0].DeliveryError != "Telegram retry_after 2" {
+		t.Fatalf("persisted outbox retry = %+v, %v", all, err)
+	}
+	due, err := s.DueUndeliveredJobs(ctx, time.Now())
+	if err != nil || len(due) != 0 {
+		t.Fatalf("delivery became due before retry_after: %+v, %v", due, err)
+	}
+	due, err = s.DueUndeliveredJobs(ctx, time.Now().Add(4*time.Second))
+	if err != nil || len(due) != 1 || due[0].ID != job.ID {
+		t.Fatalf("delivery did not become due after retry_after: %+v, %v", due, err)
+	}
+	if err := s.MarkDelivered(ctx, job.ID); err != nil {
+		t.Fatal(err)
+	}
+	if due, err := s.DueUndeliveredJobs(ctx, time.Now().Add(time.Hour)); err != nil || len(due) != 0 {
+		t.Fatalf("delivered reply remained due: %+v, %v", due, err)
 	}
 }
 

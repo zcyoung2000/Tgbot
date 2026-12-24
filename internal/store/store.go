@@ -34,6 +34,9 @@ type Job struct {
 	DeliveryRichParts         int
 	DeliveryRichDocumentsSent bool
 	DeliveryFilesSent         int
+	DeliveryAttempts          int
+	DeliveryRetryAt           string
+	DeliveryError             string
 	SteerConfirmed            bool
 	RecoveryProvider          string
 	RecoveryModel             string
@@ -119,6 +122,9 @@ func (s *Store) migrate() error {
 		{"recovery_account_id", "TEXT NOT NULL DEFAULT ''"},
 		{"recovery_cursor", "TEXT NOT NULL DEFAULT ''"},
 		{"recovery_count", "INTEGER NOT NULL DEFAULT 0"},
+		{"delivery_attempts", "INTEGER NOT NULL DEFAULT 0"},
+		{"delivery_retry_at", "TEXT NOT NULL DEFAULT ''"},
+		{"delivery_error", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		if err := s.ensureColumn("jobs", column.name, column.definition); err != nil {
 			return err
@@ -140,8 +146,8 @@ func (s *Store) migrateSteerStatuses() error {
 		return err
 	}
 	defer tx.Rollback()
-	const columns = "id,update_id,chat_id,message_id,text,answer,files,usage,progress_message_id,delivered,status,error,created_at,updated_at,delivery_text_parts,delivery_rich_parts,delivery_rich_documents_sent,delivery_files_sent,steer_confirmed,recovery_provider,recovery_model,recovery_account_id,recovery_cursor,recovery_count"
-	if _, err := tx.Exec("CREATE TABLE jobs_steer_migration (id INTEGER PRIMARY KEY AUTOINCREMENT, update_id INTEGER NOT NULL UNIQUE, chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, text TEXT NOT NULL, answer TEXT NOT NULL DEFAULT '', files TEXT NOT NULL DEFAULT '[]', usage TEXT NOT NULL DEFAULT 'null', progress_message_id INTEGER NOT NULL DEFAULT 0, delivered INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL CHECK(status IN ('queued','steering','steered','running','completed','failed','cancelled','interrupted')), error TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, delivery_text_parts INTEGER NOT NULL DEFAULT 0, delivery_rich_parts INTEGER NOT NULL DEFAULT 0, delivery_rich_documents_sent INTEGER NOT NULL DEFAULT 0, delivery_files_sent INTEGER NOT NULL DEFAULT 0, steer_confirmed INTEGER NOT NULL DEFAULT 0, recovery_provider TEXT NOT NULL DEFAULT '', recovery_model TEXT NOT NULL DEFAULT '', recovery_account_id TEXT NOT NULL DEFAULT '', recovery_cursor TEXT NOT NULL DEFAULT '', recovery_count INTEGER NOT NULL DEFAULT 0)"); err != nil {
+	const columns = "id,update_id,chat_id,message_id,text,answer,files,usage,progress_message_id,delivered,status,error,created_at,updated_at,delivery_text_parts,delivery_rich_parts,delivery_rich_documents_sent,delivery_files_sent,steer_confirmed,recovery_provider,recovery_model,recovery_account_id,recovery_cursor,recovery_count,delivery_attempts,delivery_retry_at,delivery_error"
+	if _, err := tx.Exec("CREATE TABLE jobs_steer_migration (id INTEGER PRIMARY KEY AUTOINCREMENT, update_id INTEGER NOT NULL UNIQUE, chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, text TEXT NOT NULL, answer TEXT NOT NULL DEFAULT '', files TEXT NOT NULL DEFAULT '[]', usage TEXT NOT NULL DEFAULT 'null', progress_message_id INTEGER NOT NULL DEFAULT 0, delivered INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL CHECK(status IN ('queued','steering','steered','running','completed','failed','cancelled','interrupted')), error TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, delivery_text_parts INTEGER NOT NULL DEFAULT 0, delivery_rich_parts INTEGER NOT NULL DEFAULT 0, delivery_rich_documents_sent INTEGER NOT NULL DEFAULT 0, delivery_files_sent INTEGER NOT NULL DEFAULT 0, steer_confirmed INTEGER NOT NULL DEFAULT 0, recovery_provider TEXT NOT NULL DEFAULT '', recovery_model TEXT NOT NULL DEFAULT '', recovery_account_id TEXT NOT NULL DEFAULT '', recovery_cursor TEXT NOT NULL DEFAULT '', recovery_count INTEGER NOT NULL DEFAULT 0, delivery_attempts INTEGER NOT NULL DEFAULT 0, delivery_retry_at TEXT NOT NULL DEFAULT '', delivery_error TEXT NOT NULL DEFAULT '')"); err != nil {
 		return fmt.Errorf("create migrated jobs table: %w", err)
 	}
 	if _, err := tx.Exec("INSERT INTO jobs_steer_migration (" + columns + ") SELECT " + columns + " FROM jobs"); err != nil {
@@ -252,7 +258,30 @@ func (s *Store) QueuedJobs(ctx context.Context) ([]Job, error) {
 }
 
 func (s *Store) UndeliveredJobs(ctx context.Context) ([]Job, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT id,update_id,chat_id,message_id,text,status,answer,files,usage,progress_message_id,delivered,delivery_text_parts,delivery_rich_parts,delivery_rich_documents_sent,delivery_files_sent FROM jobs WHERE status IN ('completed','failed','cancelled') AND delivered=0 AND answer<>'' ORDER BY id")
+	return s.undeliveredJobs(ctx, "")
+}
+
+func (s *Store) DueUndeliveredJobs(ctx context.Context, now time.Time) ([]Job, error) {
+	return s.undeliveredJobs(ctx, deliveryTimestamp(now))
+}
+
+func deliveryTimestamp(value time.Time) string {
+	return value.UTC().Format("2006-01-02T15:04:05.000000000Z")
+}
+
+func (s *Store) undeliveredJobs(ctx context.Context, dueAt string) ([]Job, error) {
+	query := "SELECT id,update_id,chat_id,message_id,text,status,answer,files,usage,progress_message_id,delivered,delivery_text_parts,delivery_rich_parts,delivery_rich_documents_sent,delivery_files_sent,delivery_attempts,delivery_retry_at,delivery_error FROM jobs WHERE status IN ('completed','failed','cancelled') AND delivered=0 AND answer<>''"
+	if dueAt != "" {
+		query += " AND (delivery_retry_at='' OR delivery_retry_at<=?)"
+	}
+	query += " ORDER BY id"
+	var rows *sql.Rows
+	var err error
+	if dueAt == "" {
+		rows, err = s.db.QueryContext(ctx, query)
+	} else {
+		rows, err = s.db.QueryContext(ctx, query, dueAt)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -262,7 +291,7 @@ func (s *Store) UndeliveredJobs(ctx context.Context) ([]Job, error) {
 		var job Job
 		var files string
 		var usage string
-		if err := rows.Scan(&job.ID, &job.UpdateID, &job.ChatID, &job.MessageID, &job.Text, &job.Status, &job.Answer, &files, &usage, &job.ProgressMessageID, &job.Delivered, &job.DeliveryTextParts, &job.DeliveryRichParts, &job.DeliveryRichDocumentsSent, &job.DeliveryFilesSent); err != nil {
+		if err := rows.Scan(&job.ID, &job.UpdateID, &job.ChatID, &job.MessageID, &job.Text, &job.Status, &job.Answer, &files, &usage, &job.ProgressMessageID, &job.Delivered, &job.DeliveryTextParts, &job.DeliveryRichParts, &job.DeliveryRichDocumentsSent, &job.DeliveryFilesSent, &job.DeliveryAttempts, &job.DeliveryRetryAt, &job.DeliveryError); err != nil {
 			return nil, err
 		}
 		job.Usage = json.RawMessage(usage)
@@ -275,7 +304,27 @@ func (s *Store) UndeliveredJobs(ctx context.Context) ([]Job, error) {
 }
 
 func (s *Store) MarkDelivered(ctx context.Context, id int64) error {
-	_, err := s.db.ExecContext(ctx, "UPDATE jobs SET delivered=1,updated_at=? WHERE id=?", time.Now().UTC().Format(time.RFC3339Nano), id)
+	_, err := s.db.ExecContext(ctx, "UPDATE jobs SET delivered=1,delivery_retry_at='',delivery_error='',updated_at=? WHERE id=?", time.Now().UTC().Format(time.RFC3339Nano), id)
+	return err
+}
+
+func (s *Store) RecordDeliveryFailure(ctx context.Context, id int64, requestedDelay time.Duration, failure string) error {
+	var attempts int
+	if err := s.db.QueryRowContext(ctx, "SELECT delivery_attempts FROM jobs WHERE id=?", id).Scan(&attempts); err != nil {
+		return err
+	}
+	delay := requestedDelay
+	if delay <= 0 {
+		shift := min(attempts, 6)
+		delay = 5 * time.Second * time.Duration(1<<shift)
+		if delay > 5*time.Minute {
+			delay = 5 * time.Minute
+		}
+	} else {
+		delay += time.Second
+	}
+	retryAt := deliveryTimestamp(time.Now().Add(delay))
+	_, err := s.db.ExecContext(ctx, "UPDATE jobs SET delivery_attempts=delivery_attempts+1,delivery_retry_at=?,delivery_error=?,updated_at=? WHERE id=? AND delivered=0", retryAt, failure, time.Now().UTC().Format(time.RFC3339Nano), id)
 	return err
 }
 
@@ -452,7 +501,7 @@ func (s *Store) CompleteJob(ctx context.Context, id int64, answer string, files 
 	if !json.Valid(usage) {
 		return fmt.Errorf("invalid usage JSON")
 	}
-	if _, err := tx.ExecContext(ctx, "UPDATE jobs SET status=?,error=?,answer=?,files=?,usage=?,delivered=0,delivery_text_parts=0,delivery_rich_parts=0,delivery_rich_documents_sent=0,delivery_files_sent=0,updated_at=? WHERE id=?", status, failure, answer, string(filesJSON), string(usage), time.Now().UTC().Format(time.RFC3339Nano), id); err != nil {
+	if _, err := tx.ExecContext(ctx, "UPDATE jobs SET status=?,error=?,answer=?,files=?,usage=?,delivered=0,delivery_text_parts=0,delivery_rich_parts=0,delivery_rich_documents_sent=0,delivery_files_sent=0,delivery_attempts=0,delivery_retry_at='',delivery_error='',updated_at=? WHERE id=?", status, failure, answer, string(filesJSON), string(usage), time.Now().UTC().Format(time.RFC3339Nano), id); err != nil {
 		return err
 	}
 	return tx.Commit()

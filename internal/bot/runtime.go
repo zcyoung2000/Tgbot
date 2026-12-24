@@ -38,28 +38,30 @@ import (
 )
 
 type Runtime struct {
-	config         config.BotConfig
-	dataDir        string
-	serviceDataDir string
-	configPath     string
-	toolPath       string
-	skillStore     *skill.Store
-	globalSkills   *skill.Store
-	queue          chan store.Job
-	provider       provider.Provider
-	providerKey    string
-	providerMu     sync.Mutex
-	controlMu      sync.Mutex
-	control        controlMenuState
-	laneMu         sync.Mutex
-	activeMu       sync.Mutex
-	activeJob      int64
-	activeStop     context.CancelFunc
-	activeDone     chan struct{}
-	activeSteerer  provider.Steerer
-	store          *store.Store
-	telegram       *tg.Bot
-	telegramID     int64
+	config           config.BotConfig
+	dataDir          string
+	serviceDataDir   string
+	configPath       string
+	toolPath         string
+	skillStore       *skill.Store
+	globalSkills     *skill.Store
+	queue            chan store.Job
+	provider         provider.Provider
+	providerKey      string
+	providerMu       sync.Mutex
+	controlMu        sync.Mutex
+	control          controlMenuState
+	laneMu           sync.Mutex
+	activeMu         sync.Mutex
+	activeJob        int64
+	activeStop       context.CancelFunc
+	activeDone       chan struct{}
+	activeSteerer    provider.Steerer
+	deliveryMu       sync.Mutex
+	progressInterval time.Duration
+	store            *store.Store
+	telegram         *tg.Bot
+	telegramID       int64
 }
 
 var createTelegramBot = func(token string, options ...tg.Option) (*tg.Bot, error) {
@@ -368,22 +370,15 @@ func (r *Runtime) Run(ctx context.Context) {
 			slog.Warn("notify interrupted turn", "bot", r.config.ID, "job", job.ID, "error", r.redact(sendErr.Error()))
 		}
 	}
-	undelivered, err := r.store.UndeliveredJobs(ctx)
-	if err != nil {
-		slog.Error("load undelivered replies", "bot", r.config.ID, "error", err)
-	} else {
-		for _, job := range undelivered {
-			if err := r.deliverJob(ctx, job); err != nil {
-				slog.Error("redeliver persisted reply", "bot", r.config.ID, "job", job.ID, "error", r.redact(err.Error()))
-			}
-		}
-	}
+	r.retryUndeliveredJobs(ctx)
 	queued, err := r.store.QueuedJobs(ctx)
 	if err != nil {
 		slog.Error("recover queued turns", "bot", r.config.ID, "error", err)
 	}
 	workerDone := make(chan struct{})
 	go func() { defer close(workerDone); r.processQueue(ctx) }()
+	deliveryDone := make(chan struct{})
+	go r.runDeliveryRecovery(ctx, deliveryDone)
 	for _, job := range queued {
 		select {
 		case r.queue <- job:
@@ -396,6 +391,7 @@ func (r *Runtime) Run(ctx context.Context) {
 	slog.Info("Telegram bot started", "id", r.config.ID, "name", r.config.Name)
 	r.telegram.Start(ctx)
 	<-workerDone
+	<-deliveryDone
 	slog.Info("Telegram bot stopped", "id", r.config.ID)
 }
 
@@ -1335,8 +1331,13 @@ func progressText(elapsed time.Duration, steps int64) string {
 
 func (r *Runtime) refreshProgress(ctx context.Context, chatID int64, messageID int, progress *turnProgress, stop <-chan struct{}, stopped chan<- struct{}) {
 	defer close(stopped)
-	ticker := time.NewTicker(time.Second)
+	interval := r.progressInterval
+	if interval <= 0 {
+		interval = 10 * time.Second
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	var blockedUntil time.Time
 	for {
 		select {
 		case <-stop:
@@ -1344,6 +1345,9 @@ func (r *Runtime) refreshProgress(ctx context.Context, chatID int64, messageID i
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			if time.Now().Before(blockedUntil) {
+				continue
+			}
 			editCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			message := plainRichMessage(r.progressText(progress.message(time.Since(progress.startedAt))))
 			_, err := r.telegram.EditMessageText(editCtx, &tg.EditMessageTextParams{
@@ -1351,13 +1355,74 @@ func (r *Runtime) refreshProgress(ctx context.Context, chatID int64, messageID i
 			})
 			cancel()
 			if err != nil && ctx.Err() == nil {
-				slog.Warn("update progress message", "bot", r.config.ID, "message", messageID, "error", r.redact(err.Error()))
+				if retryAfter := telegramRetryAfter(err); retryAfter > 0 {
+					blockedUntil = time.Now().Add(retryAfter + time.Second)
+					slog.Warn("Telegram rate-limited progress updates", "bot", r.config.ID, "message", messageID, "retry_after", retryAfter)
+				} else {
+					slog.Warn("update progress message", "bot", r.config.ID, "message", messageID, "error", r.redact(err.Error()))
+				}
 			}
 		}
 	}
 }
 
 func (r *Runtime) deliverJob(ctx context.Context, job store.Job) error {
+	r.deliveryMu.Lock()
+	defer r.deliveryMu.Unlock()
+	return r.deliverJobLocked(ctx, job)
+}
+
+func (r *Runtime) retryUndeliveredJobs(ctx context.Context) {
+	r.deliveryMu.Lock()
+	defer r.deliveryMu.Unlock()
+	jobs, err := r.store.DueUndeliveredJobs(ctx, time.Now())
+	if err != nil {
+		slog.Error("load due Telegram deliveries", "bot", r.config.ID, "error", err)
+		return
+	}
+	for _, job := range jobs {
+		if err := r.deliverJobLocked(ctx, job); err != nil {
+			slog.Warn("retry persisted Telegram delivery", "bot", r.config.ID, "job", job.ID, "error", r.redact(err.Error()))
+		}
+		if ctx.Err() != nil {
+			return
+		}
+	}
+}
+
+func (r *Runtime) runDeliveryRecovery(ctx context.Context, done chan<- struct{}) {
+	defer close(done)
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			r.retryUndeliveredJobs(ctx)
+		}
+	}
+}
+
+func telegramRetryAfter(err error) time.Duration {
+	var rateLimit *tg.TooManyRequestsError
+	if !errors.As(err, &rateLimit) || rateLimit.RetryAfter <= 0 {
+		return 0
+	}
+	return time.Duration(rateLimit.RetryAfter) * time.Second
+}
+
+func (r *Runtime) deliverJobLocked(ctx context.Context, job store.Job) (deliveryErr error) {
+	defer func() {
+		if deliveryErr == nil {
+			return
+		}
+		recordCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := r.store.RecordDeliveryFailure(recordCtx, job.ID, telegramRetryAfter(deliveryErr), r.redact(deliveryErr.Error())); err != nil {
+			slog.Error("persist Telegram delivery retry", "bot", r.config.ID, "job", job.ID, "error", r.redact(err.Error()))
+		}
+	}()
 	if job.ProgressMessageID > 0 {
 		requestCtx, cancel := context.WithTimeout(ctx, telegramDeliveryTimeout)
 		_, err := r.telegram.DeleteMessage(requestCtx, &tg.DeleteMessageParams{ChatID: job.ChatID, MessageID: job.ProgressMessageID})
