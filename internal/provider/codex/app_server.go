@@ -224,6 +224,11 @@ func (p *Provider) appServerTurn(ctx context.Context, in provider.TurnInput, onE
 			threadID = response.Thread.ID
 		}
 	}
+	if threadID == "" && previous != "" && in.RequireResume {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return provider.TurnResult{}, errors.New("resume Codex app-server thread after restart failed")
+	}
 	if threadID == "" {
 		params := map[string]any{"cwd": in.CWD, "approvalPolicy": "never", "sandbox": "danger-full-access", "developerInstructions": in.System}
 		if in.Model != "" {

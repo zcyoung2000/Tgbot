@@ -32,6 +32,7 @@ type TurnInput struct {
 	ManagerSocket string
 	MCPServers    []MCPServer
 	AgentDir      string
+	RequireResume bool
 	OnCursor      func(json.RawMessage)
 }
 

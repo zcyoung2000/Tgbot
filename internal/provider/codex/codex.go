@@ -295,6 +295,9 @@ func (p *Provider) turnExecLegacy(ctx context.Context, in provider.TurnInput, on
 	if err := cmd.Wait(); err != nil {
 		message := strings.TrimSpace(stderr.String())
 		if previousCursor != "" && cursorUnavailable(message) {
+			if in.RequireResume {
+				return provider.TurnResult{}, fmt.Errorf("resume Codex session after restart: %s", message)
+			}
 			fallback := in
 			fallback.Cursor = nil
 			return p.Turn(ctx, fallback, onEvent)

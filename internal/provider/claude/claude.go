@@ -112,6 +112,9 @@ func (p *StreamCLI) Turn(ctx context.Context, in provider.TurnInput, onEvent pro
 	}
 	result, err := p.run(ctx, in, session, onEvent)
 	if errors.Is(err, errMissingSession) {
+		if in.RequireResume {
+			return provider.TurnResult{}, fmt.Errorf("resume Claude session after restart: %w", err)
+		}
 		return p.run(ctx, in, "", onEvent)
 	}
 	return result, err

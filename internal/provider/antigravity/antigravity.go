@@ -266,6 +266,8 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 			session = acp.SessionId(old)
 			configOptions = resumedSession.ConfigOptions
 			resumed = true
+		} else if in.RequireResume {
+			return provider.TurnResult{}, stopAndWait(cmd, fmt.Errorf("resume Antigravity session after restart: %w", resumeErr))
 		}
 	}
 	if !resumed {

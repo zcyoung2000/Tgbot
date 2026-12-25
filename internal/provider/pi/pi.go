@@ -135,6 +135,9 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 		return provider.TurnResult{}, statErr
 	}
 	freshSession := os.IsNotExist(statErr)
+	if freshSession && in.RequireResume {
+		return provider.TurnResult{}, errors.New("Pi session file is unavailable after restart")
+	}
 	args := []string{"--mode", "rpc", "--session", p.sessionFile, "--no-extensions"}
 	if in.AgentDir != "" {
 		args = append(args, "--agent-dir", in.AgentDir)
