@@ -40,21 +40,19 @@ var updateRemoteBotInfo = managedbot.UpdateBotInfo
 var deleteRemoteTelegramBot = func(ctx context.Context, api *tg.Client, username string) error {
 	return managedbot.DeleteBot(ctx, api, username)
 }
-var createRemoteProjectBot = func(ctx context.Context, manager managedbot.Manager, api managedbot.API, bots []*tg.User, owner int64, name, username string) (*tg.User, error) {
-	return manager.Create(ctx, api, bots, owner, name, username)
+var createRemoteProjectBot = func(ctx context.Context, manager managedbot.Manager, api managedbot.API, bots []*tg.User, owner int64, name, username string, reserve func() error) (*tg.User, error) {
+	return manager.CreateWithReservation(ctx, api, bots, owner, name, username, reserve)
 }
 
-const managedBotCreateInterval = 15 * time.Minute
-
 func reserveManagedBotCreation(v *credentials.Vault, manager managedbot.Manager, now time.Time) (managedbot.Manager, error) {
-	if manager.CreateNotBefore.After(now) {
-		return manager, fmt.Errorf("本地创建节奏控制中，请在 %s 后再创建下一个 Bot", manager.CreateNotBefore.Format(time.RFC3339))
+	reserved, err := manager.ReserveCreation(now)
+	if err != nil {
+		return manager, err
 	}
-	manager.CreateNotBefore = now.Add(managedBotCreateInterval)
-	if err := v.Save("manager", manager); err != nil {
-		return manager, fmt.Errorf("无法保存 Bot 创建节奏状态，未发送创建请求: %w", err)
+	if err := v.Save("manager", reserved); err != nil {
+		return manager, fmt.Errorf("无法保存 Bot 创建频率状态，未发送创建请求: %w", err)
 	}
-	return manager, nil
+	return reserved, nil
 }
 
 var refreshRemoteProjectBot = func(ctx context.Context, manager managedbot.Manager, bots []*tg.User, owner, id int64) (string, error) {
@@ -214,6 +212,14 @@ func admin(command string, args []string) error {
 		if index >= 0 {
 			return errors.New("项目 ID 已存在")
 		}
+		// A blocked retry should not even open a Telegram session or list Bots.
+		var manager managedbot.Manager
+		if err := vault.Load("manager", &manager); err != nil {
+			return errors.New("请先运行 tgbot manager 绑定 Manager 凭据")
+		}
+		if err := manager.CheckCreateLimit(time.Now()); err != nil {
+			return err
+		}
 	}
 	var app account.App
 	var auth user.Authenticator
@@ -270,6 +276,14 @@ func admin(command string, args []string) error {
 			if project.Profile.TelegramID == manager.ID {
 				return errors.New("项目 Bot 不能兼任 Manager Bot")
 			}
+		}
+		var previous managedbot.Manager
+		if loadErr := vault.Load("manager", &previous); loadErr != nil && !errors.Is(loadErr, os.ErrNotExist) {
+			return fmt.Errorf("读取已有 Bot 创建限流状态: %w", loadErr)
+		}
+		if previous.OwnerID == manager.OwnerID {
+			manager.CreateNotBefore = previous.CreateNotBefore
+			manager.CreateAttempts = previous.CreateAttempts
 		}
 		if err := vault.Save("manager", manager); err != nil {
 			return err
@@ -483,22 +497,25 @@ func (o options) register(ctx context.Context, v *credentials.Vault, cfg config.
 		if err := managedbot.Validate(profile.Name, o.username); err != nil {
 			return err
 		}
-		manager, err = reserveManagedBotCreation(v, manager, time.Now())
+		created, err := createRemoteProjectBot(ctx, manager, u.API(), bots, u.ID(), profile.Name, o.username, func() error {
+			_, reserveErr := reserveManagedBotCreation(v, manager, time.Now())
+			return reserveErr
+		})
 		if err != nil {
-			return err
-		}
-		createManager := manager
-		createManager.CreateNotBefore = time.Time{}
-		created, err := createRemoteProjectBot(ctx, createManager, u.API(), bots, u.ID(), profile.Name, o.username)
-		if err != nil {
-			if retryAfter := managedbot.CreateRetryAfter(err); retryAfter > 0 {
-				retryAt := time.Now().Add(retryAfter + time.Second)
-				if retryAt.After(manager.CreateNotBefore) {
-					manager.CreateNotBefore = retryAt
-				}
-				if saveErr := v.Save("manager", manager); saveErr != nil {
-					return fmt.Errorf("%w。保存 Telegram 限流时间失败: %v", err, saveErr)
-				}
+			var rejection *managedbot.CreateError
+			if !errors.As(err, &rejection) || !rejection.Rejected {
+				return err
+			}
+			// Restore the pre-request record only on a definite rejection. A
+			// timeout or crash leaves the reservation in place across restarts.
+			if rejection.RetryAfter > 0 {
+				manager.CreateNotBefore = time.Now().UTC().Add(rejection.RetryAfter + time.Second)
+			}
+			if saveErr := v.Save("manager", manager); saveErr != nil {
+				return fmt.Errorf("%w。保存 Bot 创建限流状态失败: %v", err, saveErr)
+			}
+			if rejection.RetryAfter > 0 {
+				return fmt.Errorf("%w。下次可创建时间为 %s", err, manager.CreateNotBefore.Format(time.RFC3339Nano))
 			}
 			return err
 		}

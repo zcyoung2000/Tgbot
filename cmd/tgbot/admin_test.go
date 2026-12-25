@@ -79,7 +79,7 @@ func TestAdminLoginAndReadOnlyProjectListingBranches(t *testing.T) {
 	}
 }
 
-func TestManagedBotCreationReservationPersistsAndEnforcesInterval(t *testing.T) {
+func TestManagedBotCreationReservationPersistsAndEnforcesWindow(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("HOME", root)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "config"))
@@ -88,22 +88,112 @@ func TestManagedBotCreationReservationPersistsAndEnforcesInterval(t *testing.T) 
 		t.Fatal(err)
 	}
 	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
-	manager, err := reserveManagedBotCreation(vault, managedbot.Manager{ID: 9, OwnerID: 7, Token: "9:token"}, now)
-	if err != nil {
-		t.Fatal(err)
+	manager := managedbot.Manager{ID: 9, OwnerID: 7, Token: "9:token"}
+	for index := range 5 {
+		manager, err = reserveManagedBotCreation(vault, manager, now.Add(time.Duration(index)*10*time.Minute))
+		if err != nil {
+			t.Fatalf("creation reservation %d: %v", index+1, err)
+		}
 	}
 	var persisted managedbot.Manager
 	if err := vault.Load("manager", &persisted); err != nil {
 		t.Fatal(err)
 	}
-	if !persisted.CreateNotBefore.Equal(now.Add(managedBotCreateInterval)) {
-		t.Fatalf("persisted creation reservation = %s, want %s", persisted.CreateNotBefore, now.Add(managedBotCreateInterval))
+	if len(persisted.CreateAttempts) != 5 || !persisted.CreateNotBefore.IsZero() {
+		t.Fatalf("attempts = %d, cooldown = %s", len(persisted.CreateAttempts), persisted.CreateNotBefore)
 	}
-	if _, err := reserveManagedBotCreation(vault, manager, now.Add(time.Minute)); err == nil || !strings.Contains(err.Error(), "创建节奏控制") {
-		t.Fatalf("second immediate creation was not throttled: %v", err)
+	// The first slot opens at 16:00, four hours after the first request.
+	_, err = reserveManagedBotCreation(vault, persisted, now.Add(40*time.Minute))
+	if err == nil || !strings.Contains(err.Error(), "16:00:00Z") || managedbot.CreateRetryAfter(err) != 200*time.Minute {
+		t.Fatalf("sixth creation at 12:40 should wait until 16:00, got %v", err)
 	}
-	if _, err := reserveManagedBotCreation(vault, manager, now.Add(managedBotCreateInterval)); err != nil {
-		t.Fatalf("creation after interval was rejected: %v", err)
+	manager, err = reserveManagedBotCreation(vault, persisted, now.Add(4*time.Hour))
+	if err != nil {
+		t.Fatalf("creation after the oldest attempt expired was rejected: %v", err)
+	}
+	if len(manager.CreateAttempts) != 5 || !manager.CreateAttempts[0].Equal(now.Add(10*time.Minute)) {
+		t.Fatalf("unexpected sliding window: %v", manager.CreateAttempts)
+	}
+	if err := manager.CheckCreateLimit(now.Add(4 * time.Hour)); managedbot.CreateRetryAfter(err) != 10*time.Minute {
+		t.Fatalf("next slot should open at 16:10, got %v", err)
+	}
+}
+
+func TestRegisterPersistsCreationOutcomesAndHonorsCooldown(t *testing.T) {
+	previous := createRemoteProjectBot
+	t.Cleanup(func() { createRemoteProjectBot = previous })
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "config"))
+	t.Setenv("TGBOT_PROFILE_DIR", root)
+	path := filepath.Join(root, "bots.json")
+	if err := config.Init(path); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Config{DataDir: filepath.Join(root, "data")}
+	vault, err := credentials.Open(cfg.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readManager := func() managedbot.Manager {
+		t.Helper()
+		var saved managedbot.Manager
+		if err := vault.Load("manager", &saved); err != nil {
+			t.Fatal(err)
+		}
+		return saved
+	}
+	prior := time.Now().UTC().Add(-time.Minute)
+	if err := vault.Save("manager", managedbot.Manager{OwnerID: 7, ID: 9, CreateAttempts: []time.Time{prior}}); err != nil {
+		t.Fatal(err)
+	}
+	create := options{profile: config.BotConfig{ID: "new", Name: "New", Provider: "codex"}, username: "new_bot"}
+	for _, test := range []struct {
+		result    error
+		wantSlots int
+	}{
+		{&managedbot.CreateError{Message: "username occupied", Rejected: true}, 1},
+		{context.DeadlineExceeded, 2},
+		{&managedbot.CreateError{Message: "flood wait", Rejected: true, RetryAfter: time.Hour}, 2},
+	} {
+		before := readManager()
+		createRemoteProjectBot = func(_ context.Context, _ managedbot.Manager, _ managedbot.API, _ []*tg.User, _ int64, _, _ string, reserve func() error) (*tg.User, error) {
+			if err := reserve(); err != nil {
+				t.Fatal(err)
+			}
+			if got := len(readManager().CreateAttempts); got != len(before.CreateAttempts)+1 {
+				t.Fatalf("reservations before Telegram call = %d", got)
+			}
+			return nil, test.result
+		}
+		started := time.Now()
+		err := create.register(context.Background(), vault, cfg, adminSession{id: 7}, nil, nil, -1)
+		if !errors.Is(err, test.result) {
+			t.Fatalf("register error = %v, want %v", err, test.result)
+		}
+		saved := readManager()
+		if len(saved.CreateAttempts) != test.wantSlots || !saved.CreateAttempts[0].Equal(prior) {
+			t.Fatalf("reservations after %v = %v", err, saved.CreateAttempts)
+		}
+		if delay := managedbot.CreateRetryAfter(err); delay > 0 {
+			if saved.CreateNotBefore.Before(started.Add(delay+time.Second)) || saved.CreateNotBefore.After(time.Now().Add(delay+time.Second)) {
+				t.Fatalf("incorrect Telegram deadline %s", saved.CreateNotBefore)
+			}
+			if !strings.Contains(err.Error(), saved.CreateNotBefore.Format(time.RFC3339Nano)) {
+				t.Fatalf("missing persisted retry time in %v", err)
+			}
+		}
+	}
+	deadline := readManager().CreateNotBefore
+	// The CLI should reject repeated attempts locally, before Telegram login.
+	for range 2 {
+		err := admin("create", []string{"--config", path, "--username", "new_bot", "--provider", "codex"})
+		if err == nil || !strings.Contains(err.Error(), deadline.Format(time.RFC3339Nano)) {
+			t.Fatalf("expected local cooldown until %s, got %v", deadline, err)
+		}
+	}
+	if saved := readManager(); !saved.CreateNotBefore.Equal(deadline) || len(saved.CreateAttempts) != 2 {
+		t.Fatalf("blocked retries changed the cooldown or reservations: %v, %v", saved.CreateNotBefore, saved.CreateAttempts)
 	}
 }
 
@@ -169,8 +259,14 @@ func TestAdminCreateUpdateAndDeleteWithMockedTelegramBoundaries(t *testing.T) {
 		return nil, nil
 	}
 	created := false
-	createRemoteProjectBot = func(_ context.Context, gotManager managedbot.Manager, _ managedbot.API, _ []*tg.User, owner int64, name, username string) (*tg.User, error) {
+	createRemoteProjectBot = func(_ context.Context, gotManager managedbot.Manager, _ managedbot.API, _ []*tg.User, owner int64, name, username string, reserve func() error) (*tg.User, error) {
 		created = true
+		if reserve == nil {
+			t.Fatal("creation reservation was not provided")
+		}
+		if err := reserve(); err != nil {
+			t.Fatal(err)
+		}
 		if gotManager.ID != 999 || owner != 7 || name != "Child" || username != "child_bot" {
 			t.Fatalf("create args manager=%+v owner=%d name=%q username=%q", gotManager, owner, name, username)
 		}
@@ -481,8 +577,14 @@ func TestRegisterCanRefreshCreatedBotAfterInitialTokenLookupFailure(t *testing.T
 		t.Fatal(err)
 	}
 	createCalls, refreshCalls := 0, 0
-	createRemoteProjectBot = func(_ context.Context, got managedbot.Manager, _ managedbot.API, _ []*tg.User, owner int64, _, _ string) (*tg.User, error) {
+	createRemoteProjectBot = func(_ context.Context, got managedbot.Manager, _ managedbot.API, _ []*tg.User, owner int64, _, _ string, reserve func() error) (*tg.User, error) {
 		createCalls++
+		if reserve == nil {
+			t.Fatal("creation reservation was not provided")
+		}
+		if err := reserve(); err != nil {
+			t.Fatal(err)
+		}
 		if got.ID != manager.ID || owner != manager.OwnerID {
 			t.Fatalf("create manager/owner = %+v/%d", got, owner)
 		}
@@ -522,5 +624,9 @@ func TestRegisterCanRefreshCreatedBotAfterInitialTokenLookupFailure(t *testing.T
 	}
 	if createCalls != 1 || refreshCalls != 2 {
 		t.Fatalf("create calls = %d, refresh calls = %d", createCalls, refreshCalls)
+	}
+	var saved managedbot.Manager
+	if err := vault.Load("manager", &saved); err != nil || len(saved.CreateAttempts) != 1 {
+		t.Fatalf("creation followed by token refresh used %d slots, error = %v", len(saved.CreateAttempts), err)
 	}
 }

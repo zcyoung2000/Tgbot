@@ -27,10 +27,33 @@ func TestCreateRejectsExistingBotBeforeTokenLookup(t *testing.T) {
 	}
 }
 
-func TestCreateHonorsPersistedCreationReservation(t *testing.T) {
+func TestCreateHonorsPersistedCooldown(t *testing.T) {
 	manager := Manager{CreateNotBefore: time.Now().Add(time.Hour)}
-	if _, err := manager.Create(context.Background(), nil, nil, 0, "New", "new_bot"); err == nil || !strings.Contains(err.Error(), "创建节奏控制") {
+	if _, err := manager.Create(context.Background(), nil, nil, 0, "New", "new_bot"); err == nil || !strings.Contains(err.Error(), "创建冷却") || CreateRetryAfter(err) <= 0 {
 		t.Fatalf("creation reservation was not enforced: %v", err)
+	}
+}
+
+func TestCreateLimitUsesLaterDeadline(t *testing.T) {
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	var manager Manager
+	for range 5 {
+		var err error
+		manager, err = manager.ReserveCreation(now)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	manager.CreateNotBefore = now.Add(time.Hour)
+	if err := manager.CheckCreateLimit(now); CreateRetryAfter(err) != 4*time.Hour {
+		t.Fatalf("short server wait should respect the local window: %v", err)
+	}
+	manager.CreateNotBefore = now.Add(6 * time.Hour)
+	if err := manager.CheckCreateLimit(now); CreateRetryAfter(err) != 6*time.Hour {
+		t.Fatalf("long server wait should override the local window: %v", err)
+	}
+	if err := manager.CheckCreateLimit(manager.CreateNotBefore); err != nil {
+		t.Fatalf("expired cooldown: %v", err)
 	}
 }
 
@@ -238,17 +261,34 @@ func TestConfigureAndCreateRejectManagerAndTelegramFailures(t *testing.T) {
 		}
 	}
 	api := managedAPI{available: false}
-	if _, err := manager.Create(context.Background(), api, bots, 7, "New", "new_bot"); err == nil || !strings.Contains(err.Error(), "已被占用或不可用") {
+	reserveErr := errors.New("cannot persist reservation")
+	reservations := 0
+	create := func() error {
+		_, err := manager.CreateWithReservation(context.Background(), api, bots, 7, "New", "new_bot", func() error {
+			reservations++
+			return reserveErr
+		})
+		return err
+	}
+	if err := create(); err == nil || !strings.Contains(err.Error(), "已被占用或不可用") {
 		t.Fatalf("unavailable username error = %v", err)
 	}
 	api.available = true
 	api.checkErr = errors.New("rpc")
-	if _, err := manager.Create(context.Background(), api, bots, 7, "New", "new_bot"); err == nil {
+	if err := create(); err == nil {
 		t.Fatal("accepted username check error")
 	}
+	api.checkErr = tgerr.New(420, "FLOOD_PREMIUM_WAIT_3601")
+	if err := create(); CreateRetryAfter(err) != 3601*time.Second || !strings.Contains(err.Error(), "3601 秒") || reservations != 0 {
+		t.Fatalf("username check flood wait = %v, reservations = %d", err, reservations)
+	}
 	api.checkErr = nil
+	if err := create(); !errors.Is(err, reserveErr) || reservations != 1 {
+		t.Fatalf("reservation failure = %v, reservations = %d", err, reservations)
+	}
 	api.createErr = tgerr.New(400, "USERNAME_OCCUPIED")
-	if _, err := manager.Create(context.Background(), api, bots, 7, "New", "new_bot"); err == nil || !strings.Contains(err.Error(), "用户名已被占用") {
+	var rejected *CreateError
+	if _, err := manager.Create(context.Background(), api, bots, 7, "New", "new_bot"); !errors.As(err, &rejected) || !rejected.Rejected || !strings.Contains(err.Error(), "用户名已被占用") {
 		t.Fatalf("classified create error = %v", err)
 	}
 	api.createErr = tgerr.New(420, "FLOOD_WAIT_3600")
@@ -258,6 +298,10 @@ func TestConfigureAndCreateRejectManagerAndTelegramFailures(t *testing.T) {
 	api.createErr = tgerr.New(400, "BOT_CREATE_LIMIT_EXCEEDED")
 	if _, err := manager.Create(context.Background(), api, bots, 7, "New", "new_bot"); err == nil || !strings.Contains(err.Error(), "数量已达到") {
 		t.Fatalf("classified bot count limit = %v", err)
+	}
+	api.createErr = tgerr.New(500, "INTERNAL")
+	if _, err := manager.Create(context.Background(), api, bots, 7, "New", "new_bot"); err == nil || !strings.Contains(err.Error(), "可能已创建") {
+		t.Fatalf("uncertain server error = %v", err)
 	}
 	api.createErr = errors.New("unknown")
 	if _, err := manager.Create(context.Background(), api, bots, 7, "New", "new_bot"); err == nil || !strings.Contains(err.Error(), "可能已创建") {

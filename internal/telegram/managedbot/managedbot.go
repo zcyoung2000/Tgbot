@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -32,12 +33,59 @@ type botFatherAPI interface {
 type Manager struct {
 	OwnerID, ID     int64
 	Token           string
-	CreateNotBefore time.Time `json:"create_not_before,omitempty"`
+	CreateNotBefore time.Time   `json:"create_not_before,omitempty"`
+	CreateAttempts  []time.Time `json:"create_attempts,omitempty"`
+}
+
+// Local policy. Telegram may impose a separate FLOOD_WAIT at any time.
+const (
+	createWindow = 4 * time.Hour
+	createLimit  = 5
+)
+
+func (m Manager) CheckCreateLimit(now time.Time) error {
+	// Older credentials only have CreateNotBefore. Honor their deadline once.
+	retryAt := m.CreateNotBefore
+	reason := "Bot 创建冷却中"
+	if n := len(m.CreateAttempts); n >= createLimit {
+		// Reservations are stored oldest first, including across clock changes.
+		available := m.CreateAttempts[n-createLimit].Add(createWindow)
+		if available.After(now) && available.After(retryAt) {
+			retryAt = available
+			reason = fmt.Sprintf("本地 %.0f 小时内的 %d 个 Bot 创建名额已用完", createWindow.Hours(), createLimit)
+		}
+	}
+	if !retryAt.After(now) {
+		return nil
+	}
+	return &CreateError{
+		Message:    fmt.Sprintf("%s，请在 %s 后重试", reason, retryAt.Format(time.RFC3339Nano)),
+		RetryAfter: retryAt.Sub(now),
+	}
+}
+
+// ReserveCreation returns a copy so a confirmed rejection can restore the
+// original record without disturbing any earlier reservations.
+func (m Manager) ReserveCreation(now time.Time) (Manager, error) {
+	if err := m.CheckCreateLimit(now); err != nil {
+		return m, err
+	}
+	cutoff := now.Add(-createWindow)
+	recent := make([]time.Time, 0, createLimit)
+	for _, at := range m.CreateAttempts {
+		if at.After(cutoff) {
+			recent = append(recent, at)
+		}
+	}
+	m.CreateAttempts = append(recent, now.UTC())
+	slices.SortFunc(m.CreateAttempts, time.Time.Compare)
+	return m, nil
 }
 
 type CreateError struct {
 	Message    string
 	RetryAfter time.Duration
+	Rejected   bool // Telegram confirmed that this request did not create a Bot.
 }
 
 func (e *CreateError) Error() string { return e.Message }
@@ -48,6 +96,14 @@ func CreateRetryAfter(err error) time.Duration {
 		return 0
 	}
 	return createErr.RetryAfter
+}
+
+func createFloodWait(delay time.Duration) *CreateError {
+	return &CreateError{
+		Message:    fmt.Sprintf("Telegram 限制了 Bot 创建频率，请等待 %s 后再试", formatWait(int64(delay/time.Second))),
+		RetryAfter: delay,
+		Rejected:   true,
+	}
 }
 
 var usernamePattern = regexp.MustCompile("^[a-zA-Z0-9_]{2,29}[bB][oO][tT]$")
@@ -165,8 +221,14 @@ func Configure(ctx context.Context, bots []*tg.User, owner int64, token string) 
 
 // A username match is never evidence of creation, even for the same manager.
 func (m Manager) Create(ctx context.Context, api API, bots []*tg.User, owner int64, name, username string) (*tg.User, error) {
-	if m.CreateNotBefore.After(time.Now()) {
-		return nil, &CreateError{Message: fmt.Sprintf("本地创建节奏控制中，请在 %s 后再创建下一个 Bot", m.CreateNotBefore.Format(time.RFC3339))}
+	return m.CreateWithReservation(ctx, api, bots, owner, name, username, nil)
+}
+
+// CreateWithReservation calls reserve after all preflight checks, immediately
+// before the one RPC that can create a Bot.
+func (m Manager) CreateWithReservation(ctx context.Context, api API, bots []*tg.User, owner int64, name, username string, reserve func() error) (*tg.User, error) {
+	if err := m.CheckCreateLimit(time.Now()); err != nil {
+		return nil, err
 	}
 	if err := Validate(name, username); err != nil {
 		return nil, err
@@ -186,33 +248,42 @@ func (m Manager) Create(ctx context.Context, api API, bots []*tg.User, owner int
 	}
 	available, err := api.BotsCheckUsername(ctx, &tg.BotsCheckUsernameRequest{Username: username})
 	if err != nil {
+		if delay, ok := tgerr.AsFloodWait(err); ok {
+			return nil, createFloodWait(delay)
+		}
 		return nil, errors.New("Telegram 用户名可用性检查失败，尚未发送创建请求，请稍后重试")
 	}
 	if !available {
 		return nil, errors.New("该 Telegram 用户名已被占用或不可用，请换一个用户名")
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if reserve != nil {
+		if err := reserve(); err != nil {
+			return nil, err
+		}
+	}
 	created, err := api.BotsCreateBot(ctx, &tg.BotsCreateBotRequest{Name: name, Username: username, ManagerID: manager.AsInput()})
 	if err != nil {
-		if rpc, ok := tgerr.As(err); ok {
-			name := rpc.Type
-			switch {
-			case name == "BOT_CREATE_LIMIT_EXCEEDED":
-				return nil, &CreateError{Message: "Telegram Bot 数量已达到当前账号上限，请删除不再使用的 Bot 或使用有更高额度的账号"}
-			case name == "USERNAME_OCCUPIED":
-				return nil, &CreateError{Message: "Telegram 用户名已被占用，请换一个以 bot 结尾的用户名"}
-			case name == "USERNAME_INVALID":
-				return nil, &CreateError{Message: "Telegram 判定 Bot 用户名无效，请检查用户名格式"}
-			case name == "MANAGER_PERMISSION_MISSING":
-				return nil, &CreateError{Message: "Manager Bot 缺少创建 Bot 的权限，请检查 Bot Management Mode"}
-			case name == "FLOOD_WAIT" || name == "FLOOD_PREMIUM_WAIT":
-				seconds := int64(rpc.Argument)
-				if seconds < 0 {
-					seconds = 0
-				}
-				return nil, &CreateError{Message: fmt.Sprintf("Telegram 限制了 Bot 创建频率，请等待 %s 后再试", formatWait(seconds)), RetryAfter: time.Duration(seconds) * time.Second}
+		if delay, ok := tgerr.AsFloodWait(err); ok {
+			return nil, createFloodWait(delay)
+		}
+		if rpc, ok := tgerr.As(err); ok && rpc.Code >= 400 && rpc.Code < 500 {
+			rejected := &CreateError{Rejected: true}
+			switch rpc.Type {
+			case "BOT_CREATE_LIMIT_EXCEEDED":
+				rejected.Message = "Telegram Bot 数量已达到当前账号上限，请删除不再使用的 Bot 或使用有更高额度的账号"
+			case "USERNAME_OCCUPIED":
+				rejected.Message = "Telegram 用户名已被占用，请换一个以 bot 结尾的用户名"
+			case "USERNAME_INVALID":
+				rejected.Message = "Telegram 判定 Bot 用户名无效，请检查用户名格式"
+			case "MANAGER_PERMISSION_MISSING":
+				rejected.Message = "Manager Bot 缺少创建 Bot 的权限，请检查 Bot Management Mode"
 			default:
-				return nil, &CreateError{Message: fmt.Sprintf("Telegram 拒绝创建 Bot (%s)", name)}
+				rejected.Message = fmt.Sprintf("Telegram 拒绝创建 Bot (%s)", rpc.Type)
 			}
+			return nil, rejected
 		}
 		return nil, errors.New("Telegram 创建请求未确认，Bot 可能已创建。请先检查 Telegram 账号名下的 Bot，再决定是否重试")
 	}
@@ -224,15 +295,13 @@ func (m Manager) Create(ctx context.Context, api API, bots []*tg.User, owner int
 }
 
 func formatWait(seconds int64) string {
-	if seconds < 60 {
-		return fmt.Sprintf("%d 秒", seconds)
+	if seconds >= 3600 && seconds%3600 == 0 {
+		return fmt.Sprintf("%d 小时", seconds/3600)
 	}
-	minutes := (seconds + 59) / 60
-	if minutes < 60 {
-		return fmt.Sprintf("%d 分钟", minutes)
+	if seconds >= 60 && seconds%60 == 0 {
+		return fmt.Sprintf("%d 分钟", seconds/60)
 	}
-	hours := (minutes + 59) / 60
-	return fmt.Sprintf("%d 小时", hours)
+	return fmt.Sprintf("%d 秒", seconds)
 }
 
 func (m Manager) Refresh(ctx context.Context, bots []*tg.User, owner, id int64) (string, error) {
