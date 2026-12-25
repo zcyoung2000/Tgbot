@@ -58,6 +58,26 @@ func TestTurnFallsBackToFreshSessionWhenResumeIsRejected(t *testing.T) {
 	}
 }
 
+func TestTurnDoesNotCreateFreshSessionWhenRecoveryResumeFails(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test installs a Python script as the fake CLI")
+	}
+	binDir := t.TempDir()
+	cli := filepath.Join(binDir, "agy")
+	script, err := os.ReadFile(filepath.Join("testdata", "fake_agy.py"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cli, script, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	_, err = New("").Turn(context.Background(), provider.TurnInput{Prompt: "continue", CWD: t.TempDir(), Cursor: json.RawMessage("\"expired-session\""), RequireResume: true}, nil)
+	if err == nil || !strings.Contains(err.Error(), "resume Antigravity session after restart") {
+		t.Fatalf("missing-session recovery error = %v", err)
+	}
+}
+
 func TestACPMCPServersUseRequiredStdioShape(t *testing.T) {
 	servers, err := acpMCPServers([]provider.MCPServer{{Name: "filesystem", Command: os.Args[0], Args: []string{"--serve"}, Env: map[string]string{"MODE": "read-only"}}})
 	if err != nil {

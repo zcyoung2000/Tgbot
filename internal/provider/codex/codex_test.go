@@ -181,6 +181,23 @@ func TestTurnFallsBackWhenStoredThreadNoLongerExists(t *testing.T) {
 	}
 }
 
+func TestTurnDoesNotRestartMissingThreadDuringRecovery(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test installs a shell script as the fake CLI")
+	}
+	binDir := t.TempDir()
+	cli := filepath.Join(binDir, "codex")
+	script := "#!/bin/sh\ncase \" $* \" in *\" resume \"*) echo 'Error: no conversation found with id expired-thread' >&2; exit 1;; esac\nexit 2\n"
+	if err := os.WriteFile(cli, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	_, err := New().Turn(context.Background(), provider.TurnInput{Prompt: "continue", CWD: t.TempDir(), Cursor: []byte("\"expired-thread\""), RequireResume: true}, nil)
+	if err == nil || !strings.Contains(err.Error(), "resume Codex session after restart") {
+		t.Fatalf("missing-thread recovery error = %v", err)
+	}
+}
+
 func TestTurnEmitsToolOutputAndPartialText(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("test installs a shell script as the fake CLI")

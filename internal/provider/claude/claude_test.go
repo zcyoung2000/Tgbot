@@ -150,6 +150,23 @@ func TestTurnFallsBackWhenSessionIsUnavailable(t *testing.T) {
 	}
 }
 
+func TestTurnDoesNotRestartMissingSessionDuringRecovery(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test installs a shell script as the fake CLI")
+	}
+	binDir := t.TempDir()
+	cli := filepath.Join(binDir, "claude")
+	script := "#!/bin/sh\nIFS= read -r prompt || exit 2\necho 'Error: session not found' >&2\nexit 1\n"
+	if err := os.WriteFile(cli, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	_, err := New().Turn(context.Background(), provider.TurnInput{Prompt: "continue", Cursor: []byte("\"old-session\""), CWD: t.TempDir(), RequireResume: true}, nil)
+	if err == nil || !strings.Contains(err.Error(), "resume Claude session after restart") {
+		t.Fatalf("missing-session recovery error = %v", err)
+	}
+}
+
 func TestSessionUnavailableRecognizesClaudeErrors(t *testing.T) {
 	for _, message := range []string{"session not found", "conversation not found", "invalid session id", "No conversation found with session ID: abc"} {
 		if !sessionUnavailable(strings.ToUpper(message)) {
