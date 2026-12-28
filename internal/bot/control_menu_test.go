@@ -23,6 +23,7 @@ type menuTestRuntime struct {
 	sent    *[]string
 	markups *[]string
 	answers *[]string
+	deleted *[]string
 	close   func()
 }
 
@@ -36,6 +37,7 @@ func newMenuTestRuntime(t *testing.T) *menuTestRuntime {
 	var sent []string
 	var markups []string
 	var answers []string
+	var deleted []string
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		method := filepath.Base(request.URL.Path)
 		switch method {
@@ -50,6 +52,11 @@ func newMenuTestRuntime(t *testing.T) *menuTestRuntime {
 		case "answerCallbackQuery":
 			_ = request.ParseMultipartForm(1 << 20)
 			answers = append(answers, request.FormValue("text"))
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
+		case "deleteMessage":
+			_ = request.ParseMultipartForm(1 << 20)
+			deleted = append(deleted, request.FormValue("message_id"))
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
 		default:
@@ -69,7 +76,7 @@ func newMenuTestRuntime(t *testing.T) *menuTestRuntime {
 	}
 	closeFn := func() { api.Close(); _ = persistence.Close() }
 	t.Cleanup(closeFn)
-	return &menuTestRuntime{runtime: runtime, sent: &sent, markups: &markups, answers: &answers, close: closeFn}
+	return &menuTestRuntime{runtime: runtime, sent: &sent, markups: &markups, answers: &answers, deleted: &deleted, close: closeFn}
 }
 
 func TestMainInlineKeyboardLayout(t *testing.T) {
@@ -297,5 +304,113 @@ func TestStopProgressCallbackTargetsMatchingActiveJob(t *testing.T) {
 	}
 	if !runtime.requestStopJob(77) || !cancelled {
 		t.Fatal("failed to stop matching job ID")
+	}
+}
+
+func TestLegacyReplyKeyboardButtonsRemoveKeyboardAndNeverTriggerAgent(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Hide menu removes legacy reply keyboard, persists cleared flag, and queues nothing.
+	hideFixture := newMenuTestRuntime(t)
+	hideFixture.runtime.handleUpdate(ctx, hideFixture.runtime.telegram, &models.Update{
+		ID: 1,
+		Message: &models.Message{
+			ID:   1,
+			From: &models.User{ID: 42},
+			Chat: models.Chat{ID: 42, Type: "private"},
+			Text: "Hide menu",
+		},
+	})
+	if len(*hideFixture.sent) != 1 || !strings.Contains((*hideFixture.sent)[0], "Menu hidden") {
+		t.Fatalf("Hide menu sent = %#v", *hideFixture.sent)
+	}
+	if !strings.Contains((*hideFixture.markups)[0], `"remove_keyboard":true`) {
+		t.Fatalf("Hide menu markup = %s", (*hideFixture.markups)[0])
+	}
+	if jobs, err := hideFixture.runtime.store.QueuedJobs(ctx); err != nil || len(jobs) != 0 {
+		t.Fatalf("Hide menu queued jobs = %#v, err=%v", jobs, err)
+	}
+	var cleared bool
+	if found, err := hideFixture.runtime.store.GetState(ctx, legacyReplyKeyboardClearedKey, &cleared); err != nil || !found || !cleared {
+		t.Fatalf("cleared flag = %v, found=%v, err=%v", cleared, found, err)
+	}
+
+	// Hide menu should also win over custom-model mode.
+	hideFixture.runtime.control = controlMenuState{mode: "custom-model", modelProvider: "codex"}
+	hideFixture.runtime.handleUpdate(ctx, hideFixture.runtime.telegram, &models.Update{
+		ID: 2,
+		Message: &models.Message{
+			ID:   2,
+			From: &models.User{ID: 42},
+			Chat: models.Chat{ID: 42, Type: "private"},
+			Text: "Hide menu",
+		},
+	})
+	var model string
+	if found, err := hideFixture.runtime.store.GetState(ctx, "selected_model_codex", &model); err != nil || found {
+		t.Fatalf("Hide menu should not set model, got %q (found=%v, err=%v)", model, found, err)
+	}
+
+	// 2. Remaining legacy ReplyKeyboard buttons remove keyboard, show inline controls, and queue nothing.
+	labels := []string{
+		"Provider · codex",
+		"Model · default",
+		"← Back",
+		"Use provider default",
+		"Enter model ID",
+	}
+	for i, label := range labels {
+		f := newMenuTestRuntime(t)
+		f.runtime.handleUpdate(ctx, f.runtime.telegram, &models.Update{
+			ID: int64(i + 1),
+			Message: &models.Message{
+				ID:   i + 1,
+				From: &models.User{ID: 42},
+				Chat: models.Chat{ID: 42, Type: "private"},
+				Text: label,
+			},
+		})
+		if len(*f.markups) < 2 || !strings.Contains((*f.markups)[0], `"remove_keyboard":true`) {
+			t.Fatalf("%q did not remove legacy keyboard first: markups=%#v", label, *f.markups)
+		}
+		if len(*f.deleted) != 1 {
+			t.Fatalf("%q did not delete helper keyboard-removal message: deleted=%#v", label, *f.deleted)
+		}
+		if !strings.Contains((*f.markups)[len(*f.markups)-1], `"inline_keyboard"`) {
+			t.Fatalf("%q did not send inline controls: markups=%#v", label, *f.markups)
+		}
+		if jobs, err := f.runtime.store.QueuedJobs(ctx); err != nil || len(jobs) != 0 {
+			t.Fatalf("%q queued jobs = %#v, err=%v", label, jobs, err)
+		}
+	}
+
+	// 3. /menu sends ReplyKeyboardRemove exactly once per Bot (and deletes helper message).
+	menuFixture := newMenuTestRuntime(t)
+	menuFixture.runtime.handleUpdate(ctx, menuFixture.runtime.telegram, &models.Update{
+		ID: 1,
+		Message: &models.Message{
+			ID:   1,
+			From: &models.User{ID: 42},
+			Chat: models.Chat{ID: 42, Type: "private"},
+			Text: "/menu",
+		},
+	})
+	if len(*menuFixture.markups) != 2 || !strings.Contains((*menuFixture.markups)[0], `"remove_keyboard":true`) || !strings.Contains((*menuFixture.markups)[1], `"inline_keyboard"`) {
+		t.Fatalf("first /menu markups = %#v", *menuFixture.markups)
+	}
+	if len(*menuFixture.deleted) != 1 {
+		t.Fatalf("first /menu deleted = %#v, want 1", *menuFixture.deleted)
+	}
+	menuFixture.runtime.handleUpdate(ctx, menuFixture.runtime.telegram, &models.Update{
+		ID: 2,
+		Message: &models.Message{
+			ID:   2,
+			From: &models.User{ID: 42},
+			Chat: models.Chat{ID: 42, Type: "private"},
+			Text: "/menu",
+		},
+	})
+	if len(*menuFixture.markups) != 3 || !strings.Contains((*menuFixture.markups)[2], `"inline_keyboard"`) || strings.Contains((*menuFixture.markups)[2], `"remove_keyboard"`) {
+		t.Fatalf("second /menu should not send remove_keyboard again: markups=%#v", *menuFixture.markups)
 	}
 }

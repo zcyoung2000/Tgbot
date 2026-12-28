@@ -20,6 +20,16 @@ import (
 const (
 	modelsPerPage = 8
 
+	legacyReplyKeyboardClearedKey = "legacy_reply_keyboard_cleared"
+	legacyProviderPrefix          = "Provider · "
+	legacyModelPrefix             = "Model · "
+	legacyHideMenuButton          = "Hide menu"
+	legacyBackButton              = "← Back"
+	legacyPrevModelsButton        = "← Previous models"
+	legacyNextModelsButton        = "More models →"
+	legacyDefaultModelButton      = "Use provider default"
+	legacyEnterModelButton        = "Enter model ID"
+
 	cbMenu        = "ctl:menu"
 	cbClose       = "ctl:close"
 	cbProvider    = "ctl:prov"
@@ -320,24 +330,97 @@ func (r *Runtime) handleCallbackQuery(ctx context.Context, cb *models.CallbackQu
 	}
 }
 
+func (r *Runtime) removeLegacyReplyKeyboard(ctx context.Context, chatID int64) {
+	msg, err := r.sendRichMessage(ctx, chatID, plainRichMessage("Updated menu controls."), models.ReplyKeyboardRemove{RemoveKeyboard: true})
+	if err != nil {
+		return
+	}
+	if msg != nil && msg.ID > 0 {
+		_ = r.telegramRequest(ctx, chatID, func(requestCtx context.Context) error {
+			_, delErr := r.telegram.DeleteMessage(requestCtx, &tg.DeleteMessageParams{ChatID: chatID, MessageID: msg.ID})
+			return delErr
+		})
+	}
+	_ = r.store.SetState(ctx, legacyReplyKeyboardClearedKey, true)
+}
+
+func (r *Runtime) clearLegacyReplyKeyboardOnce(ctx context.Context, chatID int64) {
+	var cleared bool
+	found, err := r.store.GetState(ctx, legacyReplyKeyboardClearedKey, &cleared)
+	if err == nil && found && cleared {
+		return
+	}
+	r.removeLegacyReplyKeyboard(ctx, chatID)
+}
+
 func (r *Runtime) handleControlText(ctx context.Context, chatID int64, text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == legacyHideMenuButton {
+		r.clearControlState()
+		if _, err := r.sendRichMessage(ctx, chatID, plainRichMessage("Menu hidden. Use /menu to open inline controls."), models.ReplyKeyboardRemove{RemoveKeyboard: true}); err == nil {
+			_ = r.store.SetState(ctx, legacyReplyKeyboardClearedKey, true)
+		}
+		return true
+	}
+
 	r.controlMu.Lock()
 	state := r.control
 	if state.mode == "custom-model" && !strings.HasPrefix(text, "/") {
 		targetProvider, accountID := state.modelProvider, state.modelAccountID
 		r.control = controlMenuState{}
 		r.controlMu.Unlock()
-		if strings.EqualFold(strings.TrimSpace(text), "cancel") {
+		if strings.EqualFold(trimmed, "cancel") {
 			_, _ = r.sendRichMessage(ctx, chatID, plainRichMessage("Model unchanged."), r.mainKeyboard(ctx))
 			return true
 		}
-		r.applyMenuModel(ctx, chatID, targetProvider, accountID, strings.TrimSpace(text))
+		r.applyMenuModel(ctx, chatID, targetProvider, accountID, trimmed)
 		return true
 	}
 	if state.mode != "" {
 		r.control = controlMenuState{}
 	}
 	r.controlMu.Unlock()
+
+	switch {
+	case strings.HasPrefix(trimmed, legacyProviderPrefix):
+		r.removeLegacyReplyKeyboard(ctx, chatID)
+		r.showProviderMenu(ctx, chatID)
+		return true
+	case strings.HasPrefix(trimmed, legacyModelPrefix), trimmed == legacyPrevModelsButton, trimmed == legacyNextModelsButton:
+		r.removeLegacyReplyKeyboard(ctx, chatID)
+		r.showModelMenu(ctx, chatID)
+		return true
+	case trimmed == legacyBackButton:
+		r.removeLegacyReplyKeyboard(ctx, chatID)
+		_, _ = r.sendRichMessage(ctx, chatID, plainRichMessage("Provider, model, queue, and usage controls."), r.mainKeyboard(ctx))
+		return true
+	case trimmed == legacyDefaultModelButton:
+		r.removeLegacyReplyKeyboard(ctx, chatID)
+		selected, _ := r.selection(ctx)
+		accountID := ""
+		if selected == "antigravity" {
+			accountID = r.safeAntigravityAccount(ctx)
+		}
+		r.applyMenuModel(ctx, chatID, selected, accountID, "")
+		return true
+	case trimmed == legacyEnterModelButton:
+		r.removeLegacyReplyKeyboard(ctx, chatID)
+		selected, _ := r.selection(ctx)
+		accountID := ""
+		if selected == "antigravity" {
+			accountID = r.safeAntigravityAccount(ctx)
+		}
+		r.controlMu.Lock()
+		r.control = controlMenuState{mode: "custom-model", modelProvider: selected, modelAccountID: accountID}
+		r.controlMu.Unlock()
+		markup := models.InlineKeyboardMarkup{
+			InlineKeyboard: [][]models.InlineKeyboardButton{
+				{{Text: "Use provider default", CallbackData: cbDefaultMod}, {Text: "Cancel", CallbackData: cbMenu}},
+			},
+		}
+		_, _ = r.sendRichMessage(ctx, chatID, plainRichMessage("Send a model ID (one line, up to 128 characters) for the selected provider."), markup)
+		return true
+	}
 	return false
 }
 

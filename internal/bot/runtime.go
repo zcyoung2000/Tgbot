@@ -543,11 +543,13 @@ func (r *Runtime) handleUpdate(ctx context.Context, _ *tg.Bot, update *models.Up
 		command := normalizeSlashCommand(fields[0])
 		switch command {
 		case "/start", "/help":
+			r.clearLegacyReplyKeyboardOnce(ctx, m.Chat.ID)
 			selected, model := r.selection(ctx)
 			text := fmt.Sprintf("Ready. Provider: %s\nModel: %s\nSend a task, or use the buttons below to manage this Bot.", r.providerDisplayName(ctx, selected), modelLabel(model))
 			_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage(text), r.mainKeyboard(ctx))
 			return
 		case "/menu":
+			r.clearLegacyReplyKeyboardOnce(ctx, m.Chat.ID)
 			_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("Provider, model, queue, and usage controls."), r.mainKeyboard(ctx))
 			return
 		case "/panel":
