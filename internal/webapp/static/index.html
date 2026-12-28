@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
   <title>Tgbot Dashboard</title>
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <link rel="stylesheet" href="/static/style.css">
@@ -10,313 +10,431 @@
 <body>
   <div id="gate" class="gate hidden">
     <div class="card gate-card">
+      <div class="gate-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="3" y="4" width="18" height="14" rx="4"></rect>
+          <path d="M8 20h8"></path>
+          <circle cx="9.5" cy="11" r="1.2" fill="currentColor" stroke="none"></circle>
+          <circle cx="14.5" cy="11" r="1.2" fill="currentColor" stroke="none"></circle>
+        </svg>
+      </div>
       <h1 class="gate-title" data-i18n="app.title">Tgbot Dashboard</h1>
       <p id="gate-message" class="muted" data-i18n="gate.default">Open this page from your Telegram Bot using /panel or the Dashboard button.</p>
     </div>
   </div>
 
   <div id="app" class="app hidden">
-    <header class="topbar">
+    <header id="topbar" class="topbar">
       <div class="topbar-left">
         <span id="status-dot" class="dot dot-idle"></span>
         <span id="bot-title" class="bot-title">Bot</span>
         <select id="bot-switcher" class="bot-switcher hidden" aria-label="Switch bot" data-i18n-aria="aria.switchBot"></select>
       </div>
-      <div class="topbar-right row gap-sm">
-        <button id="lang-btn" class="btn btn-ghost btn-sm" type="button">中文</button>
-        <button id="refresh-btn" class="btn btn-ghost btn-sm" type="button" data-i18n="btn.refresh">Refresh</button>
+      <div class="topbar-right row gap-xs">
+        <button id="lang-btn" class="btn btn-tinted btn-sm" type="button">EN</button>
+        <button id="refresh-btn" class="btn btn-icon" type="button" aria-label="Refresh" data-i18n-aria="btn.refresh">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36"></path>
+            <polyline points="21 3 21 9 15 9"></polyline>
+          </svg>
+        </button>
       </div>
     </header>
 
-    <div id="toast" class="toast hidden" role="status"></div>
-
-    <main id="view-overview" class="view">
-      <section class="card">
-        <div class="card-head">
-          <h2 class="section-title" data-i18n="section.runtime">Runtime</h2>
-          <span id="live-indicator" class="badge badge-muted">Connecting</span>
-        </div>
-        <div id="active-state" class="active-state">
-          <div class="active-main">
-            <div id="active-title" class="active-title">Idle</div>
-            <div id="active-meta" class="muted small">Ready for tasks</div>
+    <div class="views-stage">
+      <main id="view-overview" class="view">
+        <section class="card runtime-card">
+          <div class="runtime-head">
+            <span class="section-inline" data-i18n="section.runtime">Runtime</span>
+            <span id="live-indicator" class="badge badge-muted">Connecting</span>
           </div>
-          <button id="stop-btn" class="btn btn-danger btn-sm hidden" type="button" data-i18n="btn.stop">Stop</button>
-        </div>
-        <div class="kv-grid">
-          <div class="kv"><span class="kv-label" data-i18n="label.provider">Provider</span><span id="ov-provider" class="kv-val">-</span></div>
-          <div class="kv"><span class="kv-label" data-i18n="label.model">Model</span><span id="ov-model" class="kv-val mono">-</span></div>
-          <div class="kv"><span class="kv-label" data-i18n="label.queue">Queue</span><span id="ov-queue" class="kv-val num">0</span></div>
-          <div class="kv"><span class="kv-label" data-i18n="label.schedules">Schedules</span><span id="ov-schedules" class="kv-val num">0</span></div>
-          <div class="kv"><span class="kv-label" data-i18n="label.timeout">Timeout</span><span id="ov-timeout" class="kv-val mono">-</span></div>
-          <div class="kv"><span class="kv-label" data-i18n="label.timezone">Timezone</span><span id="ov-timezone" class="kv-val mono">-</span></div>
-        </div>
-      </section>
-
-      <section class="card">
-        <div class="card-head">
-          <h2 class="section-title" data-i18n="section.providerModel">Provider and Model</h2>
-        </div>
-        <div id="provider-list" class="pill-group"></div>
-        <div class="divider"></div>
-        <div class="row gap-sm">
-          <input id="model-search" class="input" type="search" placeholder="Search or enter model ID" data-i18n-placeholder="ph.modelSearch">
-          <button id="load-models-btn" class="btn btn-ghost btn-sm" type="button" data-i18n="btn.catalog">Catalog</button>
-        </div>
-        <div class="row gap-sm mt-sm">
-          <button id="apply-model-btn" class="btn btn-primary btn-sm" type="button" data-i18n="btn.setModel">Set Model</button>
-          <button id="default-model-btn" class="btn btn-ghost btn-sm" type="button" data-i18n="btn.useDefault">Use Default</button>
-        </div>
-        <div id="model-list" class="list mt-sm hidden"></div>
-      </section>
-
-      <section class="card">
-        <div class="card-head">
-          <h2 class="section-title" data-i18n="section.queueOutbox">Queue and Outbox</h2>
-          <button id="retry-outbox-btn" class="btn btn-ghost btn-sm hidden" type="button" data-i18n="btn.retryOutbox">Retry Outbox</button>
-        </div>
-        <div id="queue-list" class="list"></div>
-        <div id="outbox-list" class="list mt-sm"></div>
-      </section>
-
-      <section class="card">
-        <div class="card-head">
-          <h2 class="section-title" data-i18n="section.activity">Activity</h2>
-          <button id="clear-log-btn" class="btn btn-ghost btn-sm" type="button" data-i18n="btn.clear">Clear</button>
-        </div>
-        <div id="activity-log" class="activity-log mono small"></div>
-      </section>
-
-      <section class="card">
-        <div class="card-head">
-          <h2 class="section-title" data-i18n="section.conversation">Conversation</h2>
-        </div>
-        <div class="row gap-sm">
-          <button id="clear-history-btn" class="btn btn-ghost btn-sm" type="button" data-i18n="btn.clearHistory">Clear History</button>
-          <button id="reset-memory-btn" class="btn btn-danger-outline btn-sm" type="button" data-i18n="btn.resetMemory">Reset Memory</button>
-        </div>
-      </section>
-    </main>
-
-    <main id="view-schedules" class="view hidden">
-      <section class="card">
-        <div class="card-head">
-          <h2 class="section-title" data-i18n="section.scheduledTasks">Scheduled Tasks</h2>
-          <button id="toggle-sch-form-btn" class="btn btn-primary btn-sm" type="button" data-i18n="btn.new">New</button>
-        </div>
-        <form id="sch-form" class="form hidden">
-          <div class="field">
-            <label for="sch-kind" data-i18n="label.kind">Kind</label>
-            <select id="sch-kind" class="input">
-              <option value="reminder" data-i18n="opt.reminder">Reminder</option>
-              <option value="agent_turn" data-i18n="opt.agentTask">Agent Task</option>
-            </select>
-          </div>
-          <div class="field">
-            <label for="sch-name" data-i18n="label.name">Name</label>
-            <input id="sch-name" class="input" type="text" placeholder="Morning check" data-i18n-placeholder="ph.schName" required>
-          </div>
-          <div class="field">
-            <label for="sch-type" data-i18n="label.frequency">Frequency</label>
-            <select id="sch-type" class="input">
-              <option value="daily" data-i18n="opt.daily">Daily</option>
-              <option value="weekly" data-i18n="opt.weekly">Weekly</option>
-              <option value="once" data-i18n="opt.once">Once</option>
-              <option value="interval" data-i18n="opt.interval">Interval</option>
-            </select>
-          </div>
-          <div id="sch-weekly-days" class="field hidden">
-            <label data-i18n="label.days">Days</label>
-            <div class="pill-group" id="weekday-picker"></div>
-          </div>
-          <div id="sch-time-field" class="field">
-            <label for="sch-time" data-i18n="label.time">Time (HH:MM)</label>
-            <input id="sch-time" class="input mono" type="text" value="09:00" placeholder="09:00">
-          </div>
-          <div id="sch-once-field" class="field hidden">
-            <label for="sch-at" data-i18n="label.dateTime">Date and Time (YYYY-MM-DD HH:MM)</label>
-            <input id="sch-at" class="input mono" type="text" placeholder="2026-12-30 09:00">
-          </div>
-          <div id="sch-interval-field" class="field hidden">
-            <label for="sch-every" data-i18n="label.interval">Interval (e.g. 30m, 2h)</label>
-            <input id="sch-every" class="input mono" type="text" placeholder="1h">
-          </div>
-          <div class="row gap-sm">
-            <div class="field flex-1">
-              <label for="sch-tz" data-i18n="label.timezone">Timezone</label>
-              <input id="sch-tz" class="input mono" type="text" value="UTC" placeholder="Asia/Shanghai">
+          <div id="active-state" class="active-state">
+            <div class="active-main">
+              <div id="active-title" class="active-title">Idle</div>
+              <div id="active-meta" class="muted small">Ready for tasks</div>
             </div>
-            <div class="field flex-1">
-              <label for="sch-misfire" data-i18n="label.misfire">Misfire</label>
-              <select id="sch-misfire" class="input">
-                <option value="run_once">run_once</option>
-                <option value="skip">skip</option>
-              </select>
+            <button id="stop-btn" class="btn btn-danger btn-sm hidden" type="button" data-i18n="btn.stop">Stop</button>
+          </div>
+          <div class="kv-grid">
+            <div class="kv"><span class="kv-label" data-i18n="label.provider">Provider</span><span id="ov-provider" class="kv-val">-</span></div>
+            <div class="kv"><span class="kv-label" data-i18n="label.model">Model</span><span id="ov-model" class="kv-val mono">-</span></div>
+            <div class="kv"><span class="kv-label" data-i18n="label.queue">Queue</span><span id="ov-queue" class="kv-val num">0</span></div>
+            <div class="kv"><span class="kv-label" data-i18n="label.schedules">Schedules</span><span id="ov-schedules" class="kv-val num">0</span></div>
+            <div class="kv"><span class="kv-label" data-i18n="label.timeout">Timeout</span><span id="ov-timeout" class="kv-val mono">-</span></div>
+            <div class="kv"><span class="kv-label" data-i18n="label.timezone">Timezone</span><span id="ov-timezone" class="kv-val mono">-</span></div>
+          </div>
+        </section>
+
+        <section class="card-group">
+          <div class="card-group-head">
+            <h2 class="section-label" data-i18n="section.providerModel">Provider and Model</h2>
+          </div>
+          <div class="card">
+            <div id="provider-list" class="pill-group"></div>
+            <div class="divider"></div>
+            <div class="row gap-sm">
+              <input id="model-search" class="input" type="search" placeholder="Search or enter model ID" data-i18n-placeholder="ph.modelSearch">
+              <button id="load-models-btn" class="btn btn-tinted btn-sm" type="button" data-i18n="btn.catalog">Catalog</button>
+            </div>
+            <div class="row gap-sm mt-sm">
+              <button id="apply-model-btn" class="btn btn-primary btn-sm flex-1" type="button" data-i18n="btn.setModel">Set Model</button>
+              <button id="default-model-btn" class="btn btn-ghost btn-sm flex-1" type="button" data-i18n="btn.useDefault">Use Default</button>
+            </div>
+            <div id="model-list" class="list inset-list mt-sm hidden"></div>
+          </div>
+        </section>
+
+        <section class="card-group">
+          <div class="card-group-head">
+            <h2 class="section-label" data-i18n="section.queueOutbox">Queue and Outbox</h2>
+            <button id="retry-outbox-btn" class="btn btn-link btn-sm hidden" type="button" data-i18n="btn.retryOutbox">Retry Outbox</button>
+          </div>
+          <div class="card card-flush">
+            <div id="queue-list" class="list grouped-list"></div>
+            <div id="outbox-list" class="list grouped-list"></div>
+          </div>
+        </section>
+
+        <section class="card-group">
+          <div class="card-group-head">
+            <h2 class="section-label" data-i18n="section.activity">Activity</h2>
+            <button id="clear-log-btn" class="btn btn-link btn-sm" type="button" data-i18n="btn.clear">Clear</button>
+          </div>
+          <div class="card">
+            <div id="activity-log" class="activity-log mono small"></div>
+          </div>
+        </section>
+
+        <section class="card-group">
+          <div class="card-group-head">
+            <h2 class="section-label" data-i18n="section.conversation">Conversation</h2>
+          </div>
+          <div class="card">
+            <div class="row gap-sm">
+              <button id="clear-history-btn" class="btn btn-ghost btn-sm flex-1" type="button" data-i18n="btn.clearHistory">Clear History</button>
+              <button id="reset-memory-btn" class="btn btn-danger-outline btn-sm flex-1" type="button" data-i18n="btn.resetMemory">Reset Memory</button>
             </div>
           </div>
-          <div class="field">
-            <label id="sch-payload-label" for="sch-payload" data-i18n="label.reminderText">Reminder Text</label>
-            <textarea id="sch-payload" class="input textarea" rows="3" placeholder="Message or prompt" data-i18n-placeholder="ph.schPayload" required></textarea>
-          </div>
-          <div class="row gap-sm">
-            <button class="btn btn-primary btn-sm" type="submit" data-i18n="btn.create">Create</button>
-            <button id="cancel-sch-form-btn" class="btn btn-ghost btn-sm" type="button" data-i18n="btn.cancel">Cancel</button>
-          </div>
-        </form>
-        <div id="schedule-list" class="list mt-sm"></div>
-      </section>
-    </main>
+        </section>
+      </main>
 
-    <main id="view-usage" class="view hidden">
-      <section class="card">
-        <div class="segmented" id="usage-periods">
-          <button type="button" class="seg-btn" data-period="today" data-i18n="period.today">Today</button>
-          <button type="button" class="seg-btn active" data-period="week" data-i18n="period.week">7D</button>
-          <button type="button" class="seg-btn" data-period="month" data-i18n="period.month">30D</button>
-          <button type="button" class="seg-btn" data-period="all" data-i18n="period.all">All</button>
-        </div>
-        <div class="stats-grid mt-sm">
-          <div class="stat"><div class="stat-label" data-i18n="stat.turns">Turns</div><div id="u-turns" class="stat-val num">0</div></div>
-          <div class="stat"><div class="stat-label" data-i18n="stat.inputCached">Input / Cached</div><div id="u-input" class="stat-val num">0</div></div>
-          <div class="stat"><div class="stat-label" data-i18n="stat.outputReason">Output / Reason</div><div id="u-output" class="stat-val num">0</div></div>
-          <div class="stat"><div class="stat-label" data-i18n="stat.cost">Cost</div><div id="u-cost" class="stat-val num">$0.0000</div></div>
-        </div>
-      </section>
-      <section class="card">
-        <div class="card-head">
-          <h2 class="section-title" data-i18n="section.dailyTurns">Daily Turns (14D)</h2>
-          <span id="chart-hover" class="muted small mono"></span>
-        </div>
-        <div id="usage-chart" class="chart-wrap"></div>
-      </section>
-      <section class="card">
-        <div class="card-head"><h2 class="section-title" data-i18n="section.byProvider">By Provider</h2></div>
-        <div id="usage-providers" class="list"></div>
-      </section>
-    </main>
+      <main id="view-schedules" class="view hidden">
+        <section class="card-group">
+          <div class="card-group-head">
+            <h2 class="section-label" data-i18n="section.scheduledTasks">Scheduled Tasks</h2>
+            <button id="toggle-sch-form-btn" class="btn btn-primary btn-sm" type="button" data-i18n="btn.new">New</button>
+          </div>
+          <div class="card card-flush">
+            <div id="schedule-list" class="list grouped-list"></div>
+          </div>
+        </section>
+      </main>
 
-    <main id="view-config" class="view hidden">
-      <section class="card">
-        <div class="segmented" id="config-tabs">
+      <main id="view-usage" class="view hidden">
+        <section class="card">
+          <div class="segmented" id="usage-periods" role="tablist">
+            <div class="seg-thumb" aria-hidden="true"></div>
+            <button type="button" class="seg-btn" data-period="today" data-i18n="period.today">Today</button>
+            <button type="button" class="seg-btn active" data-period="week" data-i18n="period.week">7D</button>
+            <button type="button" class="seg-btn" data-period="month" data-i18n="period.month">30D</button>
+            <button type="button" class="seg-btn" data-period="all" data-i18n="period.all">All</button>
+          </div>
+          <div class="stats-grid mt-md">
+            <div class="stat"><div class="stat-label" data-i18n="stat.turns">Turns</div><div id="u-turns" class="stat-val num">0</div></div>
+            <div class="stat"><div class="stat-label" data-i18n="stat.cost">Cost</div><div id="u-cost" class="stat-val num">$0.0000</div></div>
+            <div class="stat"><div class="stat-label" data-i18n="stat.inputCached">Input / Cached</div><div id="u-input" class="stat-val stat-val-sm num">0</div></div>
+            <div class="stat"><div class="stat-label" data-i18n="stat.outputReason">Output / Reason</div><div id="u-output" class="stat-val stat-val-sm num">0</div></div>
+          </div>
+        </section>
+        <section class="card-group">
+          <div class="card-group-head">
+            <h2 class="section-label" data-i18n="section.dailyTurns">Daily Turns (14D)</h2>
+            <span id="chart-hover" class="muted small mono num"></span>
+          </div>
+          <div class="card">
+            <div id="usage-chart" class="chart-wrap"></div>
+          </div>
+        </section>
+        <section class="card-group">
+          <div class="card-group-head">
+            <h2 class="section-label" data-i18n="section.byProvider">By Provider</h2>
+          </div>
+          <div class="card card-flush">
+            <div id="usage-providers" class="list grouped-list"></div>
+          </div>
+        </section>
+      </main>
+
+      <main id="view-config" class="view hidden">
+        <div class="segmented" id="config-tabs" role="tablist">
+          <div class="seg-thumb" aria-hidden="true"></div>
           <button type="button" class="seg-btn active" data-sub="memory" data-i18n="sub.memory">Memory</button>
           <button type="button" class="seg-btn" data-sub="soul" data-i18n="sub.soul">Soul</button>
           <button type="button" class="seg-btn" data-sub="skills" data-i18n="sub.skills">Skills</button>
           <button type="button" class="seg-btn" data-sub="mcp" data-i18n="sub.mcp">MCP</button>
         </div>
 
-        <div id="cfg-memory" class="cfg-pane mt-sm">
+        <section id="cfg-memory" class="cfg-pane card">
           <textarea id="memory-editor" class="input textarea mono" rows="12" placeholder="MEMORY.md"></textarea>
           <div class="row gap-sm mt-sm">
-            <button id="save-memory-btn" class="btn btn-primary btn-sm" type="button" data-i18n="btn.saveMemory">Save Memory</button>
+            <button id="save-memory-btn" class="btn btn-primary btn-sm flex-1" type="button" data-i18n="btn.saveMemory">Save Memory</button>
           </div>
-        </div>
+        </section>
 
-        <div id="cfg-soul" class="cfg-pane mt-sm hidden">
+        <section id="cfg-soul" class="cfg-pane card hidden">
           <textarea id="soul-editor" class="input textarea" rows="10" placeholder="Bot system instructions" data-i18n-placeholder="ph.soul"></textarea>
           <div class="row gap-sm mt-sm">
-            <button id="save-soul-btn" class="btn btn-primary btn-sm" type="button" data-i18n="btn.saveReload">Save and Reload</button>
+            <button id="save-soul-btn" class="btn btn-primary btn-sm flex-1" type="button" data-i18n="btn.saveReload">Save and Reload</button>
           </div>
-        </div>
+        </section>
 
-        <div id="cfg-skills" class="cfg-pane mt-sm hidden">
-          <div class="row gap-sm">
-            <input id="skill-name-input" class="input mono" type="text" placeholder="skill-name">
-            <button id="new-skill-btn" class="btn btn-ghost btn-sm" type="button" data-i18n="btn.new">New</button>
-          </div>
-          <div id="skills-list" class="list mt-sm"></div>
-          <div id="skill-editor-wrap" class="mt-sm hidden">
-            <div class="card-head">
-              <span id="skill-editor-title" class="mono small">SKILL.md</span>
-              <button id="delete-skill-btn" class="btn btn-danger-outline btn-sm hidden" type="button" data-i18n="btn.delete">Delete</button>
-            </div>
-            <textarea id="skill-editor" class="input textarea mono" rows="12"></textarea>
-            <div class="row gap-sm mt-sm">
-              <button id="save-skill-btn" class="btn btn-primary btn-sm" type="button" data-i18n="btn.savePrivateSkill">Save Private Override</button>
-              <button id="close-skill-btn" class="btn btn-ghost btn-sm" type="button" data-i18n="btn.close">Close</button>
-            </div>
-          </div>
-        </div>
-
-        <div id="cfg-mcp" class="cfg-pane mt-sm hidden">
-          <div id="mcp-list" class="list"></div>
-          <div class="divider"></div>
-          <form id="mcp-form" class="form">
+        <section id="cfg-skills" class="cfg-pane hidden">
+          <div class="card">
             <div class="row gap-sm">
-              <input id="mcp-name" class="input flex-1 mono" type="text" placeholder="server-name" required>
-              <input id="mcp-cmd" class="input flex-1 mono" type="text" placeholder="command" data-i18n-placeholder="ph.mcpCmd" required>
+              <input id="skill-name-input" class="input mono" type="text" placeholder="skill-name">
+              <button id="new-skill-btn" class="btn btn-primary btn-sm" type="button" data-i18n="btn.new">New</button>
             </div>
-            <input id="mcp-args" class="input mono" type="text" placeholder="Args separated by spaces (optional)" data-i18n-placeholder="ph.mcpArgs">
-            <textarea id="mcp-env" class="input textarea mono" rows="2" placeholder="KEY=@env:VAR (one per line, optional)" data-i18n-placeholder="ph.mcpEnv"></textarea>
-            <button class="btn btn-primary btn-sm" type="submit" data-i18n="btn.addMcp">Add MCP Server</button>
-          </form>
-        </div>
-      </section>
-    </main>
+          </div>
+          <div class="card card-flush mt-sm">
+            <div id="skills-list" class="list grouped-list"></div>
+          </div>
+        </section>
 
-    <main id="view-files" class="view hidden">
-      <section class="card">
-        <div class="card-head">
-          <div id="file-breadcrumb" class="breadcrumb mono small"></div>
-          <button id="file-up-btn" class="btn btn-ghost btn-sm hidden" type="button" data-i18n="btn.up">Up</button>
-        </div>
-        <div id="file-list" class="list"></div>
-      </section>
-      <section id="file-preview-card" class="card hidden">
-        <div class="card-head">
-          <span id="file-preview-name" class="mono small"></span>
-          <div class="row gap-sm">
-            <button id="file-send-btn" class="btn btn-primary btn-sm" type="button" data-i18n="btn.sendToChat">Send to Chat</button>
-            <button id="file-close-btn" class="btn btn-ghost btn-sm" type="button" data-i18n="btn.close">Close</button>
+        <section id="cfg-mcp" class="cfg-pane hidden">
+          <div class="card card-flush">
+            <div id="mcp-list" class="list grouped-list"></div>
           </div>
-        </div>
-        <pre id="file-preview-body" class="code-preview mono small"></pre>
-      </section>
-    </main>
+          <div class="card mt-sm">
+            <form id="mcp-form" class="form">
+              <div class="row gap-sm">
+                <input id="mcp-name" class="input flex-1 mono" type="text" placeholder="server-name" required>
+                <input id="mcp-cmd" class="input flex-1 mono" type="text" placeholder="command" data-i18n-placeholder="ph.mcpCmd" required>
+              </div>
+              <input id="mcp-args" class="input mono" type="text" placeholder="Args separated by spaces (optional)" data-i18n-placeholder="ph.mcpArgs">
+              <textarea id="mcp-env" class="input textarea mono" rows="2" placeholder="KEY=@env:VAR (one per line, optional)" data-i18n-placeholder="ph.mcpEnv"></textarea>
+              <button class="btn btn-primary btn-sm" type="submit" data-i18n="btn.addMcp">Add MCP Server</button>
+            </form>
+          </div>
+        </section>
+      </main>
 
-    <main id="view-system" class="view hidden">
-      <section class="card">
-        <div class="card-head">
-          <h2 class="section-title" data-i18n="section.allBots">All Bots</h2>
-          <button id="sys-reload-btn" class="btn btn-ghost btn-sm" type="button" data-i18n="btn.reloadAll">Reload All</button>
-        </div>
-        <div id="sys-bots-list" class="list"></div>
-      </section>
-      <section class="card">
-        <div class="card-head">
-          <h2 class="section-title" data-i18n="section.globalSkills">Global Skills</h2>
-          <button id="new-global-skill-btn" class="btn btn-ghost btn-sm" type="button" data-i18n="btn.new">New</button>
-        </div>
-        <div id="global-skills-list" class="list"></div>
-        <div id="global-skill-editor-wrap" class="mt-sm hidden">
-          <div class="row gap-sm">
-            <input id="global-skill-name" class="input mono flex-1" type="text" placeholder="skill-name">
-            <button id="delete-global-skill-btn" class="btn btn-danger-outline btn-sm hidden" type="button" data-i18n="btn.delete">Delete</button>
+      <main id="view-files" class="view hidden">
+        <section class="card-group">
+          <div class="card-group-head">
+            <div id="file-breadcrumb" class="breadcrumb mono small"></div>
+            <button id="file-up-btn" class="btn btn-link btn-sm hidden" type="button" data-i18n="btn.up">Up</button>
           </div>
-          <textarea id="global-skill-editor" class="input textarea mono mt-sm" rows="10"></textarea>
-          <div class="row gap-sm mt-sm">
-            <button id="save-global-skill-btn" class="btn btn-primary btn-sm" type="button" data-i18n="btn.saveGlobalSkill">Save Global Skill</button>
-            <button id="close-global-skill-btn" class="btn btn-ghost btn-sm" type="button" data-i18n="btn.close">Close</button>
+          <div class="card card-flush">
+            <div id="file-list" class="list grouped-list"></div>
           </div>
-        </div>
-      </section>
-      <section class="card">
-        <div class="card-head">
-          <h2 class="section-title" data-i18n="section.doctor">Doctor</h2>
-          <button id="sys-doctor-btn" class="btn btn-ghost btn-sm" type="button" data-i18n="btn.run">Run</button>
-        </div>
-        <div id="sys-doctor-list" class="list"></div>
-      </section>
-    </main>
+        </section>
+      </main>
+
+      <main id="view-system" class="view hidden">
+        <section class="card-group">
+          <div class="card-group-head">
+            <h2 class="section-label" data-i18n="section.allBots">All Bots</h2>
+            <button id="sys-reload-btn" class="btn btn-link btn-sm" type="button" data-i18n="btn.reloadAll">Reload All</button>
+          </div>
+          <div class="card card-flush">
+            <div id="sys-bots-list" class="list grouped-list"></div>
+          </div>
+        </section>
+        <section class="card-group">
+          <div class="card-group-head">
+            <h2 class="section-label" data-i18n="section.globalSkills">Global Skills</h2>
+            <button id="new-global-skill-btn" class="btn btn-primary btn-sm" type="button" data-i18n="btn.new">New</button>
+          </div>
+          <div class="card card-flush">
+            <div id="global-skills-list" class="list grouped-list"></div>
+          </div>
+        </section>
+        <section class="card-group">
+          <div class="card-group-head">
+            <h2 class="section-label" data-i18n="section.doctor">Doctor</h2>
+            <button id="sys-doctor-btn" class="btn btn-tinted btn-sm" type="button" data-i18n="btn.run">Run</button>
+          </div>
+          <div class="card card-flush">
+            <div id="sys-doctor-list" class="list grouped-list"></div>
+          </div>
+        </section>
+      </main>
+    </div>
 
     <nav class="tabbar" aria-label="Navigation" data-i18n-aria="aria.nav">
-      <button type="button" class="tab-btn active" data-view="overview" data-i18n="tab.home">Home</button>
-      <button type="button" class="tab-btn" data-view="schedules" data-i18n="tab.tasks">Tasks</button>
-      <button type="button" class="tab-btn" data-view="usage" data-i18n="tab.usage">Usage</button>
-      <button type="button" class="tab-btn" data-view="config" data-i18n="tab.config">Config</button>
-      <button type="button" class="tab-btn" data-view="files" data-i18n="tab.files">Files</button>
-      <button type="button" class="tab-btn hidden" id="tab-system" data-view="system" data-i18n="tab.system">System</button>
+      <div class="tab-indicator" aria-hidden="true"></div>
+      <button type="button" class="tab-btn active" data-view="overview">
+        <svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="3 12 7 12 10 5 14 19 17 12 21 12"></polyline>
+        </svg>
+        <span data-i18n="tab.home">Status</span>
+      </button>
+      <button type="button" class="tab-btn" data-view="schedules">
+        <svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="9"></circle>
+          <polyline points="12 7 12 12 15.5 14"></polyline>
+        </svg>
+        <span data-i18n="tab.tasks">Tasks</span>
+      </button>
+      <button type="button" class="tab-btn" data-view="usage">
+        <svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="6" y1="20" x2="6" y2="14"></line>
+          <line x1="12" y1="20" x2="12" y2="6"></line>
+          <line x1="18" y1="20" x2="18" y2="10"></line>
+        </svg>
+        <span data-i18n="tab.usage">Usage</span>
+      </button>
+      <button type="button" class="tab-btn" data-view="config">
+        <svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="4" y1="7" x2="20" y2="7"></line>
+          <circle cx="9" cy="7" r="2.2" fill="var(--surface)"></circle>
+          <line x1="4" y1="17" x2="20" y2="17"></line>
+          <circle cx="15" cy="17" r="2.2" fill="var(--surface)"></circle>
+        </svg>
+        <span data-i18n="tab.config">Config</span>
+      </button>
+      <button type="button" class="tab-btn" data-view="files">
+        <svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"></path>
+        </svg>
+        <span data-i18n="tab.files">Files</span>
+      </button>
+      <button type="button" class="tab-btn hidden" id="tab-system" data-view="system">
+        <svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="4" y="4" width="6.5" height="6.5" rx="1.8"></rect>
+          <rect x="13.5" y="4" width="6.5" height="6.5" rx="1.8"></rect>
+          <rect x="4" y="13.5" width="6.5" height="6.5" rx="1.8"></rect>
+          <rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.8"></rect>
+        </svg>
+        <span data-i18n="tab.system">System</span>
+      </button>
     </nav>
   </div>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <div id="sheet-backdrop" class="sheet-backdrop hidden" aria-hidden="true"></div>
+
+  <section id="sheet-schedule" class="sheet hidden" role="dialog" aria-modal="true" aria-labelledby="sheet-schedule-title">
+    <div class="sheet-header">
+      <div class="sheet-handle" aria-hidden="true"></div>
+      <div class="sheet-bar">
+        <span id="sheet-schedule-title" class="sheet-title" data-i18n="sheet.newSchedule">New Schedule</span>
+        <button id="cancel-sch-form-btn" class="btn btn-tinted btn-sm" type="button" data-i18n="btn.close">Close</button>
+      </div>
+    </div>
+    <div class="sheet-body">
+      <form id="sch-form" class="form">
+        <div class="field">
+          <label for="sch-kind" data-i18n="label.kind">Kind</label>
+          <select id="sch-kind" class="input">
+            <option value="reminder" data-i18n="opt.reminder">Reminder</option>
+            <option value="agent_turn" data-i18n="opt.agentTask">Agent Task</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="sch-name" data-i18n="label.name">Name</label>
+          <input id="sch-name" class="input" type="text" placeholder="Morning check" data-i18n-placeholder="ph.schName" required>
+        </div>
+        <div class="field">
+          <label for="sch-type" data-i18n="label.frequency">Frequency</label>
+          <select id="sch-type" class="input">
+            <option value="daily" data-i18n="opt.daily">Daily</option>
+            <option value="weekly" data-i18n="opt.weekly">Weekly</option>
+            <option value="once" data-i18n="opt.once">Once</option>
+            <option value="interval" data-i18n="opt.interval">Interval</option>
+          </select>
+        </div>
+        <div id="sch-weekly-days" class="field hidden">
+          <label data-i18n="label.days">Days</label>
+          <div class="pill-group" id="weekday-picker"></div>
+        </div>
+        <div id="sch-time-field" class="field">
+          <label for="sch-time" data-i18n="label.time">Time (HH:MM)</label>
+          <input id="sch-time" class="input mono" type="text" value="09:00" placeholder="09:00">
+        </div>
+        <div id="sch-once-field" class="field hidden">
+          <label for="sch-at" data-i18n="label.dateTime">Date and Time (YYYY-MM-DD HH:MM)</label>
+          <input id="sch-at" class="input mono" type="text" placeholder="2026-12-30 09:00">
+        </div>
+        <div id="sch-interval-field" class="field hidden">
+          <label for="sch-every" data-i18n="label.interval">Interval (e.g. 30m, 2h)</label>
+          <input id="sch-every" class="input mono" type="text" placeholder="1h">
+        </div>
+        <div class="row gap-sm">
+          <div class="field flex-1">
+            <label for="sch-tz" data-i18n="label.timezone">Timezone</label>
+            <input id="sch-tz" class="input mono" type="text" value="UTC" placeholder="Asia/Shanghai">
+          </div>
+          <div class="field flex-1">
+            <label for="sch-misfire" data-i18n="label.misfire">Misfire</label>
+            <select id="sch-misfire" class="input">
+              <option value="run_once">run_once</option>
+              <option value="skip">skip</option>
+            </select>
+          </div>
+        </div>
+        <div class="field">
+          <label id="sch-payload-label" for="sch-payload" data-i18n="label.reminderText">Reminder Text</label>
+          <textarea id="sch-payload" class="input textarea" rows="3" placeholder="Message or prompt" data-i18n-placeholder="ph.schPayload" required></textarea>
+        </div>
+        <button class="btn btn-primary btn-block" type="submit" data-i18n="btn.create">Create</button>
+      </form>
+    </div>
+  </section>
+
+  <section id="sheet-file" class="sheet hidden" role="dialog" aria-modal="true" aria-labelledby="file-preview-name">
+    <div class="sheet-header">
+      <div class="sheet-handle" aria-hidden="true"></div>
+      <div class="sheet-bar">
+        <span id="file-preview-name" class="sheet-title mono"></span>
+        <button id="file-close-btn" class="btn btn-tinted btn-sm" type="button" data-i18n="btn.close">Close</button>
+      </div>
+    </div>
+    <div class="sheet-body">
+      <pre id="file-preview-body" class="code-preview mono small"></pre>
+      <div class="row gap-sm mt-md">
+        <button id="file-send-btn" class="btn btn-primary flex-1" type="button" data-i18n="btn.sendToChat">Send to Chat</button>
+      </div>
+    </div>
+  </section>
+
+  <section id="sheet-skill" class="sheet hidden" role="dialog" aria-modal="true" aria-labelledby="skill-editor-title">
+    <div class="sheet-header">
+      <div class="sheet-handle" aria-hidden="true"></div>
+      <div class="sheet-bar">
+        <span id="skill-editor-title" class="sheet-title mono">SKILL.md</span>
+        <button id="close-skill-btn" class="btn btn-tinted btn-sm" type="button" data-i18n="btn.close">Close</button>
+      </div>
+    </div>
+    <div class="sheet-body">
+      <textarea id="skill-editor" class="input textarea mono" rows="13"></textarea>
+      <div class="row gap-sm mt-md">
+        <button id="save-skill-btn" class="btn btn-primary flex-1" type="button" data-i18n="btn.savePrivateSkill">Save Private Override</button>
+        <button id="delete-skill-btn" class="btn btn-danger-outline hidden" type="button" data-i18n="btn.delete">Delete</button>
+      </div>
+    </div>
+  </section>
+
+  <section id="sheet-global-skill" class="sheet hidden" role="dialog" aria-modal="true" aria-labelledby="sheet-global-skill-title">
+    <div class="sheet-header">
+      <div class="sheet-handle" aria-hidden="true"></div>
+      <div class="sheet-bar">
+        <span id="sheet-global-skill-title" class="sheet-title" data-i18n="section.globalSkills">Global Skills</span>
+        <button id="close-global-skill-btn" class="btn btn-tinted btn-sm" type="button" data-i18n="btn.close">Close</button>
+      </div>
+    </div>
+    <div class="sheet-body">
+      <div class="field">
+        <input id="global-skill-name" class="input mono" type="text" placeholder="skill-name">
+      </div>
+      <textarea id="global-skill-editor" class="input textarea mono mt-sm" rows="12"></textarea>
+      <div class="row gap-sm mt-md">
+        <button id="save-global-skill-btn" class="btn btn-primary flex-1" type="button" data-i18n="btn.saveGlobalSkill">Save Global Skill</button>
+        <button id="delete-global-skill-btn" class="btn btn-danger-outline hidden" type="button" data-i18n="btn.delete">Delete</button>
+      </div>
+    </div>
+  </section>
 
   <script type="module" src="/static/app.js"></script>
 </body>

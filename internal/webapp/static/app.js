@@ -1,6 +1,7 @@
 const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
 
 const WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const VIEW_ORDER = ["overview", "schedules", "usage", "config", "files", "system"];
 
 const I18N = {
   en: {
@@ -39,6 +40,7 @@ const I18N = {
     "btn.sendToChat": "Send to Chat",
     "btn.reloadAll": "Reload All",
     "btn.run": "Run",
+    "sheet.newSchedule": "New Schedule",
     "section.runtime": "Runtime",
     "section.providerModel": "Provider and Model",
     "section.queueOutbox": "Queue and Outbox",
@@ -91,7 +93,7 @@ const I18N = {
     "sub.soul": "Soul",
     "sub.skills": "Skills",
     "sub.mcp": "MCP",
-    "tab.home": "Home",
+    "tab.home": "Status",
     "tab.tasks": "Tasks",
     "tab.usage": "Usage",
     "tab.config": "Config",
@@ -111,7 +113,7 @@ const I18N = {
     "status.ready": "Ready for tasks",
     "status.running": "Running #{id}",
     "status.working": "Working",
-    "status.runningMeta": "{action} · {steps} steps · {sec}s",
+    "status.runningMeta": "{action} - {steps} steps - {sec}s",
     "status.default": "default",
     "badge.active": "Active",
     "badge.paused": "Paused",
@@ -170,10 +172,10 @@ const I18N = {
     "queue.scheduleTag": "[schedule] ",
     "queue.outboxTitle": "Outbox #{id} (attempts: {attempts})",
     "queue.pendingDelivery": "Pending delivery",
-    "sch.next": "{kind} · next: {time}",
-    "usage.chartTip": "{date} · {turns} turns · ${cost}",
-    "usage.providerSub": "{turns} turns · in={input} · out={output}",
-    "mcp.envPrefix": " · env: ",
+    "sch.next": "{kind} - next: {time}",
+    "usage.chartTip": "{date} - {turns} turns - ${cost}",
+    "usage.providerSub": "{turns} turns - in={input} - out={output}",
+    "mcp.envPrefix": " - env: ",
     "skill.newPrivate": "{name} (new private)",
     "skill.defaultDesc": "Describe when to use this skill",
     "skill.defaultBody": "Instructions here.",
@@ -188,8 +190,8 @@ const I18N = {
   },
   zh: {
     "app.title": "Tgbot 控制台",
-    "gate.default": "请在 Telegram Bot 中通过 /panel 或「Dashboard」按钮打开此页面。",
-    "gate.openFromTg": "请在 Telegram Bot 中通过 /panel 或「Dashboard」按钮打开控制台。",
+    "gate.default": "请在 Telegram Bot 中通过 /panel 或 Dashboard 按钮打开此页面。",
+    "gate.openFromTg": "请在 Telegram Bot 中通过 /panel 或 Dashboard 按钮打开控制台。",
     "gate.authFailed": "认证失败。",
     "gate.connFailed": "连接失败：{msg}",
     "aria.switchBot": "切换 Bot",
@@ -222,6 +224,7 @@ const I18N = {
     "btn.sendToChat": "发送到对话",
     "btn.reloadAll": "全部重载",
     "btn.run": "运行",
+    "sheet.newSchedule": "新建定时任务",
     "section.runtime": "运行状态",
     "section.providerModel": "Provider 与模型",
     "section.queueOutbox": "队列与待发",
@@ -274,8 +277,8 @@ const I18N = {
     "sub.soul": "人设",
     "sub.skills": "Skills",
     "sub.mcp": "MCP",
-    "tab.home": "概览",
-    "tab.tasks": "任务",
+    "tab.home": "状态",
+    "tab.tasks": "定时",
     "tab.usage": "用量",
     "tab.config": "配置",
     "tab.files": "文件",
@@ -294,7 +297,7 @@ const I18N = {
     "status.ready": "等待任务",
     "status.running": "执行中 #{id}",
     "status.working": "处理中",
-    "status.runningMeta": "{action} · {steps} 步 · {sec}s",
+    "status.runningMeta": "{action} - {steps} 步 - {sec}s",
     "status.default": "默认",
     "badge.active": "启用",
     "badge.paused": "已暂停",
@@ -353,10 +356,10 @@ const I18N = {
     "queue.scheduleTag": "[定时] ",
     "queue.outboxTitle": "待发 #{id}（重试次数：{attempts}）",
     "queue.pendingDelivery": "等待发送",
-    "sch.next": "{kind} · 下次：{time}",
-    "usage.chartTip": "{date} · {turns} 轮 · ${cost}",
-    "usage.providerSub": "{turns} 轮 · 输入={input} · 输出={output}",
-    "mcp.envPrefix": " · 环境变量：",
+    "sch.next": "{kind} - 下次：{time}",
+    "usage.chartTip": "{date} - {turns} 轮 - ${cost}",
+    "usage.providerSub": "{turns} 轮 - 输入={input} - 输出={output}",
+    "mcp.envPrefix": " - 环境变量：",
     "skill.newPrivate": "{name}（新建私有）",
     "skill.defaultDesc": "说明何时使用此 Skill",
     "skill.defaultBody": "在此填写指令。",
@@ -370,6 +373,137 @@ const I18N = {
     "confirm.deleteGlobalSkill": "确定删除全局 Skill {name} 吗？",
   },
 };
+
+/* ---------- Apple Fluid Physics Engine ---------- */
+
+const reducedMotionQuery = window.matchMedia ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
+function prefersReducedMotion() {
+  return Boolean(reducedMotionQuery && reducedMotionQuery.matches);
+}
+
+// Apple WWDC 2018 rubber-band resistance past a boundary
+function rubberband(overshoot, dimension, constant = 0.55) {
+  const abs = Math.abs(overshoot);
+  const safeDim = Math.max(1, dimension);
+  const sign = overshoot < 0 ? -1 : 1;
+  return sign * ((abs * safeDim * constant) / (safeDim + constant * abs));
+}
+
+// Apple WWDC 2018 exponential deceleration projection
+function project(velocityPxPerSec, decelerationRate = 0.998) {
+  return ((velocityPxPerSec / 1000) * decelerationRate) / (1 - decelerationRate);
+}
+
+// Interruptible, velocity-preserving spring using Apple (dampingRatio, response) parameters
+function createSpring(initial, opts = {}, onUpdate, onSettle) {
+  let value = initial;
+  let velocity = 0;
+  let target = initial;
+  let dampingRatio = opts.dampingRatio ?? 1.0;
+  let response = opts.response ?? 0.34;
+  const precision = opts.precision ?? 0.05;
+  let rafId = 0;
+  let lastTime = 0;
+
+  function step(now) {
+    const dt = lastTime ? Math.min((now - lastTime) / 1000, 0.032) : 1 / 60;
+    lastTime = now;
+    const omega = (2 * Math.PI) / Math.max(0.08, response);
+    const stiffness = omega * omega;
+    const damping = 2 * dampingRatio * omega;
+    const force = -stiffness * (value - target) - damping * velocity;
+    velocity += force * dt;
+    value += velocity * dt;
+
+    const settled = Math.abs(value - target) <= precision && Math.abs(velocity) <= precision * 4;
+    if (settled) {
+      value = target;
+      velocity = 0;
+      rafId = 0;
+      lastTime = 0;
+      onUpdate(value);
+      if (onSettle) onSettle(value);
+      return;
+    }
+    onUpdate(value);
+    rafId = requestAnimationFrame(step);
+  }
+
+  function start() {
+    if (!rafId) {
+      lastTime = 0;
+      rafId = requestAnimationFrame(step);
+    }
+  }
+
+  return {
+    get value() { return value; },
+    get velocity() { return velocity; },
+    setTarget(next, nextOpts) {
+      target = next;
+      if (nextOpts) {
+        if (nextOpts.dampingRatio !== undefined) dampingRatio = nextOpts.dampingRatio;
+        if (nextOpts.response !== undefined) response = nextOpts.response;
+        if (nextOpts.velocity !== undefined) velocity = nextOpts.velocity;
+      }
+      if (prefersReducedMotion()) {
+        this.snap(next);
+        if (onSettle) onSettle(next);
+        return;
+      }
+      start();
+    },
+    snap(next) {
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      lastTime = 0;
+      value = next;
+      target = next;
+      velocity = 0;
+      onUpdate(value);
+    },
+    stop() {
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      lastTime = 0;
+      velocity = 0;
+    },
+  };
+}
+
+/* ---------- Haptics & Telegram Theme ---------- */
+
+function hapticImpact(style = "light") {
+  try { tg?.HapticFeedback?.impactOccurred(style); } catch (_) {}
+}
+
+function hapticSelect() {
+  try { tg?.HapticFeedback?.selectionChanged(); } catch (_) {}
+}
+
+function hapticNotify(kind = "success") {
+  try { tg?.HapticFeedback?.notificationOccurred(kind); } catch (_) {}
+}
+
+function syncTelegramTheme() {
+  const scheme = tg?.colorScheme;
+  if (scheme === "dark" || scheme === "light") {
+    document.documentElement.dataset.theme = scheme;
+  } else {
+    delete document.documentElement.dataset.theme;
+  }
+  try {
+    const bg = getComputedStyle(document.documentElement).getPropertyValue("--bg").trim();
+    if (bg && tg?.setBackgroundColor) tg.setBackgroundColor(bg);
+    if (bg && tg?.setHeaderColor) tg.setHeaderColor(bg);
+  } catch (_) {}
+}
+
+/* ---------- i18n ---------- */
 
 function getSavedLang() {
   try {
@@ -404,9 +538,12 @@ function t(key, vars) {
   return text;
 }
 
+/* ---------- State ---------- */
+
 const state = {
   lang: "en",
   liveState: "connecting",
+  activeView: "overview",
   token: "",
   botId: "",
   homeBotId: "",
@@ -414,6 +551,7 @@ const state = {
   overview: null,
   models: [],
   usagePeriod: "week",
+  usageDays: [],
   configTab: "memory",
   currentDir: "",
   previewPath: "",
@@ -423,6 +561,294 @@ const state = {
   activity: [],
   eventSource: null,
 };
+
+/* ---------- Spring UI Controllers ---------- */
+
+const segControllers = [];
+let tabIndicatorCtrl = null;
+let viewSpring = null;
+let viewFadeSpring = null;
+let toastSpring = null;
+let toastTimer = null;
+let activeSheet = null;
+const sheets = {};
+
+function createSlidingIndicator(container, thumbSelector, activeSelector, opts = {}) {
+  const thumb = container?.querySelector(thumbSelector);
+  if (!container || !thumb) return { sync() {} };
+  const xSpring = createSpring(0, { dampingRatio: 1.0, response: opts.response ?? 0.28, precision: 0.2 }, (v) => {
+    thumb.style.transform = "translate3d(" + v.toFixed(2) + "px, 0, 0)";
+  });
+  const wSpring = createSpring(0, { dampingRatio: 1.0, response: opts.response ?? 0.28, precision: 0.2 }, (v) => {
+    thumb.style.width = Math.max(0, v).toFixed(2) + "px";
+  });
+  let initialized = false;
+
+  function sync(immediate = false) {
+    const active = container.querySelector(activeSelector);
+    if (!active || active.offsetWidth === 0) {
+      thumb.style.opacity = "0";
+      return;
+    }
+    thumb.style.opacity = "1";
+    const x = active.offsetLeft;
+    const w = active.offsetWidth;
+    if (immediate || !initialized) {
+      xSpring.snap(x);
+      wSpring.snap(w);
+      initialized = true;
+    } else {
+      xSpring.setTarget(x);
+      wSpring.setTarget(w);
+    }
+  }
+
+  if (typeof ResizeObserver !== "undefined") {
+    new ResizeObserver(() => sync(true)).observe(container);
+  }
+  return { sync };
+}
+
+function createBottomSheet(id, onClose) {
+  const sheet = document.getElementById(id);
+  const backdrop = document.getElementById("sheet-backdrop");
+  const appEl = document.getElementById("app");
+  const header = sheet.querySelector(".sheet-header");
+  let isOpen = false;
+  let sheetHeight = 420;
+  let dragActive = false;
+  let grabOffset = 0;
+  let samples = [];
+
+  const ySpring = createSpring(
+    0,
+    { dampingRatio: 0.92, response: 0.34, precision: 0.4 },
+    (y) => {
+      sheet.style.transform = "translate3d(0, " + y.toFixed(2) + "px, 0)";
+      const ratio = Math.max(0, Math.min(1, 1 - y / Math.max(1, sheetHeight)));
+      backdrop.style.opacity = ratio.toFixed(3);
+    },
+    (y) => {
+      if (!isOpen && y >= sheetHeight - 1) {
+        sheet.classList.add("hidden");
+        if (!activeSheet) {
+          backdrop.classList.add("hidden");
+          appEl.classList.remove("sheet-open");
+        }
+      }
+    }
+  );
+
+  function measure() {
+    sheetHeight = Math.max(240, sheet.getBoundingClientRect().height || 420);
+  }
+
+  function updateBackButton(show) {
+    try {
+      if (!tg?.BackButton) return;
+      if (show) tg.BackButton.show();
+      else tg.BackButton.hide();
+    } catch (_) {}
+  }
+
+  function open() {
+    if (activeSheet && activeSheet !== api) {
+      activeSheet.close(0, true);
+    }
+    activeSheet = api;
+    isOpen = true;
+    backdrop.classList.remove("hidden");
+    sheet.classList.remove("hidden");
+    appEl.classList.add("sheet-open");
+    measure();
+    ySpring.snap(sheetHeight);
+    requestAnimationFrame(() => {
+      if (!isOpen) return;
+      measure();
+      ySpring.setTarget(0, { dampingRatio: 0.92, response: 0.34, velocity: 0 });
+    });
+    updateBackButton(true);
+  }
+
+  function close(releaseVelocity = 0, immediate = false) {
+    if (!isOpen && sheet.classList.contains("hidden")) return;
+    isOpen = false;
+    if (activeSheet === api) {
+      activeSheet = null;
+      updateBackButton(false);
+    }
+    if (immediate) {
+      ySpring.stop();
+      sheet.classList.add("hidden");
+      if (!activeSheet) {
+        backdrop.classList.add("hidden");
+        appEl.classList.remove("sheet-open");
+      }
+      if (onClose) onClose();
+      return;
+    }
+    measure();
+    ySpring.setTarget(sheetHeight, { dampingRatio: 1.0, response: 0.25, velocity: releaseVelocity });
+    if (onClose) onClose();
+  }
+
+  function pushSample(y) {
+    const now = performance.now();
+    samples.push({ y, t: now });
+    const cutoff = now - 100;
+    while (samples.length > 2 && samples[0].t < cutoff) samples.shift();
+  }
+
+  function calcVelocity() {
+    if (samples.length < 2) return 0;
+    const first = samples[0];
+    const last = samples[samples.length - 1];
+    const dt = (last.t - first.t) / 1000;
+    if (dt <= 0.001) return 0;
+    return (last.y - first.y) / dt;
+  }
+
+  header.addEventListener("pointerdown", (e) => {
+    if (e.target.closest("button, input, select, textarea")) return;
+    ySpring.stop();
+    measure();
+    dragActive = true;
+    const rect = sheet.getBoundingClientRect();
+    const currentY = Math.max(0, ySpring.value);
+    grabOffset = e.clientY - rect.top;
+    samples = [];
+    pushSample(currentY);
+    try { header.setPointerCapture(e.pointerId); } catch (_) {}
+  });
+
+  header.addEventListener("pointermove", (e) => {
+    if (!dragActive) return;
+    const rawY = e.clientY - (window.innerHeight - sheetHeight) - grabOffset;
+    const nextY = rawY < 0 ? rubberband(rawY, sheetHeight, 0.55) : rawY;
+    ySpring.snap(nextY);
+    pushSample(nextY);
+  });
+
+  function finishDrag(e) {
+    if (!dragActive) return;
+    dragActive = false;
+    try { header.releasePointerCapture(e.pointerId); } catch (_) {}
+    const currentY = ySpring.value;
+    const vel = calcVelocity();
+    const projected = currentY + project(vel, 0.998);
+    if (projected > sheetHeight * 0.32 || vel > 900) {
+      hapticImpact("light");
+      close(Math.max(0, vel));
+    } else {
+      ySpring.setTarget(0, { dampingRatio: 0.82, response: 0.32, velocity: vel });
+    }
+  }
+
+  header.addEventListener("pointerup", finishDrag);
+  header.addEventListener("pointercancel", finishDrag);
+
+  const api = { open, close, el: sheet };
+  return api;
+}
+
+function initMotionControllers() {
+  segControllers.length = 0;
+  segControllers.push(createSlidingIndicator(document.getElementById("usage-periods"), ".seg-thumb", ".seg-btn.active", { response: 0.26 }));
+  segControllers.push(createSlidingIndicator(document.getElementById("config-tabs"), ".seg-thumb", ".seg-btn.active", { response: 0.26 }));
+  tabIndicatorCtrl = createSlidingIndicator(document.querySelector(".tabbar"), ".tab-indicator", ".tab-btn.active", { response: 0.3 });
+
+  sheets.schedule = createBottomSheet("sheet-schedule");
+  sheets.file = createBottomSheet("sheet-file");
+  sheets.skill = createBottomSheet("sheet-skill");
+  sheets.globalSkill = createBottomSheet("sheet-global-skill");
+
+  document.getElementById("sheet-backdrop").addEventListener("click", () => {
+    if (activeSheet) activeSheet.close();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && activeSheet) activeSheet.close();
+  });
+  try {
+    tg?.BackButton?.onClick(() => {
+      if (activeSheet) activeSheet.close();
+    });
+  } catch (_) {}
+
+  const toastNode = document.getElementById("toast");
+  toastSpring = createSpring(
+    0,
+    { dampingRatio: 1.0, response: 0.28, precision: 0.005 },
+    (p) => {
+      const ty = -18 + p * 18;
+      const sc = 0.94 + p * 0.06;
+      toastNode.style.opacity = Math.max(0, Math.min(1, p)).toFixed(3);
+      toastNode.style.transform = "translate3d(-50%, " + ty.toFixed(2) + "px, 0) scale(" + sc.toFixed(3) + ")";
+    },
+    (p) => {
+      if (p <= 0.01) toastNode.classList.add("hidden");
+    }
+  );
+  toastSpring.snap(0);
+
+  const topbar = document.getElementById("topbar");
+  window.addEventListener("scroll", () => {
+    topbar.classList.toggle("scrolled", window.scrollY > 4);
+  }, { passive: true });
+}
+
+/* ---------- DOM Helpers ---------- */
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined && text !== null) node.textContent = String(text);
+  return node;
+}
+
+function makeChevron() {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "2.2");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("class", "chevron");
+  svg.setAttribute("aria-hidden", "true");
+  const poly = document.createElementNS(ns, "polyline");
+  poly.setAttribute("points", "9 18 15 12 9 6");
+  svg.appendChild(poly);
+  return svg;
+}
+
+function clear(node) {
+  while (node.firstChild) node.removeChild(node.firstChild);
+}
+
+function toast(message, isError = false) {
+  const node = document.getElementById("toast");
+  node.textContent = message;
+  node.className = isError ? "toast toast-error" : "toast toast-ok";
+  node.classList.remove("hidden");
+  if (isError) hapticNotify("error");
+  if (toastSpring) {
+    toastSpring.setTarget(1, { dampingRatio: 1.0, response: 0.28 });
+  } else {
+    node.style.opacity = "1";
+  }
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    if (toastSpring) toastSpring.setTarget(0, { dampingRatio: 1.0, response: 0.22 });
+    else node.classList.add("hidden");
+  }, 2400);
+}
+
+function showGate(message) {
+  document.getElementById("gate-message").textContent = message;
+  document.getElementById("gate").classList.remove("hidden");
+  document.getElementById("app").classList.add("hidden");
+}
 
 function renderLiveBadge() {
   const indicator = document.getElementById("live-indicator");
@@ -447,6 +873,7 @@ function renderWeekdayPicker() {
     const p = el("button", "pill" + (state.selectedWeekdays.has(day) ? " active" : ""), t("day." + day));
     p.type = "button";
     p.addEventListener("click", () => {
+      hapticSelect();
       if (state.selectedWeekdays.has(day)) state.selectedWeekdays.delete(day);
       else state.selectedWeekdays.add(day);
       p.classList.toggle("active", state.selectedWeekdays.has(day));
@@ -487,37 +914,13 @@ function applyI18n() {
   if (state.overview) renderOverview();
   renderActivity();
   renderModelList();
+  requestAnimationFrame(() => {
+    segControllers.forEach((c) => c.sync(true));
+    if (tabIndicatorCtrl) tabIndicatorCtrl.sync(true);
+  });
 }
 
-function el(tag, className, text) {
-  const node = document.createElement(tag);
-  if (className) node.className = className;
-  if (text !== undefined && text !== null) node.textContent = String(text);
-  return node;
-}
-
-function clear(node) {
-  while (node.firstChild) node.removeChild(node.firstChild);
-}
-
-function haptic() {
-  try { tg?.HapticFeedback?.impactOccurred("light"); } catch (_) {}
-}
-
-let toastTimer = null;
-function toast(message, isError = false) {
-  const node = document.getElementById("toast");
-  node.textContent = message;
-  node.className = isError ? "toast error" : "toast";
-  if (toastTimer) clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => node.classList.add("hidden"), 2600);
-}
-
-function showGate(message) {
-  document.getElementById("gate-message").textContent = message;
-  document.getElementById("gate").classList.remove("hidden");
-  document.getElementById("app").classList.add("hidden");
-}
+/* ---------- API & Formatters ---------- */
 
 async function api(method, path, body) {
   const headers = { Authorization: "Bearer " + state.token };
@@ -570,6 +973,8 @@ function renderActivity() {
     box.appendChild(el("div", "activity-row", line));
   }
 }
+
+/* ---------- SSE ---------- */
 
 function connectSSE() {
   if (state.eventSource) {
@@ -627,6 +1032,8 @@ function connectSSE() {
   };
 }
 
+/* ---------- Views Rendering ---------- */
+
 function renderOverview() {
   const ov = state.overview;
   if (!ov) return;
@@ -669,7 +1076,7 @@ function renderOverview() {
   }
   for (const acct of (ov.antigravityAccounts || [])) {
     const active = ov.provider === "antigravity" && (ov.accountId || "") === (acct.id || "");
-    const pill = el("button", "pill" + (active ? " active" : ""), "agy · " + acct.name);
+    const pill = el("button", "pill" + (active ? " active" : ""), "agy - " + acct.name);
     pill.type = "button";
     pill.addEventListener("click", () => switchProvider("antigravity", acct.id || ""));
     provList.appendChild(pill);
@@ -686,13 +1093,14 @@ async function refreshOverview() {
 }
 
 async function switchProvider(provider, accountId) {
-  haptic();
+  hapticSelect();
   try {
     const res = await api("POST", botPath("/provider"), { provider, accountId });
     state.overview = res.overview;
     state.models = [];
     document.getElementById("model-list").classList.add("hidden");
     renderOverview();
+    hapticNotify("success");
     toast(res.message || t("toast.providerUpdated"));
   } catch (err) {
     toast(err.message, true);
@@ -744,12 +1152,13 @@ function renderModelList() {
 }
 
 async function setModel(model) {
-  haptic();
+  hapticImpact("light");
   try {
     const res = await api("POST", botPath("/model"), { model });
     state.overview = res.overview;
     renderOverview();
     renderModelList();
+    hapticNotify("success");
     toast(model ? t("toast.modelSet", { model }) : t("toast.modelDefault"));
   } catch (err) {
     toast(err.message, true);
@@ -772,12 +1181,12 @@ async function refreshQueue() {
       for (const job of queued) {
         const row = el("div", "list-item");
         const main = el("div", "list-item-main");
-        main.appendChild(el("div", "list-item-title", "#" + job.id + " · " + (job.source === "schedule" ? t("queue.scheduleTag") : "") + job.text));
+        main.appendChild(el("div", "list-item-title", "#" + job.id + " - " + (job.source === "schedule" ? t("queue.scheduleTag") : "") + job.text));
         main.appendChild(el("div", "list-item-sub mono", fmtTime(job.createdAt)));
         const btn = el("button", "btn btn-danger-outline btn-sm", t("btn.cancel"));
         btn.type = "button";
         btn.addEventListener("click", async () => {
-          haptic();
+          hapticImpact("light");
           try {
             await api("POST", botPath("/queue/" + job.id + "/cancel"));
             toast(t("toast.cancelledJob", { id: job.id }));
@@ -840,7 +1249,7 @@ async function refreshSchedules() {
       const toggleBtn = el("button", "btn btn-ghost btn-sm", t(task.Enabled ? "btn.pause" : "btn.resume"));
       toggleBtn.type = "button";
       toggleBtn.addEventListener("click", async () => {
-        haptic();
+        hapticImpact("light");
         try {
           await api("POST", botPath("/schedules/" + encodeURIComponent(task.ID) + (task.Enabled ? "/pause" : "/resume")));
           toast(t(task.Enabled ? "toast.paused" : "toast.resumed"));
@@ -851,8 +1260,8 @@ async function refreshSchedules() {
         }
       });
 
-      const runsWrap = el("div", "list mt-sm hidden");
-      const runsBtn = el("button", "btn btn-ghost btn-sm", t("btn.runs"));
+      const runsWrap = el("div", "list inset-list mt-sm hidden");
+      const runsBtn = el("button", "btn btn-tinted btn-sm", t("btn.runs"));
       runsBtn.type = "button";
       runsBtn.addEventListener("click", async () => {
         if (!runsWrap.classList.contains("hidden")) {
@@ -867,8 +1276,8 @@ async function refreshSchedules() {
             runsWrap.appendChild(el("div", "empty", t("empty.runs")));
           } else {
             for (const run of runs.slice(0, 10)) {
-              const r = el("div", "activity-row row gap-sm");
-              const info = el("span", "flex-1 mono small", run.Status + " · " + fmtTime(run.ScheduledAt) + (run.Error ? " (" + run.Error + ")" : ""));
+              const r = el("div", "list-item");
+              const info = el("span", "flex-1 mono small", run.Status + " - " + fmtTime(run.ScheduledAt) + (run.Error ? " (" + run.Error + ")" : ""));
               r.appendChild(info);
               if (run.Status === "queued" || run.Status === "running") {
                 const cBtn = el("button", "btn btn-danger-outline btn-sm", t("btn.cancel"));
@@ -893,7 +1302,7 @@ async function refreshSchedules() {
       delBtn.type = "button";
       delBtn.addEventListener("click", async () => {
         if (!confirm(t("confirm.deleteSchedule", { name: task.Name }))) return;
-        haptic();
+        hapticImpact("light");
         try {
           await api("DELETE", botPath("/schedules/" + encodeURIComponent(task.ID)));
           toast(t("toast.deleted"));
@@ -925,7 +1334,8 @@ async function refreshUsage() {
     document.getElementById("u-output").textContent = (total.OutputTokens || 0) + " / " + (total.ReasoningTokens || 0);
     document.getElementById("u-cost").textContent = "$" + Number(total.Cost || 0).toFixed(4);
 
-    renderUsageChart(data.daily || []);
+    state.usageDays = data.daily || [];
+    renderUsageChart(state.usageDays);
 
     const box = document.getElementById("usage-providers");
     clear(box);
@@ -943,7 +1353,7 @@ async function refreshUsage() {
           output: p.OutputTokens || 0,
         })));
         row.appendChild(main);
-        row.appendChild(el("span", "mono small", "$" + Number(p.Cost || 0).toFixed(4)));
+        row.appendChild(el("span", "mono small num", "$" + Number(p.Cost || 0).toFixed(4)));
         box.appendChild(row);
       }
     }
@@ -963,40 +1373,96 @@ function renderUsageChart(days) {
   const ns = "http://www.w3.org/2000/svg";
   const svg = document.createElementNS(ns, "svg");
   const w = 360;
-  const h = 130;
+  const h = 138;
   svg.setAttribute("viewBox", "0 0 " + w + " " + h);
   const maxTurns = Math.max(1, ...days.map((d) => d.turns || 0));
-  const barW = Math.floor((w - 20) / days.length);
+  const barW = (w - 16) / days.length;
+  const bars = [];
+  let activeIdx = -1;
+
+  function highlightBar(idx) {
+    if (idx < 0 || idx >= days.length || idx === activeIdx) return;
+    activeIdx = idx;
+    const d = days[idx];
+    hover.textContent = t("usage.chartTip", {
+      date: d.date,
+      turns: d.turns || 0,
+      cost: Number(d.cost || 0).toFixed(4),
+    });
+    bars.forEach((b, i) => {
+      const hasVal = (days[i].turns || 0) > 0;
+      if (i === idx) {
+        b.setAttribute("fill", "var(--accent)");
+        b.setAttribute("opacity", "1");
+      } else {
+        b.setAttribute("fill", hasVal ? "var(--accent)" : "var(--fill-strong)");
+        b.setAttribute("opacity", hasVal ? "0.42" : "0.75");
+      }
+    });
+    hapticSelect();
+  }
+
+  function resetBars() {
+    activeIdx = -1;
+    bars.forEach((b, i) => {
+      const hasVal = (days[i].turns || 0) > 0;
+      b.setAttribute("fill", hasVal ? "var(--accent)" : "var(--fill-strong)");
+      b.setAttribute("opacity", hasVal ? "0.9" : "0.75");
+    });
+  }
+
   days.forEach((d, idx) => {
     const val = d.turns || 0;
-    const bh = Math.max(val > 0 ? 6 : 2, Math.round((val / maxTurns) * 92));
+    const bh = Math.max(val > 0 ? 8 : 3, Math.round((val / maxTurns) * 100));
     const rect = document.createElementNS(ns, "rect");
-    rect.setAttribute("x", String(10 + idx * barW + 3));
-    rect.setAttribute("y", String(108 - bh));
-    rect.setAttribute("width", String(Math.max(4, barW - 6)));
+    rect.setAttribute("x", (8 + idx * barW + 3).toFixed(2));
+    rect.setAttribute("y", String(114 - bh));
+    rect.setAttribute("width", Math.max(5, barW - 6).toFixed(2));
     rect.setAttribute("height", String(bh));
-    rect.setAttribute("rx", "3");
-    rect.setAttribute("fill", val > 0 ? "var(--accent)" : "var(--border)");
-    rect.style.cursor = "pointer";
-    rect.addEventListener("click", () => {
-      hover.textContent = t("usage.chartTip", {
-        date: d.date,
-        turns: val,
-        cost: Number(d.cost || 0).toFixed(4),
-      });
-    });
+    rect.setAttribute("rx", "4");
+    rect.setAttribute("fill", val > 0 ? "var(--accent)" : "var(--fill-strong)");
+    rect.setAttribute("opacity", val > 0 ? "0.9" : "0.75");
+    bars.push(rect);
     svg.appendChild(rect);
     if (idx === 0 || idx === days.length - 1 || idx === Math.floor(days.length / 2)) {
       const label = document.createElementNS(ns, "text");
-      label.setAttribute("x", String(10 + idx * barW + barW / 2));
-      label.setAttribute("y", "124");
+      label.setAttribute("x", (8 + idx * barW + barW / 2).toFixed(2));
+      label.setAttribute("y", "131");
       label.setAttribute("text-anchor", "middle");
-      label.setAttribute("font-size", "9");
+      label.setAttribute("font-size", "9.5");
       label.setAttribute("fill", "var(--muted)");
       label.textContent = d.date.slice(5);
       svg.appendChild(label);
     }
   });
+
+  // 1:1 Pointer scrubbing across bars
+  let scrubbing = false;
+  function pickIndex(clientX) {
+    const rect = svg.getBoundingClientRect();
+    const relX = ((clientX - rect.left) / Math.max(1, rect.width)) * w - 8;
+    const idx = Math.floor(relX / barW);
+    return Math.max(0, Math.min(days.length - 1, idx));
+  }
+
+  svg.addEventListener("pointerdown", (e) => {
+    scrubbing = true;
+    try { svg.setPointerCapture(e.pointerId); } catch (_) {}
+    highlightBar(pickIndex(e.clientX));
+  });
+  svg.addEventListener("pointermove", (e) => {
+    if (!scrubbing) return;
+    highlightBar(pickIndex(e.clientX));
+  });
+  function stopScrub(e) {
+    if (!scrubbing) return;
+    scrubbing = false;
+    try { svg.releasePointerCapture(e.pointerId); } catch (_) {}
+    resetBars();
+  }
+  svg.addEventListener("pointerup", stopScrub);
+  svg.addEventListener("pointercancel", stopScrub);
+
   wrap.appendChild(svg);
 }
 
@@ -1032,6 +1498,7 @@ async function refreshConfigPane() {
         main.appendChild(el("div", "list-item-sub", doc.description || ""));
         row.appendChild(main);
         row.appendChild(el("span", "badge badge-muted", sourceLabel(doc.source)));
+        row.appendChild(makeChevron());
         row.addEventListener("click", () => openSkillEditor(doc.name));
         box.appendChild(row);
       }
@@ -1053,6 +1520,7 @@ async function refreshConfigPane() {
         const del = el("button", "btn btn-danger-outline btn-sm", t("btn.delete"));
         del.type = "button";
         del.addEventListener("click", async () => {
+          hapticImpact("light");
           await api("DELETE", botPath("/mcp/" + encodeURIComponent(srv.name)));
           toast(t("toast.deletedName", { name: srv.name }));
           refreshConfigPane();
@@ -1072,7 +1540,7 @@ async function openSkillEditor(name) {
     document.getElementById("skill-editor-title").textContent = name + " (" + sourceLabel(doc.source) + ")";
     document.getElementById("skill-editor").value = doc.content || "";
     document.getElementById("delete-skill-btn").classList.toggle("hidden", doc.source !== "bot");
-    document.getElementById("skill-editor-wrap").classList.remove("hidden");
+    sheets.skill.open();
   } catch (err) {
     toast(err.message, true);
   }
@@ -1099,7 +1567,9 @@ async function refreshFiles(dir) {
       if (!entry.isDir) {
         row.appendChild(el("span", "muted small num", fmtBytes(entry.size || 0)));
       }
+      row.appendChild(makeChevron());
       row.addEventListener("click", () => {
+        hapticSelect();
         if (entry.isDir) {
           refreshFiles(entry.path);
         } else {
@@ -1119,7 +1589,7 @@ async function previewFile(path) {
     state.previewPath = path;
     document.getElementById("file-preview-name").textContent = path + (data.truncated ? t("file.truncated") : "");
     document.getElementById("file-preview-body").textContent = data.binary ? t("file.binary", { size: fmtBytes(data.size || 0) }) : (data.content || "");
-    document.getElementById("file-preview-card").classList.remove("hidden");
+    sheets.file.open();
   } catch (err) {
     toast(err.message, true);
   }
@@ -1143,7 +1613,7 @@ async function refreshSystem() {
       const top = el("div", "row gap-sm");
       const main = el("div", "list-item-main");
       main.appendChild(el("div", "list-item-title", b.name + " (" + b.id + ")"));
-      main.appendChild(el("div", "list-item-sub mono", b.provider + (b.model ? " · " + b.model : "") + (b.error ? " · " + b.error : "")));
+      main.appendChild(el("div", "list-item-sub mono", b.provider + (b.model ? " - " + b.model : "") + (b.error ? " - " + b.error : "")));
       top.appendChild(main);
       const cls = b.state === "running" ? "badge-ok" : b.state === "failed" ? "badge-fail" : "badge-muted";
       top.appendChild(el("span", "badge " + cls, botStateLabel(b.state)));
@@ -1152,9 +1622,10 @@ async function refreshSystem() {
       const restart = el("button", "btn btn-ghost btn-sm", t("btn.restart"));
       restart.type = "button";
       restart.addEventListener("click", async () => {
-        haptic();
+        hapticImpact("light");
         try {
           await api("POST", "/api/manager/bots/" + encodeURIComponent(b.id) + "/restart");
+          hapticNotify("success");
           toast(t("toast.restartedName", { name: b.id }));
           refreshSystem();
         } catch (err) { toast(err.message, true); }
@@ -1162,7 +1633,7 @@ async function refreshSystem() {
       const stop = el("button", "btn btn-danger-outline btn-sm", t("btn.stop"));
       stop.type = "button";
       stop.addEventListener("click", async () => {
-        haptic();
+        hapticImpact("light");
         try {
           await api("POST", "/api/manager/bots/" + encodeURIComponent(b.id) + "/stop");
           toast(t("toast.stoppedName", { name: b.id }));
@@ -1188,13 +1659,14 @@ async function refreshSystem() {
         main.appendChild(el("div", "list-item-title mono", doc.name));
         main.appendChild(el("div", "list-item-sub", doc.description || ""));
         row.appendChild(main);
+        row.appendChild(makeChevron());
         row.addEventListener("click", async () => {
           const full = await api("GET", "/api/manager/skills/global/" + encodeURIComponent(doc.name));
           state.editingGlobalSkill = doc.name;
           document.getElementById("global-skill-name").value = doc.name;
           document.getElementById("global-skill-editor").value = full.content || "";
           document.getElementById("delete-global-skill-btn").classList.remove("hidden");
-          document.getElementById("global-skill-editor-wrap").classList.remove("hidden");
+          sheets.globalSkill.open();
         });
         gBox.appendChild(row);
       }
@@ -1229,13 +1701,45 @@ async function runDoctor() {
 }
 
 function activeViewName() {
-  return document.querySelector(".tab-btn.active")?.dataset.view || "overview";
+  return state.activeView || "overview";
 }
 
-function switchView(name) {
+function animateViewEnter(viewEl, dir) {
+  if (!viewEl) return;
+  if (viewSpring) viewSpring.stop();
+  if (viewFadeSpring) viewFadeSpring.stop();
+  if (prefersReducedMotion()) {
+    viewEl.style.transform = "none";
+    viewEl.style.opacity = "1";
+    return;
+  }
+  const startX = dir * 16;
+  viewSpring = createSpring(startX, { dampingRatio: 1.0, response: 0.3, precision: 0.25 }, (x) => {
+    viewEl.style.transform = Math.abs(x) < 0.2 ? "none" : "translate3d(" + x.toFixed(2) + "px, 0, 0)";
+  });
+  viewFadeSpring = createSpring(0.25, { dampingRatio: 1.0, response: 0.26, precision: 0.01 }, (o) => {
+    viewEl.style.opacity = Math.max(0, Math.min(1, o)).toFixed(3);
+  });
+  viewSpring.setTarget(0);
+  viewFadeSpring.setTarget(1);
+}
+
+function switchView(name, skipAnim = false) {
+  const prevIdx = VIEW_ORDER.indexOf(state.activeView);
+  const nextIdx = VIEW_ORDER.indexOf(name);
+  const dir = nextIdx >= prevIdx ? 1 : -1;
+  state.activeView = name;
+
   document.querySelectorAll(".view").forEach((v) => v.classList.add("hidden"));
-  document.getElementById("view-" + name).classList.remove("hidden");
+  const targetView = document.getElementById("view-" + name);
+  targetView.classList.remove("hidden");
   document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.view === name));
+
+  if (tabIndicatorCtrl) tabIndicatorCtrl.sync(skipAnim);
+  segControllers.forEach((c) => c.sync(true));
+  if (!skipAnim) animateViewEnter(targetView, dir);
+  window.scrollTo({ top: 0, behavior: "auto" });
+
   if (name === "overview") { refreshOverview(); refreshQueue(); }
   else if (name === "schedules") refreshSchedules();
   else if (name === "usage") refreshUsage();
@@ -1246,7 +1750,7 @@ function switchView(name) {
 
 function bindUI() {
   document.getElementById("lang-btn").addEventListener("click", () => {
-    haptic();
+    hapticSelect();
     state.lang = state.lang === "zh" ? "en" : "zh";
     saveLang(state.lang);
     applyI18n();
@@ -1258,34 +1762,41 @@ function bindUI() {
     else if (view === "files") refreshFiles(state.currentDir);
     else if (view === "system") refreshSystem();
   });
+
   document.querySelectorAll(".tab-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
-      haptic();
+      if (btn.dataset.view === state.activeView) return;
+      hapticSelect();
       switchView(btn.dataset.view);
     });
   });
+
   document.getElementById("refresh-btn").addEventListener("click", () => {
-    switchView(activeViewName());
+    hapticImpact("light");
+    switchView(activeViewName(), true);
   });
+
   document.getElementById("bot-switcher").addEventListener("change", (ev) => {
+    hapticSelect();
     state.botId = ev.target.value;
     state.currentDir = "";
     state.models = [];
     state.activity = [];
     renderActivity();
-    document.getElementById("file-preview-card").classList.add("hidden");
-    document.getElementById("skill-editor-wrap").classList.add("hidden");
+    if (activeSheet) activeSheet.close(0, true);
     connectSSE();
     switchView("overview");
   });
+
   document.getElementById("stop-btn").addEventListener("click", async () => {
-    haptic();
+    hapticImpact("medium");
     try {
       await api("POST", botPath("/stop"));
       toast(t("toast.stopRequested"));
       refreshOverview();
     } catch (err) { toast(err.message, true); }
   });
+
   document.getElementById("load-models-btn").addEventListener("click", loadModels);
   document.getElementById("model-search").addEventListener("input", renderModelList);
   document.getElementById("apply-model-btn").addEventListener("click", () => setModel(document.getElementById("model-search").value.trim()));
@@ -1294,11 +1805,13 @@ function bindUI() {
     setModel("");
   });
   document.getElementById("retry-outbox-btn").addEventListener("click", async () => {
+    hapticImpact("light");
     await api("POST", botPath("/outbox/retry"));
     toast(t("toast.retryTriggered"));
     refreshQueue();
   });
   document.getElementById("clear-log-btn").addEventListener("click", () => {
+    hapticSelect();
     state.activity = [];
     renderActivity();
   });
@@ -1306,6 +1819,7 @@ function bindUI() {
     if (!confirm(t("confirm.clearHistory"))) return;
     try {
       const res = await api("POST", botPath("/clear"), { reset: false });
+      hapticNotify("success");
       toast(res.message || t("toast.cleared"));
     } catch (err) { toast(err.message, true); }
   });
@@ -1313,20 +1827,23 @@ function bindUI() {
     if (!confirm(t("confirm.resetMemory"))) return;
     try {
       const res = await api("POST", botPath("/clear"), { reset: true });
+      hapticNotify("success");
       toast(res.message || t("toast.reset"));
     } catch (err) { toast(err.message, true); }
   });
 
-  // Schedule form
+  // Schedule bottom sheet
   renderWeekdayPicker();
   document.getElementById("sch-type").addEventListener("change", syncSchFields);
   document.getElementById("sch-kind").addEventListener("change", syncSchFields);
   document.getElementById("toggle-sch-form-btn").addEventListener("click", () => {
+    hapticImpact("light");
     if (state.overview?.timezone) document.getElementById("sch-tz").value = state.overview.timezone;
-    document.getElementById("sch-form").classList.toggle("hidden");
+    syncSchFields();
+    sheets.schedule.open();
   });
   document.getElementById("cancel-sch-form-btn").addEventListener("click", () => {
-    document.getElementById("sch-form").classList.add("hidden");
+    sheets.schedule.close();
   });
   document.getElementById("sch-form").addEventListener("submit", async (ev) => {
     ev.preventDefault();
@@ -1356,62 +1873,74 @@ function bindUI() {
         misfirePolicy: document.getElementById("sch-misfire").value,
       });
       document.getElementById("sch-form").reset();
-      document.getElementById("sch-form").classList.add("hidden");
       syncSchFields();
+      sheets.schedule.close();
+      hapticNotify("success");
       toast(t("toast.schCreated"));
       refreshSchedules();
       refreshOverview();
     } catch (err) { toast(err.message, true); }
   });
 
-  // Usage period tabs
+  // Usage period segmented control
   document.querySelectorAll("#usage-periods .seg-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
+      if (state.usagePeriod === btn.dataset.period) return;
+      hapticSelect();
       document.querySelectorAll("#usage-periods .seg-btn").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
       state.usagePeriod = btn.dataset.period;
+      segControllers[0]?.sync(false);
       refreshUsage();
     });
   });
 
-  // Config subtabs
+  // Config subtabs segmented control
   document.querySelectorAll("#config-tabs .seg-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
+      if (state.configTab === btn.dataset.sub) return;
+      hapticSelect();
       document.querySelectorAll("#config-tabs .seg-btn").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
       state.configTab = btn.dataset.sub;
       document.querySelectorAll(".cfg-pane").forEach((p) => p.classList.add("hidden"));
       document.getElementById("cfg-" + state.configTab).classList.remove("hidden");
+      segControllers[1]?.sync(false);
       refreshConfigPane().catch((e) => toast(e.message, true));
     });
   });
+
   document.getElementById("save-memory-btn").addEventListener("click", async () => {
     try {
       await api("PUT", botPath("/memory"), { content: document.getElementById("memory-editor").value });
+      hapticNotify("success");
       toast(t("toast.memorySaved"));
     } catch (err) { toast(err.message, true); }
   });
   document.getElementById("save-soul-btn").addEventListener("click", async () => {
     try {
       await api("PUT", botPath("/soul"), { soul: document.getElementById("soul-editor").value });
+      hapticNotify("success");
       toast(t("toast.soulSaved"));
     } catch (err) { toast(err.message, true); }
   });
   document.getElementById("new-skill-btn").addEventListener("click", () => {
     const name = document.getElementById("skill-name-input").value.trim();
     if (!name) { toast(t("toast.enterSkillName"), true); return; }
+    hapticImpact("light");
     state.editingSkill = name;
     document.getElementById("skill-editor-title").textContent = t("skill.newPrivate", { name });
     document.getElementById("skill-editor").value = "---\nname: " + name + "\ndescription: " + t("skill.defaultDesc") + "\n---\n\n# " + name + "\n\n" + t("skill.defaultBody") + "\n";
     document.getElementById("delete-skill-btn").classList.add("hidden");
-    document.getElementById("skill-editor-wrap").classList.remove("hidden");
+    sheets.skill.open();
   });
   document.getElementById("save-skill-btn").addEventListener("click", async () => {
     if (!state.editingSkill) return;
     try {
       await api("PUT", botPath("/skills/" + encodeURIComponent(state.editingSkill)), { content: document.getElementById("skill-editor").value });
+      hapticNotify("success");
       toast(t("toast.skillSaved"));
-      document.getElementById("skill-editor-wrap").classList.add("hidden");
+      sheets.skill.close();
       refreshConfigPane();
     } catch (err) { toast(err.message, true); }
   });
@@ -1420,12 +1949,12 @@ function bindUI() {
     try {
       await api("DELETE", botPath("/skills/" + encodeURIComponent(state.editingSkill)));
       toast(t("toast.skillDeleted"));
-      document.getElementById("skill-editor-wrap").classList.add("hidden");
+      sheets.skill.close();
       refreshConfigPane();
     } catch (err) { toast(err.message, true); }
   });
   document.getElementById("close-skill-btn").addEventListener("click", () => {
-    document.getElementById("skill-editor-wrap").classList.add("hidden");
+    sheets.skill.close();
   });
 
   document.getElementById("mcp-form").addEventListener("submit", async (ev) => {
@@ -1445,6 +1974,7 @@ function bindUI() {
     try {
       await api("POST", botPath("/mcp"), { name, command, args, env });
       document.getElementById("mcp-form").reset();
+      hapticNotify("success");
       toast(t("toast.mcpAdded"));
       refreshConfigPane();
     } catch (err) { toast(err.message, true); }
@@ -1452,44 +1982,53 @@ function bindUI() {
 
   // Files
   document.getElementById("file-up-btn").addEventListener("click", () => {
+    hapticSelect();
     const parts = state.currentDir.split("/").filter(Boolean);
     parts.pop();
     refreshFiles(parts.join("/"));
   });
   document.getElementById("file-close-btn").addEventListener("click", () => {
-    document.getElementById("file-preview-card").classList.add("hidden");
+    sheets.file.close();
   });
   document.getElementById("file-send-btn").addEventListener("click", async () => {
     if (!state.previewPath) return;
     try {
       await api("POST", botPath("/files/send"), { path: state.previewPath });
+      hapticNotify("success");
       toast(t("toast.sentToChat"));
     } catch (err) { toast(err.message, true); }
   });
 
   // System (manager)
   document.getElementById("sys-reload-btn").addEventListener("click", async () => {
+    hapticImpact("light");
     try {
       await api("POST", "/api/manager/reload");
+      hapticNotify("success");
       toast(t("toast.reloaded"));
       refreshSystem();
     } catch (err) { toast(err.message, true); }
   });
-  document.getElementById("sys-doctor-btn").addEventListener("click", runDoctor);
+  document.getElementById("sys-doctor-btn").addEventListener("click", () => {
+    hapticImpact("light");
+    runDoctor();
+  });
   document.getElementById("new-global-skill-btn").addEventListener("click", () => {
+    hapticImpact("light");
     state.editingGlobalSkill = "";
     document.getElementById("global-skill-name").value = "";
     document.getElementById("global-skill-editor").value = "---\nname: my-skill\ndescription: " + t("skill.globalDesc") + "\n---\n\n# My Skill\n\n" + t("skill.defaultBody") + "\n";
     document.getElementById("delete-global-skill-btn").classList.add("hidden");
-    document.getElementById("global-skill-editor-wrap").classList.remove("hidden");
+    sheets.globalSkill.open();
   });
   document.getElementById("save-global-skill-btn").addEventListener("click", async () => {
     const name = document.getElementById("global-skill-name").value.trim();
     if (!name) { toast(t("toast.nameRequired"), true); return; }
     try {
       await api("PUT", "/api/manager/skills/global/" + encodeURIComponent(name), { content: document.getElementById("global-skill-editor").value });
+      hapticNotify("success");
       toast(t("toast.globalSkillSaved"));
-      document.getElementById("global-skill-editor-wrap").classList.add("hidden");
+      sheets.globalSkill.close();
       refreshSystem();
     } catch (err) { toast(err.message, true); }
   });
@@ -1499,12 +2038,12 @@ function bindUI() {
     try {
       await api("DELETE", "/api/manager/skills/global/" + encodeURIComponent(name));
       toast(t("toast.globalSkillDeleted"));
-      document.getElementById("global-skill-editor-wrap").classList.add("hidden");
+      sheets.globalSkill.close();
       refreshSystem();
     } catch (err) { toast(err.message, true); }
   });
   document.getElementById("close-global-skill-btn").addEventListener("click", () => {
-    document.getElementById("global-skill-editor-wrap").classList.add("hidden");
+    sheets.globalSkill.close();
   });
 }
 
@@ -1512,6 +2051,8 @@ async function init() {
   if (tg) {
     tg.ready();
     tg.expand();
+    syncTelegramTheme();
+    try { tg.onEvent("themeChanged", syncTelegramTheme); } catch (_) {}
   }
   state.lang = detectLang();
   applyI18n();
@@ -1551,8 +2092,13 @@ async function init() {
       document.getElementById("bot-switcher").classList.remove("hidden");
       refreshSystem();
     }
+    initMotionControllers();
     bindUI();
     renderActivity();
+    requestAnimationFrame(() => {
+      if (tabIndicatorCtrl) tabIndicatorCtrl.sync(true);
+      segControllers.forEach((c) => c.sync(true));
+    });
     await refreshOverview();
     await refreshQueue();
     connectSSE();
