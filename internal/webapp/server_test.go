@@ -283,9 +283,9 @@ func doJSON(t *testing.T, method, url, token string, body any) *http.Response {
 func TestVerifyInitDataSecurityChecks(t *testing.T) {
 	now := time.Unix(1700000000, 0)
 	token := "123:secret"
-	valid := signInitData(token, TelegramUser{ID: 42, Username: "owner"}, now)
+	valid := signInitData(token, TelegramUser{ID: 42, Username: "owner", LanguageCode: "zh-hans"}, now)
 	u, err := VerifyInitData(valid, token, now.Add(time.Minute), InitDataMaxAge)
-	if err != nil || u.ID != 42 {
+	if err != nil || u.ID != 42 || u.LanguageCode != "zh-hans" {
 		t.Fatalf("VerifyInitData valid = %+v, %v", u, err)
 	}
 	if _, err := VerifyInitData(valid, "999:wrong", now, InitDataMaxAge); err == nil {

@@ -1,6 +1,412 @@
 const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
 
+const WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+const I18N = {
+  en: {
+    "app.title": "Tgbot Dashboard",
+    "gate.default": "Open this page from your Telegram Bot using /panel or the Dashboard button.",
+    "gate.openFromTg": "Open this dashboard from your Telegram Bot using /panel or the Dashboard button.",
+    "gate.authFailed": "Authentication failed.",
+    "gate.connFailed": "Connection failed: {msg}",
+    "aria.switchBot": "Switch bot",
+    "aria.nav": "Navigation",
+    "btn.refresh": "Refresh",
+    "btn.stop": "Stop",
+    "btn.catalog": "Catalog",
+    "btn.loading": "Loading...",
+    "btn.setModel": "Set Model",
+    "btn.useDefault": "Use Default",
+    "btn.retryOutbox": "Retry Outbox",
+    "btn.clear": "Clear",
+    "btn.clearHistory": "Clear History",
+    "btn.resetMemory": "Reset Memory",
+    "btn.new": "New",
+    "btn.create": "Create",
+    "btn.cancel": "Cancel",
+    "btn.pause": "Pause",
+    "btn.resume": "Resume",
+    "btn.runs": "Runs",
+    "btn.delete": "Delete",
+    "btn.restart": "Restart",
+    "btn.saveMemory": "Save Memory",
+    "btn.saveReload": "Save and Reload",
+    "btn.savePrivateSkill": "Save Private Override",
+    "btn.saveGlobalSkill": "Save Global Skill",
+    "btn.close": "Close",
+    "btn.addMcp": "Add MCP Server",
+    "btn.up": "Up",
+    "btn.sendToChat": "Send to Chat",
+    "btn.reloadAll": "Reload All",
+    "btn.run": "Run",
+    "section.runtime": "Runtime",
+    "section.providerModel": "Provider and Model",
+    "section.queueOutbox": "Queue and Outbox",
+    "section.activity": "Activity",
+    "section.conversation": "Conversation",
+    "section.scheduledTasks": "Scheduled Tasks",
+    "section.dailyTurns": "Daily Turns (14D)",
+    "section.byProvider": "By Provider",
+    "section.allBots": "All Bots",
+    "section.globalSkills": "Global Skills",
+    "section.doctor": "Doctor",
+    "label.provider": "Provider",
+    "label.model": "Model",
+    "label.queue": "Queue",
+    "label.schedules": "Schedules",
+    "label.timeout": "Timeout",
+    "label.timezone": "Timezone",
+    "label.kind": "Kind",
+    "label.name": "Name",
+    "label.frequency": "Frequency",
+    "label.days": "Days",
+    "label.time": "Time (HH:MM)",
+    "label.dateTime": "Date and Time (YYYY-MM-DD HH:MM)",
+    "label.interval": "Interval (e.g. 30m, 2h)",
+    "label.misfire": "Misfire",
+    "label.reminderText": "Reminder Text",
+    "label.agentPrompt": "Agent Prompt",
+    "opt.reminder": "Reminder",
+    "opt.agentTask": "Agent Task",
+    "opt.daily": "Daily",
+    "opt.weekly": "Weekly",
+    "opt.once": "Once",
+    "opt.interval": "Interval",
+    "ph.modelSearch": "Search or enter model ID",
+    "ph.schName": "Morning check",
+    "ph.schPayload": "Message or prompt",
+    "ph.soul": "Bot system instructions",
+    "ph.mcpCmd": "command",
+    "ph.mcpArgs": "Args separated by spaces (optional)",
+    "ph.mcpEnv": "KEY=@env:VAR (one per line, optional)",
+    "period.today": "Today",
+    "period.week": "7D",
+    "period.month": "30D",
+    "period.all": "All",
+    "stat.turns": "Turns",
+    "stat.inputCached": "Input / Cached",
+    "stat.outputReason": "Output / Reason",
+    "stat.cost": "Cost",
+    "sub.memory": "Memory",
+    "sub.soul": "Soul",
+    "sub.skills": "Skills",
+    "sub.mcp": "MCP",
+    "tab.home": "Home",
+    "tab.tasks": "Tasks",
+    "tab.usage": "Usage",
+    "tab.config": "Config",
+    "tab.files": "Files",
+    "tab.system": "System",
+    "day.Mon": "Mon",
+    "day.Tue": "Tue",
+    "day.Wed": "Wed",
+    "day.Thu": "Thu",
+    "day.Fri": "Fri",
+    "day.Sat": "Sat",
+    "day.Sun": "Sun",
+    "live.connecting": "Connecting",
+    "live.live": "Live",
+    "live.offline": "Offline",
+    "status.idle": "Idle",
+    "status.ready": "Ready for tasks",
+    "status.running": "Running #{id}",
+    "status.working": "Working",
+    "status.runningMeta": "{action} · {steps} steps · {sec}s",
+    "status.default": "default",
+    "badge.active": "Active",
+    "badge.paused": "Paused",
+    "badge.running": "running",
+    "badge.stopped": "stopped",
+    "badge.stopping": "stopping",
+    "badge.failed": "failed",
+    "source.bot": "bot",
+    "source.global": "global",
+    "activity.empty": "No live events yet.",
+    "activity.turnStart": "Turn started (#{id})",
+    "activity.tool": "Tool: {tool} (step {steps})",
+    "activity.toolDone": "Tool done: {tool}",
+    "activity.toolFailed": "Tool failed: {tool}",
+    "activity.turnEnd": "Turn {status}{extra}",
+    "activity.scheduleUpdate": "Schedule update{extra}",
+    "activity.finished": "finished",
+    "toast.reqFailed": "Request failed ({status})",
+    "toast.providerUpdated": "Provider updated",
+    "toast.noModels": "No catalog models returned",
+    "toast.modelSet": "Model set: {model}",
+    "toast.modelDefault": "Using provider default",
+    "toast.stopRequested": "Stop requested",
+    "toast.retryTriggered": "Retry triggered",
+    "toast.cancelledJob": "Cancelled #{id}",
+    "toast.cleared": "Cleared",
+    "toast.reset": "Reset",
+    "toast.paused": "Paused",
+    "toast.resumed": "Resumed",
+    "toast.cancelRequested": "Cancel requested",
+    "toast.deleted": "Deleted",
+    "toast.schCreated": "Schedule created",
+    "toast.memorySaved": "MEMORY.md saved",
+    "toast.soulSaved": "Soul saved and reloaded",
+    "toast.enterSkillName": "Enter a skill name first",
+    "toast.skillSaved": "Skill saved",
+    "toast.skillDeleted": "Skill deleted",
+    "toast.mcpAdded": "MCP server added",
+    "toast.deletedName": "Deleted {name}",
+    "toast.sentToChat": "Sent to Telegram chat",
+    "toast.restartedName": "Restarted {name}",
+    "toast.stoppedName": "Stopped {name}",
+    "toast.reloaded": "Reloaded",
+    "toast.nameRequired": "Name is required",
+    "toast.globalSkillSaved": "Global skill saved",
+    "toast.globalSkillDeleted": "Global skill deleted",
+    "empty.queue": "Queue is empty.",
+    "empty.schedules": "No scheduled tasks.",
+    "empty.runs": "No runs recorded.",
+    "empty.usage": "No usage recorded in this period.",
+    "empty.data": "No data.",
+    "empty.skills": "No skills yet.",
+    "empty.mcp": "No MCP servers configured.",
+    "empty.dir": "Directory is empty.",
+    "empty.globalSkills": "No global skills.",
+    "queue.scheduleTag": "[schedule] ",
+    "queue.outboxTitle": "Outbox #{id} (attempts: {attempts})",
+    "queue.pendingDelivery": "Pending delivery",
+    "sch.next": "{kind} · next: {time}",
+    "usage.chartTip": "{date} · {turns} turns · ${cost}",
+    "usage.providerSub": "{turns} turns · in={input} · out={output}",
+    "mcp.envPrefix": " · env: ",
+    "skill.newPrivate": "{name} (new private)",
+    "skill.defaultDesc": "Describe when to use this skill",
+    "skill.defaultBody": "Instructions here.",
+    "skill.globalDesc": "Describe this shared skill",
+    "file.truncated": " (truncated)",
+    "file.binary": "Binary file ({size})",
+    "confirm.clearHistory": "Clear conversation history and provider session?",
+    "confirm.resetMemory": "Reset conversation history and MEMORY.md to default?",
+    "confirm.deleteSchedule": "Delete schedule {name}?",
+    "confirm.deleteSkill": "Delete private skill {name}?",
+    "confirm.deleteGlobalSkill": "Delete global skill {name}?",
+  },
+  zh: {
+    "app.title": "Tgbot 控制台",
+    "gate.default": "请在 Telegram Bot 中通过 /panel 或「Dashboard」按钮打开此页面。",
+    "gate.openFromTg": "请在 Telegram Bot 中通过 /panel 或「Dashboard」按钮打开控制台。",
+    "gate.authFailed": "认证失败。",
+    "gate.connFailed": "连接失败：{msg}",
+    "aria.switchBot": "切换 Bot",
+    "aria.nav": "导航",
+    "btn.refresh": "刷新",
+    "btn.stop": "停止",
+    "btn.catalog": "模型列表",
+    "btn.loading": "加载中...",
+    "btn.setModel": "设置模型",
+    "btn.useDefault": "使用默认",
+    "btn.retryOutbox": "重试发送",
+    "btn.clear": "清空",
+    "btn.clearHistory": "清空对话",
+    "btn.resetMemory": "重置记忆",
+    "btn.new": "新建",
+    "btn.create": "创建",
+    "btn.cancel": "取消",
+    "btn.pause": "暂停",
+    "btn.resume": "恢复",
+    "btn.runs": "记录",
+    "btn.delete": "删除",
+    "btn.restart": "重启",
+    "btn.saveMemory": "保存记忆",
+    "btn.saveReload": "保存并重载",
+    "btn.savePrivateSkill": "保存私有覆盖",
+    "btn.saveGlobalSkill": "保存全局 Skill",
+    "btn.close": "关闭",
+    "btn.addMcp": "添加 MCP 服务",
+    "btn.up": "上级",
+    "btn.sendToChat": "发送到对话",
+    "btn.reloadAll": "全部重载",
+    "btn.run": "运行",
+    "section.runtime": "运行状态",
+    "section.providerModel": "Provider 与模型",
+    "section.queueOutbox": "队列与待发",
+    "section.activity": "实时日志",
+    "section.conversation": "会话管理",
+    "section.scheduledTasks": "定时任务",
+    "section.dailyTurns": "每日轮次（14天）",
+    "section.byProvider": "按 Provider 统计",
+    "section.allBots": "全部 Bot",
+    "section.globalSkills": "全局 Skills",
+    "section.doctor": "健康检查",
+    "label.provider": "Provider",
+    "label.model": "模型",
+    "label.queue": "队列",
+    "label.schedules": "定时任务",
+    "label.timeout": "超时",
+    "label.timezone": "时区",
+    "label.kind": "类型",
+    "label.name": "名称",
+    "label.frequency": "频率",
+    "label.days": "星期",
+    "label.time": "时间（HH:MM）",
+    "label.dateTime": "日期时间（YYYY-MM-DD HH:MM）",
+    "label.interval": "间隔（如 30m、2h）",
+    "label.misfire": "错过策略",
+    "label.reminderText": "提醒内容",
+    "label.agentPrompt": "Agent 提示词",
+    "opt.reminder": "提醒",
+    "opt.agentTask": "Agent 任务",
+    "opt.daily": "每天",
+    "opt.weekly": "每周",
+    "opt.once": "单次",
+    "opt.interval": "间隔",
+    "ph.modelSearch": "搜索或输入模型 ID",
+    "ph.schName": "早间检查",
+    "ph.schPayload": "提醒内容或提示词",
+    "ph.soul": "Bot 系统指令",
+    "ph.mcpCmd": "命令",
+    "ph.mcpArgs": "空格分隔的参数（可选）",
+    "ph.mcpEnv": "KEY=@env:VAR（每行一个，可选）",
+    "period.today": "今天",
+    "period.week": "7天",
+    "period.month": "30天",
+    "period.all": "全部",
+    "stat.turns": "轮次",
+    "stat.inputCached": "输入 / 缓存",
+    "stat.outputReason": "输出 / 推理",
+    "stat.cost": "费用",
+    "sub.memory": "记忆",
+    "sub.soul": "人设",
+    "sub.skills": "Skills",
+    "sub.mcp": "MCP",
+    "tab.home": "概览",
+    "tab.tasks": "任务",
+    "tab.usage": "用量",
+    "tab.config": "配置",
+    "tab.files": "文件",
+    "tab.system": "系统",
+    "day.Mon": "周一",
+    "day.Tue": "周二",
+    "day.Wed": "周三",
+    "day.Thu": "周四",
+    "day.Fri": "周五",
+    "day.Sat": "周六",
+    "day.Sun": "周日",
+    "live.connecting": "连接中",
+    "live.live": "实时",
+    "live.offline": "离线",
+    "status.idle": "空闲",
+    "status.ready": "等待任务",
+    "status.running": "执行中 #{id}",
+    "status.working": "处理中",
+    "status.runningMeta": "{action} · {steps} 步 · {sec}s",
+    "status.default": "默认",
+    "badge.active": "启用",
+    "badge.paused": "已暂停",
+    "badge.running": "运行中",
+    "badge.stopped": "已停止",
+    "badge.stopping": "停止中",
+    "badge.failed": "异常",
+    "source.bot": "私有",
+    "source.global": "全局",
+    "activity.empty": "暂无实时事件。",
+    "activity.turnStart": "任务开始（#{id}）",
+    "activity.tool": "工具：{tool}（第 {steps} 步）",
+    "activity.toolDone": "工具完成：{tool}",
+    "activity.toolFailed": "工具失败：{tool}",
+    "activity.turnEnd": "任务结束：{status}{extra}",
+    "activity.scheduleUpdate": "定时任务更新{extra}",
+    "activity.finished": "已完成",
+    "toast.reqFailed": "请求失败（{status}）",
+    "toast.providerUpdated": "Provider 已更新",
+    "toast.noModels": "未返回模型列表",
+    "toast.modelSet": "已设置模型：{model}",
+    "toast.modelDefault": "已恢复 Provider 默认模型",
+    "toast.stopRequested": "已请求停止",
+    "toast.retryTriggered": "已触发重试",
+    "toast.cancelledJob": "已取消 #{id}",
+    "toast.cleared": "已清空",
+    "toast.reset": "已重置",
+    "toast.paused": "已暂停",
+    "toast.resumed": "已恢复",
+    "toast.cancelRequested": "已请求取消",
+    "toast.deleted": "已删除",
+    "toast.schCreated": "已创建定时任务",
+    "toast.memorySaved": "已保存 MEMORY.md",
+    "toast.soulSaved": "已保存人设并重载",
+    "toast.enterSkillName": "请先输入 Skill 名称",
+    "toast.skillSaved": "Skill 已保存",
+    "toast.skillDeleted": "Skill 已删除",
+    "toast.mcpAdded": "已添加 MCP 服务",
+    "toast.deletedName": "已删除 {name}",
+    "toast.sentToChat": "已发送到 Telegram 对话",
+    "toast.restartedName": "已重启 {name}",
+    "toast.stoppedName": "已停止 {name}",
+    "toast.reloaded": "已重载",
+    "toast.nameRequired": "请填写名称",
+    "toast.globalSkillSaved": "全局 Skill 已保存",
+    "toast.globalSkillDeleted": "全局 Skill 已删除",
+    "empty.queue": "队列为空。",
+    "empty.schedules": "暂无定时任务。",
+    "empty.runs": "暂无执行记录。",
+    "empty.usage": "该时间段暂无用量记录。",
+    "empty.data": "暂无数据。",
+    "empty.skills": "暂无 Skill。",
+    "empty.mcp": "尚未配置 MCP 服务。",
+    "empty.dir": "目录为空。",
+    "empty.globalSkills": "暂无全局 Skill。",
+    "queue.scheduleTag": "[定时] ",
+    "queue.outboxTitle": "待发 #{id}（重试次数：{attempts}）",
+    "queue.pendingDelivery": "等待发送",
+    "sch.next": "{kind} · 下次：{time}",
+    "usage.chartTip": "{date} · {turns} 轮 · ${cost}",
+    "usage.providerSub": "{turns} 轮 · 输入={input} · 输出={output}",
+    "mcp.envPrefix": " · 环境变量：",
+    "skill.newPrivate": "{name}（新建私有）",
+    "skill.defaultDesc": "说明何时使用此 Skill",
+    "skill.defaultBody": "在此填写指令。",
+    "skill.globalDesc": "说明此共享 Skill 的用途",
+    "file.truncated": "（已截断）",
+    "file.binary": "二进制文件（{size}）",
+    "confirm.clearHistory": "确定清空对话历史和 Provider 会话吗？",
+    "confirm.resetMemory": "确定清空对话历史并重置 MEMORY.md 吗？",
+    "confirm.deleteSchedule": "确定删除定时任务 {name} 吗？",
+    "confirm.deleteSkill": "确定删除私有 Skill {name} 吗？",
+    "confirm.deleteGlobalSkill": "确定删除全局 Skill {name} 吗？",
+  },
+};
+
+function getSavedLang() {
+  try {
+    const saved = localStorage.getItem("tgbot_lang");
+    return saved === "zh" || saved === "en" ? saved : "";
+  } catch (_) {
+    return "";
+  }
+}
+
+function saveLang(lang) {
+  try {
+    localStorage.setItem("tgbot_lang", lang);
+  } catch (_) {}
+}
+
+function detectLang(tgLang) {
+  const saved = getSavedLang();
+  if (saved) return saved;
+  const raw = tgLang || tg?.initDataUnsafe?.user?.language_code || navigator.language || "en";
+  return String(raw).toLowerCase().startsWith("zh") ? "zh" : "en";
+}
+
+function t(key, vars) {
+  const table = I18N[state.lang] || I18N.en;
+  let text = table[key] ?? I18N.en[key] ?? key;
+  if (vars) {
+    for (const [k, v] of Object.entries(vars)) {
+      text = text.replaceAll("{" + k + "}", String(v));
+    }
+  }
+  return text;
+}
+
 const state = {
+  lang: "en",
+  liveState: "connecting",
   token: "",
   botId: "",
   homeBotId: "",
@@ -18,7 +424,70 @@ const state = {
   eventSource: null,
 };
 
-const WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+function renderLiveBadge() {
+  const indicator = document.getElementById("live-indicator");
+  if (!indicator) return;
+  if (state.liveState === "live") {
+    indicator.textContent = t("live.live");
+    indicator.className = "badge badge-ok";
+  } else if (state.liveState === "offline") {
+    indicator.textContent = t("live.offline");
+    indicator.className = "badge badge-warn";
+  } else {
+    indicator.textContent = t("live.connecting");
+    indicator.className = "badge badge-muted";
+  }
+}
+
+function renderWeekdayPicker() {
+  const picker = document.getElementById("weekday-picker");
+  if (!picker) return;
+  clear(picker);
+  for (const day of WEEKDAYS) {
+    const p = el("button", "pill" + (state.selectedWeekdays.has(day) ? " active" : ""), t("day." + day));
+    p.type = "button";
+    p.addEventListener("click", () => {
+      if (state.selectedWeekdays.has(day)) state.selectedWeekdays.delete(day);
+      else state.selectedWeekdays.add(day);
+      p.classList.toggle("active", state.selectedWeekdays.has(day));
+    });
+    picker.appendChild(p);
+  }
+}
+
+function syncSchFields() {
+  const typeNode = document.getElementById("sch-type");
+  const kindNode = document.getElementById("sch-kind");
+  if (!typeNode || !kindNode) return;
+  const tp = typeNode.value;
+  document.getElementById("sch-weekly-days").classList.toggle("hidden", tp !== "weekly");
+  document.getElementById("sch-time-field").classList.toggle("hidden", tp !== "daily" && tp !== "weekly");
+  document.getElementById("sch-once-field").classList.toggle("hidden", tp !== "once");
+  document.getElementById("sch-interval-field").classList.toggle("hidden", tp !== "interval");
+  document.getElementById("sch-payload-label").textContent = kindNode.value === "reminder" ? t("label.reminderText") : t("label.agentPrompt");
+}
+
+function applyI18n() {
+  document.documentElement.lang = state.lang === "zh" ? "zh-CN" : "en";
+  document.title = t("app.title");
+  document.querySelectorAll("[data-i18n]").forEach((node) => {
+    node.textContent = t(node.dataset.i18n);
+  });
+  document.querySelectorAll("[data-i18n-placeholder]").forEach((node) => {
+    node.setAttribute("placeholder", t(node.dataset.i18nPlaceholder));
+  });
+  document.querySelectorAll("[data-i18n-aria]").forEach((node) => {
+    node.setAttribute("aria-label", t(node.dataset.i18nAria));
+  });
+  const langBtn = document.getElementById("lang-btn");
+  if (langBtn) langBtn.textContent = state.lang === "zh" ? "EN" : "中文";
+  renderLiveBadge();
+  syncSchFields();
+  renderWeekdayPicker();
+  if (state.overview) renderOverview();
+  renderActivity();
+  renderModelList();
+}
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -60,7 +529,7 @@ async function api(method, path, body) {
   const resp = await fetch(path, opts);
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
-    throw new Error(data.error || "Request failed (" + resp.status + ")");
+    throw new Error(data.error || t("toast.reqFailed", { status: resp.status }));
   }
   return data;
 }
@@ -91,9 +560,10 @@ function pushActivity(text) {
 
 function renderActivity() {
   const box = document.getElementById("activity-log");
+  if (!box) return;
   clear(box);
   if (state.activity.length === 0) {
-    box.appendChild(el("div", "empty", "No live events yet."));
+    box.appendChild(el("div", "empty", t("activity.empty")));
     return;
   }
   for (const line of state.activity) {
@@ -106,16 +576,15 @@ function connectSSE() {
     state.eventSource.close();
     state.eventSource = null;
   }
-  const indicator = document.getElementById("live-indicator");
-  indicator.textContent = "Connecting";
-  indicator.className = "badge badge-muted";
+  state.liveState = "connecting";
+  renderLiveBadge();
   const url = botPath("/events") + "?token=" + encodeURIComponent(state.token);
   const es = new EventSource(url);
   state.eventSource = es;
 
   es.addEventListener("snapshot", (ev) => {
-    indicator.textContent = "Live";
-    indicator.className = "badge badge-ok";
+    state.liveState = "live";
+    renderLiveBadge();
     try {
       state.overview = JSON.parse(ev.data);
       renderOverview();
@@ -125,21 +594,21 @@ function connectSSE() {
     try {
       const data = JSON.parse(ev.data);
       if (data.type === "turn_start") {
-        pushActivity("Turn started (#" + data.jobId + ")");
+        pushActivity(t("activity.turnStart", { id: data.jobId }));
         refreshOverview();
         refreshQueue();
       } else if (data.type === "tool") {
-        pushActivity("Tool: " + (data.tool || data.action || "running") + " (step " + (data.steps || 0) + ")");
+        pushActivity(t("activity.tool", { tool: data.tool || data.action || t("status.working"), steps: data.steps || 0 }));
         if (state.overview) {
-          state.overview.activeAction = data.action || data.tool || "Working";
+          state.overview.activeAction = data.action || data.tool || t("status.working");
           state.overview.activeSteps = data.steps || state.overview.activeSteps;
           state.overview.activeElapsedSec = data.elapsedSec || state.overview.activeElapsedSec;
           renderOverview();
         }
       } else if (data.type === "tool_done") {
-        pushActivity((data.failed ? "Tool failed: " : "Tool done: ") + (data.tool || "tool"));
+        pushActivity(t(data.failed ? "activity.toolFailed" : "activity.toolDone", { tool: data.tool || "tool" }));
       } else if (data.type === "turn_end") {
-        pushActivity("Turn " + (data.status || "finished") + (data.message ? " - " + data.message : ""));
+        pushActivity(t("activity.turnEnd", { status: data.status || t("activity.finished"), extra: data.message ? " - " + data.message : "" }));
         refreshOverview();
         refreshQueue();
       } else if (data.type === "queue_update") {
@@ -147,14 +616,14 @@ function connectSSE() {
         refreshOverview();
         refreshQueue();
       } else if (data.type === "schedule_update") {
-        pushActivity("Schedule update" + (data.message ? ": " + data.message : ""));
+        pushActivity(t("activity.scheduleUpdate", { extra: data.message ? ": " + data.message : "" }));
         refreshOverview();
       }
     } catch (_) {}
   });
   es.onerror = () => {
-    indicator.textContent = "Offline";
-    indicator.className = "badge badge-warn";
+    state.liveState = "offline";
+    renderLiveBadge();
   };
 }
 
@@ -169,18 +638,22 @@ function renderOverview() {
 
   if (ov.activeJobId > 0) {
     dot.className = "dot dot-running";
-    activeTitle.textContent = "Running #" + ov.activeJobId;
-    activeMeta.textContent = (ov.activeAction || "Working") + " · " + (ov.activeSteps || 0) + " steps · " + (ov.activeElapsedSec || 0) + "s";
+    activeTitle.textContent = t("status.running", { id: ov.activeJobId });
+    activeMeta.textContent = t("status.runningMeta", {
+      action: ov.activeAction || t("status.working"),
+      steps: ov.activeSteps || 0,
+      sec: ov.activeElapsedSec || 0,
+    });
     stopBtn.classList.remove("hidden");
   } else {
     dot.className = "dot dot-idle";
-    activeTitle.textContent = "Idle";
-    activeMeta.textContent = "Ready for tasks";
+    activeTitle.textContent = t("status.idle");
+    activeMeta.textContent = t("status.ready");
     stopBtn.classList.add("hidden");
   }
 
   document.getElementById("ov-provider").textContent = ov.providerDisplay || ov.provider;
-  document.getElementById("ov-model").textContent = ov.model || "default";
+  document.getElementById("ov-model").textContent = ov.model || t("status.default");
   document.getElementById("ov-queue").textContent = ov.queuedCount || 0;
   document.getElementById("ov-schedules").textContent = ov.enabledSchedules || 0;
   document.getElementById("ov-timeout").textContent = ov.turnTimeout || "-";
@@ -220,7 +693,7 @@ async function switchProvider(provider, accountId) {
     state.models = [];
     document.getElementById("model-list").classList.add("hidden");
     renderOverview();
-    toast(res.message || "Provider updated");
+    toast(res.message || t("toast.providerUpdated"));
   } catch (err) {
     toast(err.message, true);
   }
@@ -229,22 +702,23 @@ async function switchProvider(provider, accountId) {
 async function loadModels() {
   const btn = document.getElementById("load-models-btn");
   btn.disabled = true;
-  btn.textContent = "Loading...";
+  btn.textContent = t("btn.loading");
   try {
     const res = await api("GET", botPath("/models"));
     state.models = res.models || [];
     renderModelList();
-    if (state.models.length === 0) toast("No catalog models returned");
+    if (state.models.length === 0) toast(t("toast.noModels"));
   } catch (err) {
     toast(err.message, true);
   } finally {
     btn.disabled = false;
-    btn.textContent = "Catalog";
+    btn.textContent = t("btn.catalog");
   }
 }
 
 function renderModelList() {
   const box = document.getElementById("model-list");
+  if (!box) return;
   clear(box);
   const query = document.getElementById("model-search").value.trim().toLowerCase();
   const filtered = state.models.filter((m) =>
@@ -262,7 +736,7 @@ function renderModelList() {
     main.appendChild(el("div", "list-item-sub mono", m.ID));
     item.appendChild(main);
     if (state.overview && state.overview.model === m.ID) {
-      item.appendChild(el("span", "badge badge-ok", "Active"));
+      item.appendChild(el("span", "badge badge-ok", t("badge.active")));
     }
     item.addEventListener("click", () => setModel(m.ID));
     box.appendChild(item);
@@ -276,7 +750,7 @@ async function setModel(model) {
     state.overview = res.overview;
     renderOverview();
     renderModelList();
-    toast(model ? "Model set: " + model : "Using provider default");
+    toast(model ? t("toast.modelSet", { model }) : t("toast.modelDefault"));
   } catch (err) {
     toast(err.message, true);
   }
@@ -293,20 +767,20 @@ async function refreshQueue() {
 
     const queued = data.queued || [];
     if (queued.length === 0) {
-      qBox.appendChild(el("div", "empty", "Queue is empty."));
+      qBox.appendChild(el("div", "empty", t("empty.queue")));
     } else {
       for (const job of queued) {
         const row = el("div", "list-item");
         const main = el("div", "list-item-main");
-        main.appendChild(el("div", "list-item-title", "#" + job.id + " · " + (job.source === "schedule" ? "[schedule] " : "") + job.text));
+        main.appendChild(el("div", "list-item-title", "#" + job.id + " · " + (job.source === "schedule" ? t("queue.scheduleTag") : "") + job.text));
         main.appendChild(el("div", "list-item-sub mono", fmtTime(job.createdAt)));
-        const btn = el("button", "btn btn-danger-outline btn-sm", "Cancel");
+        const btn = el("button", "btn btn-danger-outline btn-sm", t("btn.cancel"));
         btn.type = "button";
         btn.addEventListener("click", async () => {
           haptic();
           try {
             await api("POST", botPath("/queue/" + job.id + "/cancel"));
-            toast("Cancelled #" + job.id);
+            toast(t("toast.cancelledJob", { id: job.id }));
             refreshQueue();
             refreshOverview();
           } catch (err) {
@@ -327,8 +801,8 @@ async function refreshQueue() {
       for (const job of undelivered) {
         const row = el("div", "list-item");
         const main = el("div", "list-item-main");
-        main.appendChild(el("div", "list-item-title", "Outbox #" + job.id + " (attempts: " + job.deliveryAttempts + ")"));
-        main.appendChild(el("div", "list-item-sub", job.deliveryError || "Pending delivery"));
+        main.appendChild(el("div", "list-item-title", t("queue.outboxTitle", { id: job.id, attempts: job.deliveryAttempts })));
+        main.appendChild(el("div", "list-item-sub", job.deliveryError || t("queue.pendingDelivery")));
         row.appendChild(main);
         oBox.appendChild(row);
       }
@@ -345,7 +819,7 @@ async function refreshSchedules() {
     clear(box);
     const list = data.schedules || [];
     if (list.length === 0) {
-      box.appendChild(el("div", "empty", "No scheduled tasks."));
+      box.appendChild(el("div", "empty", t("empty.schedules")));
       return;
     }
     for (const task of list) {
@@ -355,18 +829,21 @@ async function refreshSchedules() {
       main.appendChild(el("div", "list-item-title", task.Name));
       main.appendChild(el("div", "list-item-sub mono", task.ScheduleKind + ": " + task.ScheduleSpec + " (" + task.Timezone + ")"));
       top.appendChild(main);
-      top.appendChild(el("span", task.Enabled ? "badge badge-ok" : "badge badge-muted", task.Enabled ? "Active" : "Paused"));
+      top.appendChild(el("span", task.Enabled ? "badge badge-ok" : "badge badge-muted", t(task.Enabled ? "badge.active" : "badge.paused")));
       card.appendChild(top);
 
-      card.appendChild(el("div", "muted small mono mt-sm", (task.Kind === "reminder" ? "Reminder" : "Agent") + " · next: " + fmtTime(task.NextRunAt)));
+      card.appendChild(el("div", "muted small mono mt-sm", t("sch.next", {
+        kind: t(task.Kind === "reminder" ? "opt.reminder" : "opt.agentTask"),
+        time: fmtTime(task.NextRunAt),
+      })));
       const actions = el("div", "row gap-sm mt-sm");
-      const toggleBtn = el("button", "btn btn-ghost btn-sm", task.Enabled ? "Pause" : "Resume");
+      const toggleBtn = el("button", "btn btn-ghost btn-sm", t(task.Enabled ? "btn.pause" : "btn.resume"));
       toggleBtn.type = "button";
       toggleBtn.addEventListener("click", async () => {
         haptic();
         try {
           await api("POST", botPath("/schedules/" + encodeURIComponent(task.ID) + (task.Enabled ? "/pause" : "/resume")));
-          toast(task.Enabled ? "Paused" : "Resumed");
+          toast(t(task.Enabled ? "toast.paused" : "toast.resumed"));
           refreshSchedules();
           refreshOverview();
         } catch (err) {
@@ -375,7 +852,7 @@ async function refreshSchedules() {
       });
 
       const runsWrap = el("div", "list mt-sm hidden");
-      const runsBtn = el("button", "btn btn-ghost btn-sm", "Runs");
+      const runsBtn = el("button", "btn btn-ghost btn-sm", t("btn.runs"));
       runsBtn.type = "button";
       runsBtn.addEventListener("click", async () => {
         if (!runsWrap.classList.contains("hidden")) {
@@ -387,18 +864,18 @@ async function refreshSchedules() {
           clear(runsWrap);
           const runs = res.runs || [];
           if (runs.length === 0) {
-            runsWrap.appendChild(el("div", "empty", "No runs recorded."));
+            runsWrap.appendChild(el("div", "empty", t("empty.runs")));
           } else {
             for (const run of runs.slice(0, 10)) {
               const r = el("div", "activity-row row gap-sm");
               const info = el("span", "flex-1 mono small", run.Status + " · " + fmtTime(run.ScheduledAt) + (run.Error ? " (" + run.Error + ")" : ""));
               r.appendChild(info);
               if (run.Status === "queued" || run.Status === "running") {
-                const cBtn = el("button", "btn btn-danger-outline btn-sm", "Cancel");
+                const cBtn = el("button", "btn btn-danger-outline btn-sm", t("btn.cancel"));
                 cBtn.type = "button";
                 cBtn.addEventListener("click", async () => {
                   await api("POST", botPath("/schedules/runs/" + encodeURIComponent(run.ID) + "/cancel"));
-                  toast("Cancel requested");
+                  toast(t("toast.cancelRequested"));
                   runsWrap.classList.add("hidden");
                 });
                 r.appendChild(cBtn);
@@ -412,14 +889,14 @@ async function refreshSchedules() {
         }
       });
 
-      const delBtn = el("button", "btn btn-danger-outline btn-sm", "Delete");
+      const delBtn = el("button", "btn btn-danger-outline btn-sm", t("btn.delete"));
       delBtn.type = "button";
       delBtn.addEventListener("click", async () => {
-        if (!confirm("Delete schedule " + task.Name + "?")) return;
+        if (!confirm(t("confirm.deleteSchedule", { name: task.Name }))) return;
         haptic();
         try {
           await api("DELETE", botPath("/schedules/" + encodeURIComponent(task.ID)));
-          toast("Deleted");
+          toast(t("toast.deleted"));
           refreshSchedules();
           refreshOverview();
         } catch (err) {
@@ -454,13 +931,17 @@ async function refreshUsage() {
     clear(box);
     const list = data.selected?.ByProvider || [];
     if (list.length === 0) {
-      box.appendChild(el("div", "empty", "No usage recorded in this period."));
+      box.appendChild(el("div", "empty", t("empty.usage")));
     } else {
       for (const p of list) {
         const row = el("div", "list-item");
         const main = el("div", "list-item-main");
         main.appendChild(el("div", "list-item-title", p.Provider));
-        main.appendChild(el("div", "list-item-sub mono", (p.Turns || 0) + " turns · in=" + (p.InputTokens || 0) + " · out=" + (p.OutputTokens || 0)));
+        main.appendChild(el("div", "list-item-sub mono", t("usage.providerSub", {
+          turns: p.Turns || 0,
+          input: p.InputTokens || 0,
+          output: p.OutputTokens || 0,
+        })));
         row.appendChild(main);
         row.appendChild(el("span", "mono small", "$" + Number(p.Cost || 0).toFixed(4)));
         box.appendChild(row);
@@ -476,7 +957,7 @@ function renderUsageChart(days) {
   clear(wrap);
   const hover = document.getElementById("chart-hover");
   if (!days.length) {
-    wrap.appendChild(el("div", "empty", "No data."));
+    wrap.appendChild(el("div", "empty", t("empty.data")));
     return;
   }
   const ns = "http://www.w3.org/2000/svg";
@@ -498,7 +979,11 @@ function renderUsageChart(days) {
     rect.setAttribute("fill", val > 0 ? "var(--accent)" : "var(--border)");
     rect.style.cursor = "pointer";
     rect.addEventListener("click", () => {
-      hover.textContent = d.date + " · " + val + " turns · $" + Number(d.cost || 0).toFixed(4);
+      hover.textContent = t("usage.chartTip", {
+        date: d.date,
+        turns: val,
+        cost: Number(d.cost || 0).toFixed(4),
+      });
     });
     svg.appendChild(rect);
     if (idx === 0 || idx === days.length - 1 || idx === Math.floor(days.length / 2)) {
@@ -515,6 +1000,16 @@ function renderUsageChart(days) {
   wrap.appendChild(svg);
 }
 
+function sourceLabel(src) {
+  return src === "global" ? t("source.global") : t("source.bot");
+}
+
+function botStateLabel(st) {
+  const key = "badge." + st;
+  const table = I18N[state.lang] || I18N.en;
+  return table[key] || st;
+}
+
 async function refreshConfigPane() {
   if (state.configTab === "memory") {
     const res = await api("GET", botPath("/memory"));
@@ -528,7 +1023,7 @@ async function refreshConfigPane() {
     clear(box);
     const docs = res.skills || [];
     if (docs.length === 0) {
-      box.appendChild(el("div", "empty", "No skills yet."));
+      box.appendChild(el("div", "empty", t("empty.skills")));
     } else {
       for (const doc of docs) {
         const row = el("div", "list-item clickable");
@@ -536,7 +1031,7 @@ async function refreshConfigPane() {
         main.appendChild(el("div", "list-item-title mono", doc.name));
         main.appendChild(el("div", "list-item-sub", doc.description || ""));
         row.appendChild(main);
-        row.appendChild(el("span", "badge badge-muted", doc.source || "bot"));
+        row.appendChild(el("span", "badge badge-muted", sourceLabel(doc.source)));
         row.addEventListener("click", () => openSkillEditor(doc.name));
         box.appendChild(row);
       }
@@ -547,19 +1042,19 @@ async function refreshConfigPane() {
     clear(box);
     const servers = res.servers || [];
     if (servers.length === 0) {
-      box.appendChild(el("div", "empty", "No MCP servers configured."));
+      box.appendChild(el("div", "empty", t("empty.mcp")));
     } else {
       for (const srv of servers) {
         const row = el("div", "list-item");
         const main = el("div", "list-item-main");
         main.appendChild(el("div", "list-item-title mono", srv.name));
         const envKeys = srv.env ? Object.keys(srv.env).join(", ") : "";
-        main.appendChild(el("div", "list-item-sub mono", srv.command + (srv.args?.length ? " " + srv.args.join(" ") : "") + (envKeys ? " · env: " + envKeys : "")));
-        const del = el("button", "btn btn-danger-outline btn-sm", "Delete");
+        main.appendChild(el("div", "list-item-sub mono", srv.command + (srv.args?.length ? " " + srv.args.join(" ") : "") + (envKeys ? t("mcp.envPrefix") + envKeys : "")));
+        const del = el("button", "btn btn-danger-outline btn-sm", t("btn.delete"));
         del.type = "button";
         del.addEventListener("click", async () => {
           await api("DELETE", botPath("/mcp/" + encodeURIComponent(srv.name)));
-          toast("Deleted " + srv.name);
+          toast(t("toast.deletedName", { name: srv.name }));
           refreshConfigPane();
         });
         row.appendChild(main);
@@ -574,7 +1069,7 @@ async function openSkillEditor(name) {
   try {
     const doc = await api("GET", botPath("/skills/" + encodeURIComponent(name)));
     state.editingSkill = name;
-    document.getElementById("skill-editor-title").textContent = name + " (" + (doc.source || "bot") + ")";
+    document.getElementById("skill-editor-title").textContent = name + " (" + sourceLabel(doc.source) + ")";
     document.getElementById("skill-editor").value = doc.content || "";
     document.getElementById("delete-skill-btn").classList.toggle("hidden", doc.source !== "bot");
     document.getElementById("skill-editor-wrap").classList.remove("hidden");
@@ -593,7 +1088,7 @@ async function refreshFiles(dir) {
     clear(box);
     const entries = data.entries || [];
     if (entries.length === 0) {
-      box.appendChild(el("div", "empty", "Directory is empty."));
+      box.appendChild(el("div", "empty", t("empty.dir")));
       return;
     }
     for (const entry of entries) {
@@ -622,8 +1117,8 @@ async function previewFile(path) {
   try {
     const data = await api("GET", botPath("/files/preview?path=" + encodeURIComponent(path)));
     state.previewPath = path;
-    document.getElementById("file-preview-name").textContent = path + (data.truncated ? " (truncated)" : "");
-    document.getElementById("file-preview-body").textContent = data.binary ? "Binary file (" + fmtBytes(data.size || 0) + ")" : (data.content || "");
+    document.getElementById("file-preview-name").textContent = path + (data.truncated ? t("file.truncated") : "");
+    document.getElementById("file-preview-body").textContent = data.binary ? t("file.binary", { size: fmtBytes(data.size || 0) }) : (data.content || "");
     document.getElementById("file-preview-card").classList.remove("hidden");
   } catch (err) {
     toast(err.message, true);
@@ -651,26 +1146,26 @@ async function refreshSystem() {
       main.appendChild(el("div", "list-item-sub mono", b.provider + (b.model ? " · " + b.model : "") + (b.error ? " · " + b.error : "")));
       top.appendChild(main);
       const cls = b.state === "running" ? "badge-ok" : b.state === "failed" ? "badge-fail" : "badge-muted";
-      top.appendChild(el("span", "badge " + cls, b.state));
+      top.appendChild(el("span", "badge " + cls, botStateLabel(b.state)));
       row.appendChild(top);
       const actions = el("div", "row gap-sm mt-sm");
-      const restart = el("button", "btn btn-ghost btn-sm", "Restart");
+      const restart = el("button", "btn btn-ghost btn-sm", t("btn.restart"));
       restart.type = "button";
       restart.addEventListener("click", async () => {
         haptic();
         try {
           await api("POST", "/api/manager/bots/" + encodeURIComponent(b.id) + "/restart");
-          toast("Restarted " + b.id);
+          toast(t("toast.restartedName", { name: b.id }));
           refreshSystem();
         } catch (err) { toast(err.message, true); }
       });
-      const stop = el("button", "btn btn-danger-outline btn-sm", "Stop");
+      const stop = el("button", "btn btn-danger-outline btn-sm", t("btn.stop"));
       stop.type = "button";
       stop.addEventListener("click", async () => {
         haptic();
         try {
           await api("POST", "/api/manager/bots/" + encodeURIComponent(b.id) + "/stop");
-          toast("Stopped " + b.id);
+          toast(t("toast.stoppedName", { name: b.id }));
           refreshSystem();
         } catch (err) { toast(err.message, true); }
       });
@@ -685,7 +1180,7 @@ async function refreshSystem() {
     clear(gBox);
     const gSkills = gRes.skills || [];
     if (gSkills.length === 0) {
-      gBox.appendChild(el("div", "empty", "No global skills."));
+      gBox.appendChild(el("div", "empty", t("empty.globalSkills")));
     } else {
       for (const doc of gSkills) {
         const row = el("div", "list-item clickable");
@@ -733,6 +1228,10 @@ async function runDoctor() {
   }
 }
 
+function activeViewName() {
+  return document.querySelector(".tab-btn.active")?.dataset.view || "overview";
+}
+
 function switchView(name) {
   document.querySelectorAll(".view").forEach((v) => v.classList.add("hidden"));
   document.getElementById("view-" + name).classList.remove("hidden");
@@ -746,6 +1245,19 @@ function switchView(name) {
 }
 
 function bindUI() {
+  document.getElementById("lang-btn").addEventListener("click", () => {
+    haptic();
+    state.lang = state.lang === "zh" ? "en" : "zh";
+    saveLang(state.lang);
+    applyI18n();
+    const view = activeViewName();
+    if (view === "overview") refreshQueue();
+    else if (view === "schedules") refreshSchedules();
+    else if (view === "usage") refreshUsage();
+    else if (view === "config") refreshConfigPane().catch((e) => toast(e.message, true));
+    else if (view === "files") refreshFiles(state.currentDir);
+    else if (view === "system") refreshSystem();
+  });
   document.querySelectorAll(".tab-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       haptic();
@@ -753,8 +1265,7 @@ function bindUI() {
     });
   });
   document.getElementById("refresh-btn").addEventListener("click", () => {
-    const active = document.querySelector(".tab-btn.active")?.dataset.view || "overview";
-    switchView(active);
+    switchView(activeViewName());
   });
   document.getElementById("bot-switcher").addEventListener("change", (ev) => {
     state.botId = ev.target.value;
@@ -771,7 +1282,7 @@ function bindUI() {
     haptic();
     try {
       await api("POST", botPath("/stop"));
-      toast("Stop requested");
+      toast(t("toast.stopRequested"));
       refreshOverview();
     } catch (err) { toast(err.message, true); }
   });
@@ -784,7 +1295,7 @@ function bindUI() {
   });
   document.getElementById("retry-outbox-btn").addEventListener("click", async () => {
     await api("POST", botPath("/outbox/retry"));
-    toast("Retry triggered");
+    toast(t("toast.retryTriggered"));
     refreshQueue();
   });
   document.getElementById("clear-log-btn").addEventListener("click", () => {
@@ -792,41 +1303,22 @@ function bindUI() {
     renderActivity();
   });
   document.getElementById("clear-history-btn").addEventListener("click", async () => {
-    if (!confirm("Clear conversation history and provider session?")) return;
+    if (!confirm(t("confirm.clearHistory"))) return;
     try {
       const res = await api("POST", botPath("/clear"), { reset: false });
-      toast(res.message || "Cleared");
+      toast(res.message || t("toast.cleared"));
     } catch (err) { toast(err.message, true); }
   });
   document.getElementById("reset-memory-btn").addEventListener("click", async () => {
-    if (!confirm("Reset conversation history and MEMORY.md to default?")) return;
+    if (!confirm(t("confirm.resetMemory"))) return;
     try {
       const res = await api("POST", botPath("/clear"), { reset: true });
-      toast(res.message || "Reset");
+      toast(res.message || t("toast.reset"));
     } catch (err) { toast(err.message, true); }
   });
 
   // Schedule form
-  const picker = document.getElementById("weekday-picker");
-  for (const day of WEEKDAYS) {
-    const p = el("button", "pill" + (state.selectedWeekdays.has(day) ? " active" : ""), day);
-    p.type = "button";
-    p.addEventListener("click", () => {
-      if (state.selectedWeekdays.has(day)) state.selectedWeekdays.delete(day);
-      else state.selectedWeekdays.add(day);
-      p.classList.toggle("active", state.selectedWeekdays.has(day));
-    });
-    picker.appendChild(p);
-  }
-  const syncSchFields = () => {
-    const t = document.getElementById("sch-type").value;
-    document.getElementById("sch-weekly-days").classList.toggle("hidden", t !== "weekly");
-    document.getElementById("sch-time-field").classList.toggle("hidden", t !== "daily" && t !== "weekly");
-    document.getElementById("sch-once-field").classList.toggle("hidden", t !== "once");
-    document.getElementById("sch-interval-field").classList.toggle("hidden", t !== "interval");
-    const kind = document.getElementById("sch-kind").value;
-    document.getElementById("sch-payload-label").textContent = kind === "reminder" ? "Reminder Text" : "Agent Prompt";
-  };
+  renderWeekdayPicker();
   document.getElementById("sch-type").addEventListener("change", syncSchFields);
   document.getElementById("sch-kind").addEventListener("change", syncSchFields);
   document.getElementById("toggle-sch-form-btn").addEventListener("click", () => {
@@ -838,15 +1330,15 @@ function bindUI() {
   });
   document.getElementById("sch-form").addEventListener("submit", async (ev) => {
     ev.preventDefault();
-    const t = document.getElementById("sch-type").value;
+    const tp = document.getElementById("sch-type").value;
     let scheduleKind = "calendar";
     let scheduleSpec = "";
-    if (t === "daily") {
+    if (tp === "daily") {
       scheduleSpec = "daily " + document.getElementById("sch-time").value.trim();
-    } else if (t === "weekly") {
+    } else if (tp === "weekly") {
       const days = WEEKDAYS.filter((d) => state.selectedWeekdays.has(d)).join(",");
       scheduleSpec = "weekly " + days + " " + document.getElementById("sch-time").value.trim();
-    } else if (t === "once") {
+    } else if (tp === "once") {
       scheduleKind = "once";
       scheduleSpec = document.getElementById("sch-at").value.trim();
     } else {
@@ -865,7 +1357,8 @@ function bindUI() {
       });
       document.getElementById("sch-form").reset();
       document.getElementById("sch-form").classList.add("hidden");
-      toast("Schedule created");
+      syncSchFields();
+      toast(t("toast.schCreated"));
       refreshSchedules();
       refreshOverview();
     } catch (err) { toast(err.message, true); }
@@ -895,21 +1388,21 @@ function bindUI() {
   document.getElementById("save-memory-btn").addEventListener("click", async () => {
     try {
       await api("PUT", botPath("/memory"), { content: document.getElementById("memory-editor").value });
-      toast("MEMORY.md saved");
+      toast(t("toast.memorySaved"));
     } catch (err) { toast(err.message, true); }
   });
   document.getElementById("save-soul-btn").addEventListener("click", async () => {
     try {
       await api("PUT", botPath("/soul"), { soul: document.getElementById("soul-editor").value });
-      toast("Soul saved and reloaded");
+      toast(t("toast.soulSaved"));
     } catch (err) { toast(err.message, true); }
   });
   document.getElementById("new-skill-btn").addEventListener("click", () => {
     const name = document.getElementById("skill-name-input").value.trim();
-    if (!name) { toast("Enter a skill name first", true); return; }
+    if (!name) { toast(t("toast.enterSkillName"), true); return; }
     state.editingSkill = name;
-    document.getElementById("skill-editor-title").textContent = name + " (new private)";
-    document.getElementById("skill-editor").value = "---\nname: " + name + "\ndescription: Describe when to use this skill\n---\n\n# " + name + "\n\nInstructions here.\n";
+    document.getElementById("skill-editor-title").textContent = t("skill.newPrivate", { name });
+    document.getElementById("skill-editor").value = "---\nname: " + name + "\ndescription: " + t("skill.defaultDesc") + "\n---\n\n# " + name + "\n\n" + t("skill.defaultBody") + "\n";
     document.getElementById("delete-skill-btn").classList.add("hidden");
     document.getElementById("skill-editor-wrap").classList.remove("hidden");
   });
@@ -917,16 +1410,16 @@ function bindUI() {
     if (!state.editingSkill) return;
     try {
       await api("PUT", botPath("/skills/" + encodeURIComponent(state.editingSkill)), { content: document.getElementById("skill-editor").value });
-      toast("Skill saved");
+      toast(t("toast.skillSaved"));
       document.getElementById("skill-editor-wrap").classList.add("hidden");
       refreshConfigPane();
     } catch (err) { toast(err.message, true); }
   });
   document.getElementById("delete-skill-btn").addEventListener("click", async () => {
-    if (!state.editingSkill || !confirm("Delete private skill " + state.editingSkill + "?")) return;
+    if (!state.editingSkill || !confirm(t("confirm.deleteSkill", { name: state.editingSkill }))) return;
     try {
       await api("DELETE", botPath("/skills/" + encodeURIComponent(state.editingSkill)));
-      toast("Skill deleted");
+      toast(t("toast.skillDeleted"));
       document.getElementById("skill-editor-wrap").classList.add("hidden");
       refreshConfigPane();
     } catch (err) { toast(err.message, true); }
@@ -952,7 +1445,7 @@ function bindUI() {
     try {
       await api("POST", botPath("/mcp"), { name, command, args, env });
       document.getElementById("mcp-form").reset();
-      toast("MCP server added");
+      toast(t("toast.mcpAdded"));
       refreshConfigPane();
     } catch (err) { toast(err.message, true); }
   });
@@ -970,7 +1463,7 @@ function bindUI() {
     if (!state.previewPath) return;
     try {
       await api("POST", botPath("/files/send"), { path: state.previewPath });
-      toast("Sent to Telegram chat");
+      toast(t("toast.sentToChat"));
     } catch (err) { toast(err.message, true); }
   });
 
@@ -978,7 +1471,7 @@ function bindUI() {
   document.getElementById("sys-reload-btn").addEventListener("click", async () => {
     try {
       await api("POST", "/api/manager/reload");
-      toast("Reloaded");
+      toast(t("toast.reloaded"));
       refreshSystem();
     } catch (err) { toast(err.message, true); }
   });
@@ -986,26 +1479,26 @@ function bindUI() {
   document.getElementById("new-global-skill-btn").addEventListener("click", () => {
     state.editingGlobalSkill = "";
     document.getElementById("global-skill-name").value = "";
-    document.getElementById("global-skill-editor").value = "---\nname: my-skill\ndescription: Describe this shared skill\n---\n\n# My Skill\n\nInstructions here.\n";
+    document.getElementById("global-skill-editor").value = "---\nname: my-skill\ndescription: " + t("skill.globalDesc") + "\n---\n\n# My Skill\n\n" + t("skill.defaultBody") + "\n";
     document.getElementById("delete-global-skill-btn").classList.add("hidden");
     document.getElementById("global-skill-editor-wrap").classList.remove("hidden");
   });
   document.getElementById("save-global-skill-btn").addEventListener("click", async () => {
     const name = document.getElementById("global-skill-name").value.trim();
-    if (!name) { toast("Name is required", true); return; }
+    if (!name) { toast(t("toast.nameRequired"), true); return; }
     try {
       await api("PUT", "/api/manager/skills/global/" + encodeURIComponent(name), { content: document.getElementById("global-skill-editor").value });
-      toast("Global skill saved");
+      toast(t("toast.globalSkillSaved"));
       document.getElementById("global-skill-editor-wrap").classList.add("hidden");
       refreshSystem();
     } catch (err) { toast(err.message, true); }
   });
   document.getElementById("delete-global-skill-btn").addEventListener("click", async () => {
     const name = state.editingGlobalSkill || document.getElementById("global-skill-name").value.trim();
-    if (!name || !confirm("Delete global skill " + name + "?")) return;
+    if (!name || !confirm(t("confirm.deleteGlobalSkill", { name }))) return;
     try {
       await api("DELETE", "/api/manager/skills/global/" + encodeURIComponent(name));
-      toast("Global skill deleted");
+      toast(t("toast.globalSkillDeleted"));
       document.getElementById("global-skill-editor-wrap").classList.add("hidden");
       refreshSystem();
     } catch (err) { toast(err.message, true); }
@@ -1020,11 +1513,13 @@ async function init() {
     tg.ready();
     tg.expand();
   }
+  state.lang = detectLang();
+  applyI18n();
   const params = new URLSearchParams(window.location.search);
   const botId = params.get("bot") || "";
   const initData = tg?.initData || "";
   if (!botId || !initData) {
-    showGate("Open this dashboard from your Telegram Bot using /panel or the Dashboard button.");
+    showGate(t("gate.openFromTg"));
     return;
   }
   try {
@@ -1035,8 +1530,15 @@ async function init() {
     });
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
-      showGate(data.error || "Authentication failed.");
+      showGate(data.error || t("gate.authFailed"));
       return;
+    }
+    if (!getSavedLang()) {
+      const nextLang = detectLang(data.user?.language_code);
+      if (nextLang !== state.lang) {
+        state.lang = nextLang;
+        applyI18n();
+      }
     }
     state.token = data.token;
     state.botId = data.botId;
@@ -1055,7 +1557,7 @@ async function init() {
     await refreshQueue();
     connectSSE();
   } catch (err) {
-    showGate("Connection failed: " + err.message);
+    showGate(t("gate.connFailed", { msg: err.message }));
   }
 }
 

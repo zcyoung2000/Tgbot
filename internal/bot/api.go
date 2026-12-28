@@ -221,6 +221,7 @@ func (r *Runtime) SwitchProviderAndAccount(ctx context.Context, target, accountI
 	if err != nil {
 		return "", err
 	}
+	r.clearLegacyReplyKeyboardOnce(ctx, r.config.OwnerID)
 	msg := "Provider switched to " + r.providerDisplayNameForAccount(canonical, accountID) + "."
 	r.publishEvent(LiveEvent{Type: "queue_update", Message: msg})
 	return msg, nil
@@ -253,6 +254,7 @@ func (r *Runtime) SetModelOverride(ctx context.Context, providerName, accountID,
 		err = r.store.SetState(ctx, key, model)
 	}
 	if err == nil {
+		r.clearLegacyReplyKeyboardOnce(ctx, r.config.OwnerID)
 		r.publishEvent(LiveEvent{Type: "queue_update", Message: "Model updated"})
 	}
 	return err

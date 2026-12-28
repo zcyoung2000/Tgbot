@@ -19,12 +19,13 @@ import (
 )
 
 type menuTestRuntime struct {
-	runtime *Runtime
-	sent    *[]string
-	markups *[]string
-	answers *[]string
-	deleted *[]string
-	close   func()
+	runtime              *Runtime
+	sent                 *[]string
+	markups              *[]string
+	disableNotifications *[]string
+	answers              *[]string
+	deleted              *[]string
+	close                func()
 }
 
 func newMenuTestRuntime(t *testing.T) *menuTestRuntime {
@@ -36,6 +37,7 @@ func newMenuTestRuntime(t *testing.T) *menuTestRuntime {
 	}
 	var sent []string
 	var markups []string
+	var disableNotifications []string
 	var answers []string
 	var deleted []string
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
@@ -48,6 +50,7 @@ func newMenuTestRuntime(t *testing.T) *menuTestRuntime {
 			}
 			sent = append(sent, readRichText(t, request))
 			markups = append(markups, request.FormValue("reply_markup"))
+			disableNotifications = append(disableNotifications, request.FormValue("disable_notification"))
 			writeRichResponse(w, len(sent), 42)
 		case "answerCallbackQuery":
 			_ = request.ParseMultipartForm(1 << 20)
@@ -76,7 +79,7 @@ func newMenuTestRuntime(t *testing.T) *menuTestRuntime {
 	}
 	closeFn := func() { api.Close(); _ = persistence.Close() }
 	t.Cleanup(closeFn)
-	return &menuTestRuntime{runtime: runtime, sent: &sent, markups: &markups, answers: &answers, deleted: &deleted, close: closeFn}
+	return &menuTestRuntime{runtime: runtime, sent: &sent, markups: &markups, disableNotifications: &disableNotifications, answers: &answers, deleted: &deleted, close: closeFn}
 }
 
 func TestMainInlineKeyboardLayout(t *testing.T) {
@@ -412,5 +415,60 @@ func TestLegacyReplyKeyboardButtonsRemoveKeyboardAndNeverTriggerAgent(t *testing
 	})
 	if len(*menuFixture.markups) != 3 || !strings.Contains((*menuFixture.markups)[2], `"inline_keyboard"`) || strings.Contains((*menuFixture.markups)[2], `"remove_keyboard"`) {
 		t.Fatalf("second /menu should not send remove_keyboard again: markups=%#v", *menuFixture.markups)
+	}
+}
+
+func TestLegacyReplyKeyboardSilentCleanupOnModelOverrideAndFirstReply(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. SetModelOverride triggers silent remove_keyboard + deleteMessage once.
+	modelFixture := newMenuTestRuntime(t)
+	if err := modelFixture.runtime.SetModelOverride(ctx, "codex", "", "model-a"); err != nil {
+		t.Fatal(err)
+	}
+	if len(*modelFixture.markups) != 1 || !strings.Contains((*modelFixture.markups)[0], `"remove_keyboard":true`) {
+		t.Fatalf("SetModelOverride markups = %#v", *modelFixture.markups)
+	}
+	if len(*modelFixture.disableNotifications) != 1 || (*modelFixture.disableNotifications)[0] != "true" {
+		t.Fatalf("expected silent disable_notification=true, got %#v", *modelFixture.disableNotifications)
+	}
+	if len(*modelFixture.deleted) != 1 {
+		t.Fatalf("expected helper message deleted once, got %#v", *modelFixture.deleted)
+	}
+	if err := modelFixture.runtime.SetModelOverride(ctx, "codex", "", "model-b"); err != nil {
+		t.Fatal(err)
+	}
+	if len(*modelFixture.markups) != 1 {
+		t.Fatalf("second SetModelOverride should send zero Telegram messages, got %#v", *modelFixture.markups)
+	}
+
+	// 2. deliverRichReply attaches remove_keyboard on first reply without extra messages or deletes.
+	replyFixture := newMenuTestRuntime(t)
+	job1, inserted, err := replyFixture.runtime.store.Enqueue(ctx, 100, 42, 100, "hi")
+	if err != nil || !inserted {
+		t.Fatalf("enqueue job1: %v, inserted=%v", err, inserted)
+	}
+	if err := replyFixture.runtime.deliverRichReply(ctx, job1, "first reply", false); err != nil {
+		t.Fatal(err)
+	}
+	if len(*replyFixture.markups) != 1 || !strings.Contains((*replyFixture.markups)[0], `"remove_keyboard":true`) {
+		t.Fatalf("first deliverRichReply markups = %#v", *replyFixture.markups)
+	}
+	if len(*replyFixture.deleted) != 0 {
+		t.Fatalf("deliverRichReply should not delete any message, got %#v", *replyFixture.deleted)
+	}
+	if !replyFixture.runtime.isLegacyReplyKeyboardCleared(ctx) {
+		t.Fatal("expected legacy_reply_keyboard_cleared flag after first reply")
+	}
+
+	job2, inserted, err := replyFixture.runtime.store.Enqueue(ctx, 101, 42, 101, "hi2")
+	if err != nil || !inserted {
+		t.Fatalf("enqueue job2: %v, inserted=%v", err, inserted)
+	}
+	if err := replyFixture.runtime.deliverRichReply(ctx, job2, "second reply", false); err != nil {
+		t.Fatal(err)
+	}
+	if len(*replyFixture.markups) != 2 || (*replyFixture.markups)[1] != "" {
+		t.Fatalf("second deliverRichReply should not include reply_markup, got %#v", *replyFixture.markups)
 	}
 }

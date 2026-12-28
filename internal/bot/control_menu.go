@@ -330,8 +330,30 @@ func (r *Runtime) handleCallbackQuery(ctx context.Context, cb *models.CallbackQu
 	}
 }
 
+func (r *Runtime) isLegacyReplyKeyboardCleared(ctx context.Context) bool {
+	if r.store == nil {
+		return true
+	}
+	var cleared bool
+	found, err := r.store.GetState(ctx, legacyReplyKeyboardClearedKey, &cleared)
+	return err == nil && found && cleared
+}
+
 func (r *Runtime) removeLegacyReplyKeyboard(ctx context.Context, chatID int64) {
-	msg, err := r.sendRichMessage(ctx, chatID, plainRichMessage("Updated menu controls."), models.ReplyKeyboardRemove{RemoveKeyboard: true})
+	if r.telegram == nil || chatID == 0 {
+		return
+	}
+	var msg *models.Message
+	err := r.telegramRequest(ctx, chatID, func(requestCtx context.Context) error {
+		var sendErr error
+		msg, sendErr = r.telegram.SendRichMessage(requestCtx, &tg.SendRichMessageParams{
+			ChatID:              chatID,
+			RichMessage:         plainRichMessage("Updated menu controls."),
+			DisableNotification: true,
+			ReplyMarkup:         models.ReplyKeyboardRemove{RemoveKeyboard: true},
+		})
+		return sendErr
+	})
 	if err != nil {
 		return
 	}
@@ -341,13 +363,13 @@ func (r *Runtime) removeLegacyReplyKeyboard(ctx context.Context, chatID int64) {
 			return delErr
 		})
 	}
-	_ = r.store.SetState(ctx, legacyReplyKeyboardClearedKey, true)
+	if r.store != nil {
+		_ = r.store.SetState(ctx, legacyReplyKeyboardClearedKey, true)
+	}
 }
 
 func (r *Runtime) clearLegacyReplyKeyboardOnce(ctx context.Context, chatID int64) {
-	var cleared bool
-	found, err := r.store.GetState(ctx, legacyReplyKeyboardClearedKey, &cleared)
-	if err == nil && found && cleared {
+	if r.isLegacyReplyKeyboardCleared(ctx) {
 		return
 	}
 	r.removeLegacyReplyKeyboard(ctx, chatID)

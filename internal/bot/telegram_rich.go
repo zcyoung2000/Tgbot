@@ -118,16 +118,25 @@ func (r *Runtime) deliverRichReply(ctx context.Context, job store.Job, answer st
 	if progress < 0 || progress > len(parts) {
 		return fmt.Errorf("delivery rich progress %d outside reply range 0..%d", progress, len(parts))
 	}
+	clearLegacy := !r.isLegacyReplyKeyboardCleared(ctx)
 	for index := progress; index < len(parts); index++ {
 		message := models.InputRichMessage{Markdown: parts[index]}
 		if plain {
 			message = plainRichMessage(parts[index])
 		}
+		var markup models.ReplyMarkup
+		if clearLegacy && index == progress {
+			markup = models.ReplyKeyboardRemove{RemoveKeyboard: true}
+		}
 		requestCtx, cancel := context.WithTimeout(ctx, telegramDeliveryTimeout)
-		_, err := r.sendRichMessage(requestCtx, job.ChatID, message, nil, documents...)
+		_, err := r.sendRichMessage(requestCtx, job.ChatID, message, markup, documents...)
 		cancel()
 		if err != nil {
 			return fmt.Errorf("send rich reply part %d: %w", index+1, err)
+		}
+		if clearLegacy && index == progress && r.store != nil {
+			_ = r.store.SetState(ctx, legacyReplyKeyboardClearedKey, true)
+			clearLegacy = false
 		}
 		if err := r.store.MarkRichReplyDelivered(ctx, job.ID, index+1, len(trailingDocuments) == 0); err != nil {
 			return fmt.Errorf("persist rich reply part %d: %w", index+1, err)
