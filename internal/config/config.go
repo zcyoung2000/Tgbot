@@ -4,18 +4,74 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"tgbot/internal/credentials"
 	"tgbot/internal/provider"
 )
 
 type Config struct {
-	DataDir string      `json:"dataDir"`
-	Bots    []BotConfig `json:"bots"`
+	DataDir string       `json:"dataDir"`
+	WebApp  WebAppConfig `json:"webApp,omitzero"`
+	Bots    []BotConfig  `json:"bots"`
+}
+
+type WebAppConfig struct {
+	Enabled    *bool  `json:"enabled,omitempty"`
+	Listen     string `json:"listen,omitempty"`
+	PublicURL  string `json:"publicUrl,omitempty"`
+	MenuButton bool   `json:"menuButton,omitempty"`
+}
+
+func (w WebAppConfig) ServerEnabled() bool {
+	if listen := strings.TrimSpace(w.Listen); strings.EqualFold(listen, "off") || strings.EqualFold(listen, "none") {
+		return false
+	}
+	if w.Enabled != nil && !*w.Enabled {
+		return false
+	}
+	return true
+}
+
+func (w WebAppConfig) HasPublicURL() bool {
+	return w.ServerEnabled() && strings.TrimSpace(w.PublicURL) != ""
+}
+
+func (w WebAppConfig) ListenAddr() string {
+	if addr := strings.TrimSpace(w.Listen); addr != "" {
+		return addr
+	}
+	return "127.0.0.1:8765"
+}
+
+func (w WebAppConfig) Validate() error {
+	if !w.ServerEnabled() {
+		return nil
+	}
+	if _, _, err := net.SplitHostPort(w.ListenAddr()); err != nil {
+		return fmt.Errorf("webApp.listen must be host:port: %w", err)
+	}
+	if raw := strings.TrimRight(strings.TrimSpace(w.PublicURL), "/"); raw != "" {
+		parsed, err := url.Parse(raw)
+		if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.RawQuery != "" || parsed.Fragment != "" {
+			return errors.New("webApp.publicUrl must be an https:// URL with a host and no query or fragment")
+		}
+	}
+	return nil
+}
+
+func (w WebAppConfig) BotURL(botID string) string {
+	if !w.HasPublicURL() {
+		return ""
+	}
+	base := strings.TrimRight(strings.TrimSpace(w.PublicURL), "/")
+	return base + "/?bot=" + url.QueryEscape(botID)
 }
 
 type BotConfig struct {
@@ -29,6 +85,8 @@ type BotConfig struct {
 	Provider     string `json:"provider"`
 	Model        string `json:"model"`
 	Workspace    string `json:"workspace"`
+	TurnTimeout  string `json:"turnTimeout,omitempty"`
+	Timezone     string `json:"timezone,omitempty"`
 }
 
 var botIDPattern = regexp.MustCompile("^[a-zA-Z0-9_-]{1,64}$")
@@ -80,6 +138,35 @@ func Load(path string) (Config, error) {
 	}
 	if cfg.DataDir == "" {
 		cfg.DataDir = "./data"
+	}
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv("TGBOT_WEBAPP_ENABLED"))); v != "" {
+		switch v {
+		case "0", "false", "no", "off":
+			enabled := false
+			cfg.WebApp.Enabled = &enabled
+		case "1", "true", "yes", "on":
+			enabled := true
+			cfg.WebApp.Enabled = &enabled
+		default:
+			return Config{}, fmt.Errorf("TGBOT_WEBAPP_ENABLED must be a boolean (got %q)", v)
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("TGBOT_WEBAPP_LISTEN")); v != "" {
+		cfg.WebApp.Listen = v
+	}
+	if v := strings.TrimSpace(os.Getenv("TGBOT_WEBAPP_PUBLIC_URL")); v != "" {
+		cfg.WebApp.PublicURL = v
+	}
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv("TGBOT_WEBAPP_MENU_BUTTON"))); v != "" {
+		switch v {
+		case "1", "true":
+			cfg.WebApp.MenuButton = true
+		case "0", "false":
+			cfg.WebApp.MenuButton = false
+		}
+	}
+	if err := cfg.WebApp.Validate(); err != nil {
+		return Config{}, err
 	}
 	if profile := os.Getenv("TGBOT_PROFILE_DIR"); profile != "" {
 		absProfile, profileErr := filepath.Abs(profile)
@@ -278,6 +365,17 @@ func (b BotConfig) ValidateProject() error {
 	}
 	if b.Workspace == "" {
 		return fmt.Errorf("workspace is required")
+	}
+	if strings.TrimSpace(b.TurnTimeout) != "" {
+		duration, err := time.ParseDuration(strings.TrimSpace(b.TurnTimeout))
+		if err != nil || duration <= 0 {
+			return fmt.Errorf("turnTimeout must be a positive duration (for example 30m)")
+		}
+	}
+	if strings.TrimSpace(b.Timezone) != "" {
+		if _, err := time.LoadLocation(strings.TrimSpace(b.Timezone)); err != nil {
+			return fmt.Errorf("invalid timezone %q: %w", b.Timezone, err)
+		}
 	}
 	if profile := os.Getenv("TGBOT_PROFILE_DIR"); profile != "" && filepath.Base(profile) == "test" {
 		return checkTestWorkspace(profile, b.Workspace)

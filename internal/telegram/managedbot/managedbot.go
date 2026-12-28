@@ -90,14 +90,6 @@ type CreateError struct {
 
 func (e *CreateError) Error() string { return e.Message }
 
-func CreateRetryAfter(err error) time.Duration {
-	var createErr *CreateError
-	if !errors.As(err, &createErr) {
-		return 0
-	}
-	return createErr.RetryAfter
-}
-
 func createFloodWait(delay time.Duration) *CreateError {
 	return &CreateError{
 		Message:    fmt.Sprintf("Telegram 限制了 Bot 创建频率，请等待 %s 后再试", formatWait(int64(delay/time.Second))),
@@ -220,10 +212,6 @@ func Configure(ctx context.Context, bots []*tg.User, owner int64, token string) 
 }
 
 // A username match is never evidence of creation, even for the same manager.
-func (m Manager) Create(ctx context.Context, api API, bots []*tg.User, owner int64, name, username string) (*tg.User, error) {
-	return m.CreateWithReservation(ctx, api, bots, owner, name, username, nil)
-}
-
 // CreateWithReservation calls reserve after all preflight checks, immediately
 // before the one RPC that can create a Bot.
 func (m Manager) CreateWithReservation(ctx context.Context, api API, bots []*tg.User, owner int64, name, username string, reserve func() error) (*tg.User, error) {

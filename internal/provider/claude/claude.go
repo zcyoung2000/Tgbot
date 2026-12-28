@@ -112,7 +112,7 @@ func (p *StreamCLI) Turn(ctx context.Context, in provider.TurnInput, onEvent pro
 	result, err := p.run(ctx, in, session, onEvent)
 	if errors.Is(err, errMissingSession) {
 		if in.RequireResume {
-			return provider.TurnResult{}, fmt.Errorf("resume Claude session after restart: %w", err)
+			return provider.TurnResult{}, fmt.Errorf("resume %s session after restart: %w", p.DisplayName, err)
 		}
 		return p.run(ctx, in, "", onEvent)
 	}
@@ -181,12 +181,12 @@ func (p *StreamCLI) run(ctx context.Context, in provider.TurnInput, session stri
 	}()
 	initial, err := json.Marshal(map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": []map[string]string{{"type": "text", "text": prompt}}}})
 	if err != nil {
-		_ = cmd.Process.Kill()
+		_ = provider.KillCommand(cmd)
 		_ = cmd.Wait()
 		return provider.TurnResult{}, err
 	}
 	if _, err := stdin.Write(append(initial, '\n')); err != nil {
-		_ = cmd.Process.Kill()
+		_ = provider.KillCommand(cmd)
 		_ = cmd.Wait()
 		return provider.TurnResult{}, fmt.Errorf("send %s prompt: %w", p.DisplayName, err)
 	}
@@ -206,6 +206,7 @@ func (p *StreamCLI) run(ctx context.Context, in provider.TurnInput, session stri
 	var streamedText bool
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 32*1024), 8*1024*1024)
+scanLoop:
 	for scanner.Scan() {
 		var event frame
 		if err := json.Unmarshal(scanner.Bytes(), &event); err != nil {
@@ -353,7 +354,7 @@ func (p *StreamCLI) run(ctx context.Context, in provider.TurnInput, session stri
 				_ = stdin.Close()
 				active.mu.Unlock()
 				if event.Subtype == "success" {
-					break
+					break scanLoop
 				}
 			}
 		}
@@ -362,6 +363,9 @@ func (p *StreamCLI) run(ctx context.Context, in provider.TurnInput, session stri
 		_ = provider.KillCommand(cmd)
 		_ = cmd.Wait()
 		return provider.TurnResult{}, err
+	}
+	if final != nil && final.Subtype == "success" {
+		_, _ = io.Copy(io.Discard, stdout)
 	}
 	waitErr := cmd.Wait()
 	if ctx.Err() != nil {
@@ -481,33 +485,15 @@ type frame struct {
 }
 
 type claudeContentBlock struct {
-	Type      string
-	Text      string
-	Thinking  string
-	Name      string
-	ID        string
-	ToolUseID string
-	Input     json.RawMessage
-	Content   json.RawMessage
-	IsError   bool
-}
-
-func (block *claudeContentBlock) UnmarshalJSON(data []byte) error {
-	var values map[string]json.RawMessage
-	if err := json.Unmarshal(data, &values); err != nil {
-		return err
-	}
-	for key, target := range map[string]any{
-		"type": &block.Type, "text": &block.Text, "thinking": &block.Thinking, "name": &block.Name, "id": &block.ID,
-		"tool_use_id": &block.ToolUseID, "input": &block.Input, "content": &block.Content, "is_error": &block.IsError,
-	} {
-		if raw := values[key]; len(raw) > 0 {
-			if err := json.Unmarshal(raw, target); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+	Type      string          `json:"type"`
+	Text      string          `json:"text"`
+	Thinking  string          `json:"thinking"`
+	Name      string          `json:"name"`
+	ID        string          `json:"id"`
+	ToolUseID string          `json:"tool_use_id"`
+	Input     json.RawMessage `json:"input"`
+	Content   json.RawMessage `json:"content"`
+	IsError   bool            `json:"is_error"`
 }
 
 func claudeToolResultText(content json.RawMessage) string {

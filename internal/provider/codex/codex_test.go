@@ -60,7 +60,7 @@ func TestSteerUsesExpectedTurnIdAndTextInput(t *testing.T) {
 	defer inputReader.Close()
 	defer outputWriter.Close()
 	server := &appServer{stdin: inputWriter, pending: make(map[uint64]chan rpcReply), notifications: make(chan map[string]json.RawMessage, 1)}
-	go server.read(outputReader)
+	go server.read(context.Background(), outputReader)
 	instance := New()
 	instance.activeTurn = &activeAppTurn{server: server, threadID: "thread-1", turnID: "turn-2"}
 	request := make(chan map[string]any, 1)

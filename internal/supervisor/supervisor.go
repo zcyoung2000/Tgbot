@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -20,7 +21,9 @@ import (
 
 	"tgbot/internal/bot"
 	"tgbot/internal/config"
+	"tgbot/internal/credentials"
 	"tgbot/internal/store"
+	"tgbot/internal/webapp"
 )
 
 type Status struct{ ID, Name, State, Error string }
@@ -49,6 +52,8 @@ type runtimeFactory func(config.BotConfig, string, string) (botRuntime, error)
 type Manager struct {
 	ctx                             context.Context
 	configPath, dataDir, socketPath string
+	webAppCfg                       config.WebAppConfig
+	webAppAddr                      string
 	newRuntime                      runtimeFactory
 	mu                              sync.Mutex
 	operationMu                     sync.Mutex
@@ -69,9 +74,25 @@ func New(ctx context.Context, configPath string, cfg config.Config) (*Manager, e
 	if err != nil {
 		return nil, err
 	}
-	return &Manager{ctx: ctx, configPath: configPath, dataDir: dataDir, socketPath: socketPath, newRuntime: func(cfg config.BotConfig, dataDir, configPath string) (botRuntime, error) {
-		return bot.NewRuntime(cfg, dataDir, configPath)
-	}, bots: make(map[string]*managedBot)}, nil
+	m := &Manager{
+		ctx:        ctx,
+		configPath: configPath,
+		dataDir:    dataDir,
+		socketPath: socketPath,
+		webAppCfg:  cfg.WebApp,
+		bots:       make(map[string]*managedBot),
+	}
+	m.newRuntime = func(bcfg config.BotConfig, dataDir, configPath string) (botRuntime, error) {
+		m.mu.Lock()
+		wa := m.webAppCfg
+		m.mu.Unlock()
+		var opts []bot.RuntimeOption
+		if wa.HasPublicURL() {
+			opts = append(opts, bot.WithWebApp(wa.BotURL(bcfg.ID), wa.MenuButton))
+		}
+		return bot.NewRuntime(bcfg, dataDir, configPath, opts...)
+	}
+	return m, nil
 }
 
 func controlSocketPath(dataDir string) (string, error) {
@@ -108,7 +129,60 @@ func (m *Manager) Run(ctx context.Context, cfg config.Config) error {
 	for _, item := range cfg.Bots {
 		m.start(item)
 	}
-	go func() { <-ctx.Done(); _ = listener.Close() }()
+	var httpServer *http.Server
+	var httpDone chan struct{}
+	if cfg.WebApp.ServerEnabled() {
+		addr := cfg.WebApp.ListenAddr()
+		host, _, _ := net.SplitHostPort(addr)
+		ip := net.ParseIP(host)
+		if host != "localhost" && (ip == nil || !ip.IsLoopback()) {
+			slog.Warn("WebApp dashboard listening on non-loopback address; prefer 127.0.0.1 behind an HTTPS proxy", "addr", addr)
+		}
+		webListener, err := net.Listen("tcp", addr)
+		if err != nil {
+			return fmt.Errorf("listen webapp %s: %w", addr, err)
+		}
+		boundAddr := webListener.Addr().String()
+		m.mu.Lock()
+		m.webAppAddr = boundAddr
+		m.mu.Unlock()
+		httpServer = &http.Server{
+			Handler:           webapp.NewServer(m).Handler(),
+			ReadHeaderTimeout: 10 * time.Second,
+			ReadTimeout:       30 * time.Second,
+			IdleTimeout:       120 * time.Second,
+			// WriteTimeout intentionally 0 so SSE streams stay open.
+		}
+		httpDone = make(chan struct{})
+		logArgs := []any{"listen", boundAddr}
+		if pub := strings.TrimSpace(cfg.WebApp.PublicURL); pub != "" {
+			logArgs = append(logArgs, "publicUrl", pub)
+		}
+		slog.Info("WebApp dashboard started", logArgs...)
+		go func() {
+			defer close(httpDone)
+			defer func() {
+				m.mu.Lock()
+				m.webAppAddr = ""
+				m.mu.Unlock()
+			}()
+			if serveErr := httpServer.Serve(webListener); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+				slog.Error("WebApp server error", "error", serveErr)
+			}
+		}()
+	}
+	go func() {
+		<-ctx.Done()
+		_ = listener.Close()
+		if httpServer != nil {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = httpServer.Shutdown(shutdownCtx)
+			cancel()
+		}
+	}()
+	if httpDone != nil {
+		defer func() { <-httpDone }()
+	}
 	for {
 		connection, err := listener.Accept()
 		if err != nil {
@@ -185,8 +259,23 @@ func (m *Manager) handle(input request) response {
 			return response{Message: err.Error()}
 		}
 		return response{OK: true, Message: "configuration reloaded", Bots: m.statuses()}
+	case "wake-schedule":
+		m.mu.Lock()
+		entry := m.bots[input.BotID]
+		var rt botRuntime
+		if entry != nil && entry.state == "running" {
+			rt = entry.runtime
+		}
+		m.mu.Unlock()
+		if rt == nil {
+			return response{Message: fmt.Sprintf("bot %q is not running", input.BotID)}
+		}
+		if waker, ok := rt.(interface{ WakeScheduler() }); ok {
+			waker.WakeScheduler()
+		}
+		return response{OK: true, Message: "scheduler awakened"}
 	default:
-		return response{Message: "commands: list, status, stop, restart, reload"}
+		return response{Message: "commands: list, status, stop, restart, reload, wake-schedule"}
 	}
 }
 
@@ -315,6 +404,17 @@ func (m *Manager) reload() error {
 		updated[item.ID] = item
 	}
 	m.mu.Lock()
+	prevWebApp := m.webAppCfg
+	webAppBotChanged := cfg.WebApp.HasPublicURL() != prevWebApp.HasPublicURL() ||
+		strings.TrimSpace(cfg.WebApp.PublicURL) != strings.TrimSpace(prevWebApp.PublicURL) ||
+		cfg.WebApp.MenuButton != prevWebApp.MenuButton
+	if cfg.WebApp.ServerEnabled() != prevWebApp.ServerEnabled() || cfg.WebApp.ListenAddr() != prevWebApp.ListenAddr() {
+		slog.Warn("changing webApp.enabled or webApp.listen requires a full service restart")
+	}
+	if webAppBotChanged {
+		m.webAppCfg.PublicURL = cfg.WebApp.PublicURL
+		m.webAppCfg.MenuButton = cfg.WebApp.MenuButton
+	}
 	old := make(map[string]*managedBot, len(m.bots))
 	for id, item := range m.bots {
 		old[id] = item
@@ -330,7 +430,7 @@ func (m *Manager) reload() error {
 			m.mu.Unlock()
 			continue
 		}
-		if item == prior.config && (prior.state == "running" || prior.state == "stopped") {
+		if !webAppBotChanged && item == prior.config && (prior.state == "running" || prior.state == "stopped") {
 			delete(updated, id)
 			continue
 		}
@@ -399,6 +499,110 @@ func (m *Manager) stopAll() {
 		_ = m.stop(id)
 	}
 	m.wg.Wait()
+}
+
+func (m *Manager) DataDir() string    { return m.dataDir }
+func (m *Manager) ConfigPath() string { return m.configPath }
+func (m *Manager) WebAppAddr() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.webAppAddr
+}
+
+func (m *Manager) BotAuthInfo(botID string) (token string, ownerID int64, isManager bool, exists bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	entry, ok := m.bots[botID]
+	if !ok {
+		return "", 0, false, false
+	}
+	return entry.config.Token(), entry.config.OwnerID, entry.config.Manager, true
+}
+
+func (m *Manager) BotHandle(botID string) (webapp.BotHandle, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	entry := m.bots[botID]
+	if entry == nil || entry.state != "running" || entry.runtime == nil {
+		return nil, false
+	}
+	handle, ok := entry.runtime.(webapp.BotHandle)
+	return handle, ok
+}
+
+func (m *Manager) ListBots() []webapp.BotSummary {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]webapp.BotSummary, 0, len(m.bots))
+	for _, entry := range m.bots {
+		out = append(out, webapp.BotSummary{
+			ID:        entry.config.ID,
+			Name:      entry.config.Name,
+			State:     entry.state,
+			Error:     entry.errText,
+			Provider:  entry.config.Provider,
+			Model:     entry.config.Model,
+			Workspace: entry.config.Workspace,
+			Manager:   entry.config.Manager,
+			OwnerID:   entry.config.OwnerID,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+func (m *Manager) StopBot(botID string) error {
+	m.operationMu.Lock()
+	defer m.operationMu.Unlock()
+	return m.stop(botID)
+}
+
+func (m *Manager) RestartBot(botID string) error {
+	m.operationMu.Lock()
+	defer m.operationMu.Unlock()
+	return m.restart(botID)
+}
+
+func (m *Manager) Reload() error {
+	m.operationMu.Lock()
+	defer m.operationMu.Unlock()
+	return m.reload()
+}
+
+func (m *Manager) UpdateBotSoul(botID, soul string) error {
+	m.operationMu.Lock()
+	defer m.operationMu.Unlock()
+	vault, err := credentials.Open(m.dataDir)
+	if err != nil {
+		return err
+	}
+	lock, err := vault.Lock()
+	if err != nil {
+		return err
+	}
+	projects, err := config.Projects(vault)
+	if err != nil {
+		_ = lock.Close()
+		return err
+	}
+	found := false
+	for i := range projects {
+		if projects[i].Profile.ID == botID {
+			projects[i].Profile.Soul = soul
+			found = true
+			break
+		}
+	}
+	if !found {
+		_ = lock.Close()
+		return fmt.Errorf("unknown bot %q", botID)
+	}
+	if err := config.SaveProjects(vault, projects); err != nil {
+		_ = lock.Close()
+		return err
+	}
+	_ = lock.Close()
+	return m.reload()
 }
 
 func Control(dataDir, command, botID string) (response, error) {

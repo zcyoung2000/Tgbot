@@ -7,9 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"golang.org/x/sys/unix"
+	"io"
 	"os"
 	"path/filepath"
+
+	"tgbot/internal/filelock"
 )
 
 type Vault struct {
@@ -96,16 +98,20 @@ func writeFile(path string, data []byte, exclusive bool) error {
 	return os.Rename(f.Name(), path)
 }
 
-func (v *Vault) Lock() (*os.File, error) {
-	f, err := os.OpenFile(filepath.Join(v.dir, "management.lock"), os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		return nil, err
-	}
-	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		f.Close()
+func (v *Vault) Lock() (io.Closer, error) {
+	handle, err := filelock.TryLock(filepath.Join(v.dir, "management.lock"))
+	if errors.Is(err, filelock.ErrBusy) {
 		return nil, errors.New("another Tgbot account command is active")
 	}
-	return f, nil
+	return handle, err
+}
+
+func (v *Vault) RLock() (io.Closer, error) {
+	handle, err := filelock.TryRLock(filepath.Join(v.dir, "management.lock"))
+	if errors.Is(err, filelock.ErrBusy) {
+		return nil, errors.New("another Tgbot account command is active")
+	}
+	return handle, err
 }
 
 func (v *Vault) Save(name string, value any) error {

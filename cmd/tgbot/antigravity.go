@@ -17,7 +17,7 @@ import (
 
 func antigravityCommand(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: tgbot agy list | add <name> | login <name-or-id>")
+		return errors.New("usage: tgbot agy list | add <name> | login <name-or-id> | remove <name-or-id>")
 	}
 	flags := flag.NewFlagSet("agy", flag.ContinueOnError)
 	configPath := flags.String("config", "config/bots.json", "Tgbot configuration path")
@@ -25,11 +25,11 @@ func antigravityCommand(args []string) error {
 		return err
 	}
 	if flags.NArg() == 0 {
-		return errors.New("usage: tgbot agy [--config PATH] list | add <name> | login <name-or-id>")
+		return errors.New("usage: tgbot agy [--config PATH] list | add <name> | login <name-or-id> | remove <name-or-id>")
 	}
 	action := flags.Arg(0)
-	if action != "list" && action != "add" && action != "login" {
-		return errors.New("usage: tgbot agy list | add <name> | login <name-or-id>")
+	if action != "list" && action != "add" && action != "login" && action != "remove" {
+		return errors.New("usage: tgbot agy list | add <name> | login <name-or-id> | remove <name-or-id>")
 	}
 	if action == "list" && flags.NArg() != 1 {
 		return errors.New("usage: tgbot agy [--config PATH] list")
@@ -85,8 +85,15 @@ func antigravityCommand(args []string) error {
 			return err
 		}
 		return antigravityLogin(dataDir, account.ID)
+	case "remove":
+		removed, err := antigravity.RemoveAccount(dataDir, nameOrID)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Removed Antigravity account %q (%s). Any Bot using it will fall back to CLI default.\n", removed.Name, removed.ID)
+		return nil
 	default:
-		return errors.New("usage: tgbot agy list | add <name> | login <name-or-id>")
+		return errors.New("usage: tgbot agy list | add <name> | login <name-or-id> | remove <name-or-id>")
 	}
 }
 

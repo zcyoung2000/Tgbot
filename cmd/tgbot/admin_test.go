@@ -22,6 +22,14 @@ import (
 
 type adminSession struct{ id int64 }
 
+func createRetryAfter(err error) time.Duration {
+	var createErr *managedbot.CreateError
+	if !errors.As(err, &createErr) {
+		return 0
+	}
+	return createErr.RetryAfter
+}
+
 func (s adminSession) ID() int64     { return s.id }
 func (adminSession) API() *tg.Client { return nil }
 func (adminSession) Close() error    { return nil }
@@ -104,7 +112,7 @@ func TestManagedBotCreationReservationPersistsAndEnforcesWindow(t *testing.T) {
 	}
 	// The first slot opens at 16:00, four hours after the first request.
 	_, err = reserveManagedBotCreation(vault, persisted, now.Add(40*time.Minute))
-	if err == nil || !strings.Contains(err.Error(), "16:00:00Z") || managedbot.CreateRetryAfter(err) != 200*time.Minute {
+	if err == nil || !strings.Contains(err.Error(), "16:00:00Z") || createRetryAfter(err) != 200*time.Minute {
 		t.Fatalf("sixth creation at 12:40 should wait until 16:00, got %v", err)
 	}
 	manager, err = reserveManagedBotCreation(vault, persisted, now.Add(4*time.Hour))
@@ -114,7 +122,7 @@ func TestManagedBotCreationReservationPersistsAndEnforcesWindow(t *testing.T) {
 	if len(manager.CreateAttempts) != 5 || !manager.CreateAttempts[0].Equal(now.Add(10*time.Minute)) {
 		t.Fatalf("unexpected sliding window: %v", manager.CreateAttempts)
 	}
-	if err := manager.CheckCreateLimit(now.Add(4 * time.Hour)); managedbot.CreateRetryAfter(err) != 10*time.Minute {
+	if err := manager.CheckCreateLimit(now.Add(4 * time.Hour)); createRetryAfter(err) != 10*time.Minute {
 		t.Fatalf("next slot should open at 16:10, got %v", err)
 	}
 }
@@ -175,7 +183,7 @@ func TestRegisterPersistsCreationOutcomesAndHonorsCooldown(t *testing.T) {
 		if len(saved.CreateAttempts) != test.wantSlots || !saved.CreateAttempts[0].Equal(prior) {
 			t.Fatalf("reservations after %v = %v", err, saved.CreateAttempts)
 		}
-		if delay := managedbot.CreateRetryAfter(err); delay > 0 {
+		if delay := createRetryAfter(err); delay > 0 {
 			if saved.CreateNotBefore.Before(started.Add(delay+time.Second)) || saved.CreateNotBefore.After(time.Now().Add(delay+time.Second)) {
 				t.Fatalf("incorrect Telegram deadline %s", saved.CreateNotBefore)
 			}

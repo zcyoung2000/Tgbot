@@ -25,7 +25,7 @@ func TestMainDispatchesInstalledToolAndAdminEntryPoints(t *testing.T) {
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(root, "cache"))
 	configPath := filepath.Join(root, "bots.json")
 	dataDir := filepath.Join(root, "data")
-	data, err := json.Marshal(config.Config{DataDir: dataDir})
+	data, err := json.Marshal(config.Config{DataDir: dataDir, WebApp: config.WebAppConfig{Listen: "127.0.0.1:0"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,7 +76,7 @@ func TestMainDispatchesInstalledToolAndAdminEntryPoints(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	skillSocket, stopSkill, err := skill.Start(ctx, skillStore)
+	skillSocket, stopSkill, err := skill.StartLibrary(ctx, skill.NewLibrary(nil, skillStore))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +84,7 @@ func TestMainDispatchesInstalledToolAndAdminEntryPoints(t *testing.T) {
 	t.Setenv("TGBOT_SKILL_SOCKET", skillSocket)
 	call("tgbot-skill", "list")
 
-	managerSocket, stopManager, err := managerbot.Start(ctx, configPath, dataDir, "manager")
+	managerSocket, stopManager, err := managerbot.Start(ctx, configPath, "manager")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,14 +113,15 @@ func runControlMain(t *testing.T, dataDir string, bots []config.BotConfig) {
 	dataDir = filepath.Join(shortRoot, filepath.Base(dataDir))
 	root := shortRoot
 	configPath := filepath.Join(root, "bots.json")
-	data, err := json.Marshal(config.Config{DataDir: dataDir})
+	cfg := config.Config{DataDir: dataDir, WebApp: config.WebAppConfig{Listen: "127.0.0.1:0"}}
+	data, err := json.Marshal(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(configPath, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cfg := config.Config{DataDir: dataDir, Bots: bots}
+	cfg.Bots = bots
 	ctx, cancel := context.WithCancel(context.Background())
 	manager, err := supervisor.New(ctx, configPath, cfg)
 	if err != nil {
@@ -163,7 +164,7 @@ func TestMainStartsEmptySupervisorUntilTerminationSignal(t *testing.T) {
 	t.Cleanup(func() { _ = os.RemoveAll(root) })
 	configPath := filepath.Join(root, "bots.json")
 	dataDir := filepath.Join(root, "data")
-	data, err := json.Marshal(config.Config{DataDir: dataDir})
+	data, err := json.Marshal(config.Config{DataDir: dataDir, WebApp: config.WebAppConfig{Listen: "127.0.0.1:0"}})
 	if err != nil {
 		t.Fatal(err)
 	}

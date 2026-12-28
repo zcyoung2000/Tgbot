@@ -10,10 +10,6 @@ import (
 
 var nativeSkillDirectories = []string{".agents/skills", ".claude/skills", ".codebuddy/skills"}
 
-func (s *Store) SyncWorkspaceLinks(workspace string) error {
-	return NewLibrary(nil, s).SyncWorkspaceLinks(workspace)
-}
-
 // SyncWorkspaceLinks publishes the merged library into each supported
 // Provider-native project Skill directory. Bot Skills override Global Skills.
 func (l *Library) SyncWorkspaceLinks(workspace string) error {

@@ -89,7 +89,7 @@ Status markers use [x] for implemented and locally verified, [~] for partial or 
 - Group chat, Telegram Forum Topics, and Bot-to-Bot communication.
 - Human approval UI or per-tool approval policies.
 - Multiple owners or separate conversations per Telegram user.
-- Web dashboard, task board, schedules, and remote administration.
+- Multi-user task board and external public administration.
 
 ## Phase 6 — In-product Telegram account and Bot lifecycle
 
@@ -103,3 +103,15 @@ Status markers use [x] for implemented and locally verified, [~] for partial or 
 - [x] Add CLI CRUD operations for creating, listing, viewing, updating local runtime settings and Telegram profile info, and refreshing project Bot tokens.
 - [x] Remove a project registration and stop its runtime while preserving workspace data. Support permanent Telegram deletion through a username-confirmed BotFather flow, then verify the account bot list before clearing local registration.
 - [~] Account login and Manager Bot setup passed live Telegram checks. Real Managed Bot creation remains unverified until explicitly requested with a Bot name and username.
+
+## Phase 7 — Reliability, inline controls, voice STT, schedules, and CLI upgrades
+
+- [x] Migrate file locking to a shared `internal/filelock` wrapper over `github.com/gofrs/flock` (including Skill store write locking and short-lived read locks for `tgbot mcp-server` and read-only CLI commands).
+- [x] Replace `gopkg.in/yaml.v2` with `go.yaml.in/yaml/v3`, hand-rolled Markdown code-range scanning with `github.com/yuin/goldmark`, hand-rolled rate limiting with `golang.org/x/time/rate`, and CLI parsing with `github.com/spf13/cobra`.
+- [x] Fix Codex `app-server` EOF hang, tool event emission, empty resume model, and process-group cleanup; fix Claude/CodeBuddy `scanLoop` break, stdout drain, and resume error name; fix Pi `Steer` timeout and stdout drain; fix Antigravity `StdoutPipe` shutdown ordering and cross-provider cursor clearing on switch; fix BotFather pagination stale-page race; fix `finalWaiting` leak on non-429 delivery failures; prevent failed/cancelled turns from polluting conversation history.
+- [x] Upgrade Bot controls to stateless Telegram Inline Keyboards + CallbackQuery with an inline Stop button on progress messages.
+- [x] Add `/queue` (view/cancel queued jobs), `/usage` (token & cost summaries), enhanced `/status`, configurable per-turn timeout (`--turn-timeout`), and Bot default timezone (`--timezone`).
+- [x] Add pluggable Voice/Audio transcription (`internal/transcribe`: `openai`, `whisper-cli`, `mlx_whisper`).
+- [x] Implement persistent scheduled reminders and agent turns (`PRAGMA user_version = 2`, `scheduled_tasks`, `scheduled_runs`, DST-aware calendar rules, misfire `run_once`/`skip`, `/schedule` commands, `tgbot-manager schedule`, and `wake-schedule` control command).
+- [x] Separate binary self-update into `tgbot self-update`, add `tgbot agy remove`, local `tgbot mcp list|add|delete`, and `tgbot doctor`.
+- [x] Add embedded Telegram Mini App dashboard enabled by default on `127.0.0.1:8765` (`internal/webapp`, `internal/doctor`, `store.DailyUsage`, `bot.LiveEvent` SSE, `/panel` and `MenuButtonWebApp`, zero-emoji mobile-first UI).

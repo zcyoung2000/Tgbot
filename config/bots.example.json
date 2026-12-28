@@ -1,4 +1,7 @@
 {
   "dataDir": "/var/lib/tgbot/data",
+  "webApp": {
+    "listen": "127.0.0.1:8765"
+  },
   "bots": []
 }

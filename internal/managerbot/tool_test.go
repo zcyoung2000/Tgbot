@@ -46,7 +46,7 @@ func TestManagerToolMaintainsPrivateMCPAndSkillLibraries(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	socket, stop, err := Start(ctx, configPath, root, "manager")
+	socket, stop, err := Start(ctx, configPath, "manager")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,11 +221,12 @@ func TestManagerToolArgumentEdgesAndInactiveExecution(t *testing.T) {
 			t.Errorf("accepted invalid manager arguments %#v", args)
 		}
 	}
-	if _, err := parseMCP([]string{"--name", "server", "--command", "cmd", "--arg", "a", "--arg=b", "--env", "A=one", "--env", "B=two"}); err != nil {
+	if _, err := parseArguments([]string{"mcp", "add", "child", "--name", "server", "--command", "cmd", "--arg", "a", "--arg=b", "--env", "A=one", "--env", "B=two"}, strings.NewReader("")); err != nil {
 		t.Fatal(err)
 	}
-	if values := repeatedValues([]string{"--arg", "one", "--arg=two", "--other", "ignored"}, "arg"); len(values) != 2 || values[0] != "one" || values[1] != "two" {
-		t.Fatalf("repeated values = %#v", values)
+	req, err := parseArguments([]string{"mcp", "add", "child", "--name", "server", "--command", "cmd", "--arg", "one", "--arg=-v"}, strings.NewReader(""))
+	if err != nil || req.Server == nil || len(req.Server.Args) != 2 || req.Server.Args[0] != "one" || req.Server.Args[1] != "-v" {
+		t.Fatalf("parsed repeated --arg = %#v, err = %v", req, err)
 	}
 	t.Setenv(socketEnvironment, "")
 	if err := Execute([]string{"list"}, strings.NewReader(""), &strings.Builder{}); err == nil {
@@ -265,7 +266,7 @@ func TestManagerCreateDeleteAndAdminSubprocessUseExpectedArguments(t *testing.T)
 		t.Fatal(err)
 	}
 	t.Setenv("TGBOT_ADMIN_ARGS_LOG", logPath)
-	service := &server{ctx: context.Background(), configPath: configPath, dataRoot: root, managerID: "manager", selfPath: fake}
+	service := &server{ctx: context.Background(), configPath: configPath, managerID: "manager", selfPath: fake}
 	created := service.create(CreateInput{ID: "new", Name: "New Bot", Username: "@new_bot", Provider: "pi", Model: "model-x", Workspace: "/workspace/new"})
 	if created.Error != "" || created.Message != "admin-output" {
 		t.Fatalf("create response = %#v", created)
@@ -300,5 +301,75 @@ func TestManagerCreateDeleteAndAdminSubprocessUseExpectedArguments(t *testing.T)
 	}
 	if result := (&server{ctx: context.Background(), selfPath: filepath.Join(root, "missing")}).runAdmin("list"); result.Error == "" {
 		t.Fatal("runAdmin accepted failed subprocess")
+	}
+}
+
+func TestManagerToolManagesChildBotSchedules(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "user-config"))
+	t.Setenv("HOME", filepath.Join(root, "home"))
+	configPath := filepath.Join(root, "bots.json")
+	data, err := json.Marshal(config.Config{DataDir: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(configPath, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	vault, err := credentials.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := vault.Save("account-owner", int64(7)); err != nil {
+		t.Fatal(err)
+	}
+	projects := []config.Project{
+		{Profile: config.BotConfig{ID: "manager", Name: "Manager", TelegramID: 100, OwnerID: 7, Provider: "codex", Workspace: filepath.Join(root, "manager-workspace"), Manager: true}, Username: "manager_bot", ManagerID: 999},
+		{Profile: config.BotConfig{ID: "child", Name: "Child", TelegramID: 101, OwnerID: 7, Provider: "pi", Workspace: filepath.Join(root, "child-workspace")}, Username: "child_bot", ManagerID: 999},
+	}
+	if err := config.SaveProjects(vault, projects); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	socket, stop, err := Start(ctx, configPath, "manager")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	t.Setenv(socketEnvironment, socket)
+
+	var out strings.Builder
+	if err := Execute([]string{"schedule", "create", "child", "--kind", "reminder", "--name", "Standup", "--daily", "09:00", "--timezone", "UTC", "--text", "Sync"}, strings.NewReader(""), &out); err != nil {
+		t.Fatalf("schedule create: %v", err)
+	}
+	out.Reset()
+	if err := Execute([]string{"schedule", "list", "child"}, strings.NewReader(""), &out); err != nil {
+		t.Fatalf("schedule list: %v", err)
+	}
+	var tasks []struct {
+		ID      string
+		Name    string
+		Enabled bool
+	}
+	if err := json.Unmarshal([]byte(out.String()), &tasks); err != nil || len(tasks) != 1 || tasks[0].Name != "Standup" || !tasks[0].Enabled {
+		t.Fatalf("listed tasks = %q, err = %v", out.String(), err)
+	}
+	id := tasks[0].ID
+	if err := Execute([]string{"schedule", "pause", "child", id}, strings.NewReader(""), &out); err != nil {
+		t.Fatalf("schedule pause: %v", err)
+	}
+	if err := Execute([]string{"schedule", "resume", "child", id}, strings.NewReader(""), &out); err != nil {
+		t.Fatalf("schedule resume: %v", err)
+	}
+	out.Reset()
+	if err := Execute([]string{"schedule", "runs", "child", id}, strings.NewReader(""), &out); err != nil {
+		t.Fatalf("schedule runs: %v", err)
+	}
+	if err := Execute([]string{"schedule", "delete", "child", id}, strings.NewReader(""), &out); err != nil {
+		t.Fatalf("schedule delete: %v", err)
+	}
+	if err := Execute([]string{"schedule", "list", "manager"}, strings.NewReader(""), &out); err == nil {
+		t.Fatal("Manager managed its own schedules")
 	}
 }

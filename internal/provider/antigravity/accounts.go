@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,7 +14,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"golang.org/x/sys/unix"
+	"tgbot/internal/filelock"
 )
 
 const defaultAccountID = ""
@@ -186,23 +187,43 @@ func accountsPath(dataDir string) string {
 	return filepath.Join(dataDir, "providers", "antigravity", "accounts.json")
 }
 
-func lockAccounts(dataDir string) (*os.File, error) {
-	directory := filepath.Dir(accountsPath(dataDir))
-	if err := os.MkdirAll(directory, 0o700); err != nil {
-		return nil, fmt.Errorf("create Antigravity account directory: %w", err)
+func RemoveAccount(dataDir, nameOrID string) (Account, error) {
+	trimmed := strings.TrimSpace(nameOrID)
+	if trimmed == "" {
+		return Account{}, errors.New("account name or ID is required")
 	}
-	if err := os.Chmod(directory, 0o700); err != nil {
-		return nil, fmt.Errorf("secure Antigravity account directory: %w", err)
+	if strings.EqualFold(trimmed, "CLI default") || strings.EqualFold(trimmed, "default") {
+		return Account{}, errors.New("CLI default cannot be removed")
 	}
-	lock, err := os.OpenFile(filepath.Join(directory, "accounts.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	lock, err := lockAccounts(dataDir)
 	if err != nil {
-		return nil, fmt.Errorf("open Antigravity account lock: %w", err)
+		return Account{}, err
 	}
-	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX); err != nil {
-		_ = lock.Close()
-		return nil, fmt.Errorf("lock Antigravity account registry: %w", err)
+	defer lock.Close()
+	accounts, err := readAccounts(dataDir)
+	if err != nil {
+		return Account{}, err
 	}
-	return lock, nil
+	index := slices.IndexFunc(accounts, func(account Account) bool {
+		return strings.EqualFold(account.Name, trimmed) || account.ID == trimmed
+	})
+	if index < 0 {
+		return Account{}, fmt.Errorf("unknown Antigravity account %q", nameOrID)
+	}
+	removed := accounts[index]
+	accounts = append(accounts[:index], accounts[index+1:]...)
+	if err := writeAccounts(dataDir, accounts); err != nil {
+		return Account{}, err
+	}
+	if err := os.RemoveAll(accountDirectory(dataDir, removed.ID)); err != nil {
+		return removed, fmt.Errorf("remove Antigravity profile directory: %w", err)
+	}
+	return removed, nil
+}
+
+func lockAccounts(dataDir string) (io.Closer, error) {
+	directory := filepath.Dir(accountsPath(dataDir))
+	return filelock.Lock(filepath.Join(directory, "accounts.lock"))
 }
 
 func accountDirectory(dataDir, accountID string) string {

@@ -16,7 +16,7 @@ import (
 func TestConfigureTelegramMenuRegistersCommandsButton(t *testing.T) {
 	var calls []string
 	var commands []models.BotCommand
-	var menuButton map[string]string
+	var menuButton map[string]any
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		defer request.Body.Close()
 		if err := request.ParseMultipartForm(1 << 20); err != nil {
@@ -49,7 +49,7 @@ func TestConfigureTelegramMenuRegistersCommandsButton(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := configureTelegramMenu(context.Background(), telegram, 0); err != nil {
+	if err := configureTelegramMenu(context.Background(), telegram, 0, "", false); err != nil {
 		t.Fatal(err)
 	}
 	if !reflect.DeepEqual(calls, []string{"commands", "menu"}) {
@@ -58,7 +58,13 @@ func TestConfigureTelegramMenuRegistersCommandsButton(t *testing.T) {
 	if len(commands) == 0 || commands[0].Command != "menu" {
 		t.Fatalf("commands = %+v", commands)
 	}
-	if models.MenuButtonType(menuButton["type"]) != models.MenuButtonTypeCommands {
+	if models.MenuButtonType(menuButton["type"].(string)) != models.MenuButtonTypeCommands {
 		t.Fatalf("menu button = %v", menuButton)
+	}
+	if err := configureTelegramMenu(context.Background(), telegram, 0, "https://tg.example.com/?bot=dev", true); err != nil {
+		t.Fatal(err)
+	}
+	if models.MenuButtonType(menuButton["type"].(string)) != models.MenuButtonTypeWebApp {
+		t.Fatalf("expected web_app menu button, got %v", menuButton)
 	}
 }

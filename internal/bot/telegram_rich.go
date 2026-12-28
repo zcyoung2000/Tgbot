@@ -20,8 +20,12 @@ func (r *Runtime) sendRichMessage(ctx context.Context, chatID int64, message mod
 	return r.sendRichMessageWithPriority(ctx, chatID, false, message, markup, documents...)
 }
 
-func (r *Runtime) sendProgressMessage(ctx context.Context, chatID int64, message models.InputRichMessage) (*models.Message, error) {
-	return r.sendRichMessageWithPriority(ctx, chatID, true, message, nil)
+func (r *Runtime) sendProgressMessage(ctx context.Context, chatID int64, message models.InputRichMessage, markup ...models.ReplyMarkup) (*models.Message, error) {
+	var replyMarkup models.ReplyMarkup
+	if len(markup) > 0 {
+		replyMarkup = markup[0]
+	}
+	return r.sendRichMessageWithPriority(ctx, chatID, true, message, replyMarkup)
 }
 
 func (r *Runtime) sendRichMessageWithPriority(ctx context.Context, chatID int64, progress bool, message models.InputRichMessage, markup models.ReplyMarkup, documents ...linkedWorkspaceFile) (*models.Message, error) {
@@ -115,16 +119,12 @@ func (r *Runtime) deliverRichReply(ctx context.Context, job store.Job, answer st
 		return fmt.Errorf("delivery rich progress %d outside reply range 0..%d", progress, len(parts))
 	}
 	for index := progress; index < len(parts); index++ {
-		var markup models.ReplyMarkup
-		if index == len(parts)-1 && !hasGeneratedFiles && len(trailingDocuments) == 0 {
-			markup = r.mainKeyboard(ctx)
-		}
 		message := models.InputRichMessage{Markdown: parts[index]}
 		if plain {
 			message = plainRichMessage(parts[index])
 		}
 		requestCtx, cancel := context.WithTimeout(ctx, telegramDeliveryTimeout)
-		_, err := r.sendRichMessage(requestCtx, job.ChatID, message, markup, documents...)
+		_, err := r.sendRichMessage(requestCtx, job.ChatID, message, nil, documents...)
 		cancel()
 		if err != nil {
 			return fmt.Errorf("send rich reply part %d: %w", index+1, err)
@@ -136,11 +136,12 @@ func (r *Runtime) deliverRichReply(ctx context.Context, job store.Job, answer st
 	if len(trailingDocuments) > 0 {
 		requestCtx, cancel := context.WithTimeout(ctx, telegramDeliveryTimeout)
 		defer cancel()
-		if _, err := r.sendRichMessage(requestCtx, job.ChatID, models.InputRichMessage{}, r.mainKeyboard(ctx), trailingDocuments...); err != nil {
+		if _, err := r.sendRichMessage(requestCtx, job.ChatID, models.InputRichMessage{}, nil, trailingDocuments...); err != nil {
 			return fmt.Errorf("send referenced files: %w", err)
 		}
 		return r.store.MarkRichReplyDelivered(ctx, job.ID, len(parts), true)
 	}
+	_ = hasGeneratedFiles
 	return nil
 }
 

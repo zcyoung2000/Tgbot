@@ -28,10 +28,6 @@ type response struct {
 	Error     string     `json:"error,omitempty"`
 }
 
-func Start(ctx context.Context, store *Store) (string, func(), error) {
-	return StartLibrary(ctx, NewLibrary(nil, store))
-}
-
 func StartLibrary(ctx context.Context, library *Library) (string, func(), error) {
 	return toolserver.Start(ctx, "tgbot-skill-", "skill.sock", func(serveCtx context.Context, connection net.Conn) {
 		serve(serveCtx, connection, library)
@@ -42,7 +38,7 @@ func serve(ctx context.Context, connection net.Conn, library *Library) {
 	defer connection.Close()
 	_ = connection.SetDeadline(time.Now().Add(30 * time.Second))
 	var input request
-	decoder := json.NewDecoder(io.LimitReader(connection, MaxDocumentBytes+4096))
+	decoder := json.NewDecoder(io.LimitReader(connection, MaxDocumentBytes*2+8192))
 	if err := decoder.Decode(&input); err != nil {
 		writeResponse(connection, response{Error: "invalid skill request"})
 		return

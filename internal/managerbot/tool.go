@@ -3,6 +3,8 @@ package managerbot
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,10 +16,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/spf13/cobra"
 	"tgbot/internal/config"
 	"tgbot/internal/credentials"
 	"tgbot/internal/mcpserver"
+	"tgbot/internal/schedule"
 	"tgbot/internal/skill"
+	"tgbot/internal/store"
 	"tgbot/internal/toolserver"
 )
 
@@ -28,13 +33,25 @@ type CreateInput struct {
 	ID, Name, Username, Provider, Model, Workspace string
 }
 
+type ScheduleCreateInput struct {
+	Kind          string `json:"kind"`
+	Name          string `json:"name"`
+	Payload       string `json:"payload"`
+	ScheduleKind  string `json:"scheduleKind"`
+	ScheduleSpec  string `json:"scheduleSpec"`
+	Timezone      string `json:"timezone,omitempty"`
+	MisfirePolicy string `json:"misfirePolicy,omitempty"`
+}
+
 type request struct {
-	Action  string            `json:"action"`
-	BotID   string            `json:"botId,omitempty"`
-	Create  *CreateInput      `json:"create,omitempty"`
-	Server  *mcpserver.Server `json:"server,omitempty"`
-	Name    string            `json:"name,omitempty"`
-	Content string            `json:"content,omitempty"`
+	Action         string               `json:"action"`
+	BotID          string               `json:"botId,omitempty"`
+	Create         *CreateInput         `json:"create,omitempty"`
+	Server         *mcpserver.Server    `json:"server,omitempty"`
+	ScheduleCreate *ScheduleCreateInput `json:"scheduleCreate,omitempty"`
+	ScheduleID     string               `json:"scheduleId,omitempty"`
+	Name           string               `json:"name,omitempty"`
+	Content        string               `json:"content,omitempty"`
 }
 
 type summary struct {
@@ -50,12 +67,11 @@ type response struct {
 type server struct {
 	ctx        context.Context
 	configPath string
-	dataRoot   string
 	managerID  string
 	selfPath   string
 }
 
-func Start(ctx context.Context, configPath, dataRoot, managerID string) (string, func(), error) {
+func Start(ctx context.Context, configPath, managerID string) (string, func(), error) {
 	if configPath == "" {
 		return "", nil, errors.New("manager Bot requires the active Tgbot config path")
 	}
@@ -63,7 +79,7 @@ func Start(ctx context.Context, configPath, dataRoot, managerID string) (string,
 	if err != nil {
 		return "", nil, err
 	}
-	service := &server{ctx: ctx, configPath: configPath, dataRoot: dataRoot, managerID: managerID, selfPath: selfPath}
+	service := &server{ctx: ctx, configPath: configPath, managerID: managerID, selfPath: selfPath}
 	return toolserver.Start(ctx, "tgbot-manager-", "manager.sock", func(_ context.Context, connection net.Conn) {
 		service.handle(connection)
 	})
@@ -148,7 +164,8 @@ func (s *server) dispatch(input request) response {
 			}
 			return response{Message: "Global Skill removed"}
 		}
-	case "mcp-list", "mcp-add", "mcp-delete", "skill-list", "skill-add", "skill-update", "skill-delete":
+	case "mcp-list", "mcp-add", "mcp-delete", "skill-list", "skill-add", "skill-update", "skill-delete",
+		"schedule-list", "schedule-create", "schedule-pause", "schedule-resume", "schedule-delete", "schedule-runs":
 		target, ok := findBot(cfg.Bots, input.BotID)
 		if !ok {
 			return response{Error: fmt.Sprintf("unknown Bot %q", input.BotID)}
@@ -156,10 +173,13 @@ func (s *server) dispatch(input request) response {
 		if target.ID == s.managerID {
 			return response{Error: "Manager operations can target only other Bots"}
 		}
-		store := mcpserver.NewStore(target.DataPath(cfg.DataDir))
+		if strings.HasPrefix(input.Action, "schedule-") {
+			return s.dispatchSchedule(cfg, target, input)
+		}
+		mcpStore := mcpserver.NewStore(target.DataPath(cfg.DataDir))
 		switch input.Action {
 		case "mcp-list":
-			servers, err := store.List()
+			servers, err := mcpStore.List()
 			if err != nil {
 				return response{Error: err.Error()}
 			}
@@ -177,17 +197,15 @@ func (s *server) dispatch(input request) response {
 			if input.Server == nil {
 				return response{Error: "MCP server definition is required"}
 			}
-			if err := store.Add(*input.Server); err != nil {
+			if err := mcpStore.Add(*input.Server); err != nil {
 				return response{Error: err.Error()}
 			}
 			return response{Message: "MCP server added to Bot " + input.BotID}
-		default:
-			if input.Action == "mcp-delete" {
-				if err := store.Delete(input.Name); err != nil {
-					return response{Error: err.Error()}
-				}
-				return response{Message: "MCP server removed from Bot " + input.BotID}
+		case "mcp-delete":
+			if err := mcpStore.Delete(input.Name); err != nil {
+				return response{Error: err.Error()}
 			}
+			return response{Message: "MCP server removed from Bot " + input.BotID}
 		}
 		skillStore, err := skill.NewStore(filepath.Join(target.DataPath(cfg.DataDir), "skills"))
 		if err != nil {
@@ -228,6 +246,122 @@ func (s *server) dispatch(input request) response {
 	}
 }
 
+func (s *server) dispatchSchedule(cfg config.Config, target config.BotConfig, input request) response {
+	botStore, err := store.Open(target.DataPath(cfg.DataDir))
+	if err != nil {
+		return response{Error: err.Error()}
+	}
+	defer botStore.Close()
+	ctx := s.ctx
+	wake := func() {
+		wakeSupervisorSchedule(cfg.DataDir, target.ID)
+	}
+	switch input.Action {
+	case "schedule-list":
+		tasks, err := botStore.ListScheduledTasks(ctx)
+		if err != nil {
+			return response{Error: err.Error()}
+		}
+		data, err := json.Marshal(tasks)
+		if err != nil {
+			return response{Error: err.Error()}
+		}
+		return response{Message: string(data)}
+	case "schedule-create":
+		if input.ScheduleCreate == nil {
+			return response{Error: "schedule definition is required"}
+		}
+		sc := input.ScheduleCreate
+		tz := strings.TrimSpace(sc.Timezone)
+		if tz == "" {
+			tz = strings.TrimSpace(target.Timezone)
+		}
+		tz, _, err := schedule.ParseTimezone(tz)
+		if err != nil {
+			return response{Error: err.Error()}
+		}
+		misfire := strings.TrimSpace(sc.MisfirePolicy)
+		if misfire == "" {
+			misfire = "run_once"
+		}
+		if misfire != "run_once" && misfire != "skip" {
+			return response{Error: "misfire policy must be run_once or skip"}
+		}
+		nextUTC, err := schedule.ValidateSpec(sc.ScheduleKind, sc.ScheduleSpec, tz, time.Now().UTC())
+		if err != nil {
+			return response{Error: err.Error()}
+		}
+		task := store.ScheduledTask{
+			ID:            schedule.NewID("sch"),
+			Name:          sc.Name,
+			Kind:          sc.Kind,
+			Payload:       sc.Payload,
+			ScheduleKind:  sc.ScheduleKind,
+			ScheduleSpec:  sc.ScheduleSpec,
+			Timezone:      tz,
+			NextRunAt:     nextUTC.UTC().Format(time.RFC3339Nano),
+			Enabled:       true,
+			MisfirePolicy: misfire,
+			OverlapPolicy: "skip",
+		}
+		if err := botStore.CreateScheduledTask(ctx, task); err != nil {
+			return response{Error: err.Error()}
+		}
+		wake()
+		return response{Message: fmt.Sprintf("Schedule %s created for Bot %s (next run UTC: %s)", task.ID, target.ID, nextUTC.Format(time.RFC3339))}
+	case "schedule-pause":
+		ok, err := botStore.SetScheduledTaskEnabled(ctx, input.ScheduleID, false, "")
+		if err != nil {
+			return response{Error: err.Error()}
+		}
+		if !ok {
+			return response{Error: fmt.Sprintf("schedule %q not found", input.ScheduleID)}
+		}
+		wake()
+		return response{Message: "Schedule paused: " + input.ScheduleID}
+	case "schedule-resume":
+		task, found, err := botStore.GetScheduledTask(ctx, input.ScheduleID)
+		if err != nil {
+			return response{Error: err.Error()}
+		}
+		if !found {
+			return response{Error: fmt.Sprintf("schedule %q not found", input.ScheduleID)}
+		}
+		nextUTC, _, hasNext, err := schedule.NextOccurrence(task.ScheduleKind, task.ScheduleSpec, task.Timezone, time.Now().UTC())
+		if err != nil || !hasNext {
+			return response{Error: "schedule has no future occurrence to resume"}
+		}
+		ok, err := botStore.SetScheduledTaskEnabled(ctx, task.ID, true, nextUTC.Format(time.RFC3339Nano))
+		if err != nil || !ok {
+			return response{Error: "could not resume schedule"}
+		}
+		wake()
+		return response{Message: "Schedule resumed: " + task.ID}
+	case "schedule-delete":
+		ok, err := botStore.DeleteScheduledTask(ctx, input.ScheduleID)
+		if err != nil {
+			return response{Error: err.Error()}
+		}
+		if !ok {
+			return response{Error: fmt.Sprintf("schedule %q not found", input.ScheduleID)}
+		}
+		wake()
+		return response{Message: "Schedule deleted: " + input.ScheduleID}
+	case "schedule-runs":
+		runs, err := botStore.ListScheduledRuns(ctx, input.ScheduleID, 20)
+		if err != nil {
+			return response{Error: err.Error()}
+		}
+		data, err := json.Marshal(runs)
+		if err != nil {
+			return response{Error: err.Error()}
+		}
+		return response{Message: string(data)}
+	default:
+		return response{Error: "unknown schedule operation"}
+	}
+}
+
 func (s *server) create(input CreateInput) response {
 	arguments := []string{"create", "--config", s.configPath, "--bot", input.ID, "--name", input.Name, "--username", strings.TrimPrefix(input.Username, "@"), "--provider", input.Provider}
 	if input.Model != "" {
@@ -260,7 +394,11 @@ func (s *server) delete(cfg config.Config, id string) response {
 }
 
 func (s *server) runAdmin(arguments ...string) response {
-	command := exec.CommandContext(s.ctx, s.selfPath, arguments...)
+	// Detach create/delete from turn cancellation so a /stop mid-RPC cannot
+	// leave Telegram and the encrypted creation registry out of sync.
+	runCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	command := exec.CommandContext(runCtx, s.selfPath, arguments...)
 	output, err := command.CombinedOutput()
 	message := strings.TrimSpace(string(output))
 	if err != nil {
@@ -270,6 +408,32 @@ func (s *server) runAdmin(arguments ...string) response {
 		return response{Error: message}
 	}
 	return response{Message: message}
+}
+
+func wakeSupervisorSchedule(dataDir, botID string) {
+	absDir, err := filepath.Abs(dataDir)
+	if err != nil {
+		return
+	}
+	socketPath := filepath.Join(absDir, "tgbot.sock")
+	if len(socketPath) >= 90 {
+		cacheDir, err := os.UserCacheDir()
+		if err != nil {
+			return
+		}
+		digest := sha256.Sum256([]byte(absDir))
+		socketPath = filepath.Join(cacheDir, "tgbot", "control", hex.EncodeToString(digest[:12])+".sock")
+	}
+	conn, err := net.DialTimeout("unix", socketPath, 2*time.Second)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	_ = json.NewEncoder(conn).Encode(struct {
+		Command string
+		BotID   string
+	}{Command: "wake-schedule", BotID: botID})
 }
 
 func findBot(bots []config.BotConfig, id string) (config.BotConfig, bool) {
@@ -326,208 +490,352 @@ func Execute(arguments []string, stdin io.Reader, stdout io.Writer) error {
 	return err
 }
 
+func readSkillStdin(stdin io.Reader) (string, error) {
+	content, err := io.ReadAll(io.LimitReader(stdin, skill.MaxDocumentBytes+1))
+	if err != nil {
+		return "", err
+	}
+	if len(content) > skill.MaxDocumentBytes {
+		return "", fmt.Errorf("Skill document exceeds %d bytes", skill.MaxDocumentBytes)
+	}
+	return string(content), nil
+}
+
 func parseArguments(arguments []string, stdin io.Reader) (request, error) {
 	if len(arguments) == 0 {
 		return request{}, errors.New(usage)
 	}
-	switch arguments[0] {
-	case "list":
-		if len(arguments) != 1 {
-			return request{}, errors.New(usage)
-		}
-		return request{Action: "list"}, nil
-	case "create":
-		input, err := parseCreate(arguments[1:])
-		if err != nil {
-			return request{}, err
-		}
-		return request{Action: "create", Create: &input}, nil
-	case "delete":
-		if len(arguments) != 2 {
-			return request{}, errors.New(usage)
-		}
-		return request{Action: "delete", BotID: arguments[1]}, nil
-	case "mcp":
-		if len(arguments) < 3 {
-			return request{}, errors.New(usage)
-		}
-		input := request{BotID: arguments[2]}
-		switch arguments[1] {
-		case "list":
-			if len(arguments) != 3 {
-				return request{}, errors.New(usage)
+	var parsed request
+	matched := false
+
+	root := &cobra.Command{
+		Use:           "tgbot-manager",
+		SilenceUsage:  true,
+		SilenceErrors: true,
+	}
+	root.SetOut(io.Discard)
+	root.SetErr(io.Discard)
+
+	listCmd := &cobra.Command{
+		Use:  "list",
+		Args: cobra.NoArgs,
+		RunE: func(_ *cobra.Command, _ []string) error {
+			parsed = request{Action: "list"}
+			matched = true
+			return nil
+		},
+	}
+
+	var createInput CreateInput
+	createCmd := &cobra.Command{
+		Use:  "create",
+		Args: cobra.NoArgs,
+		RunE: func(_ *cobra.Command, _ []string) error {
+			if createInput.ID == "" || createInput.Name == "" || createInput.Username == "" || createInput.Provider == "" {
+				return errors.New("create requires --id, --name, --username, and --provider")
 			}
-			input.Action = "mcp-list"
-		case "add":
-			server, err := parseMCP(arguments[3:])
-			if err != nil {
-				return request{}, err
+			in := createInput
+			parsed = request{Action: "create", Create: &in}
+			matched = true
+			return nil
+		},
+	}
+	createCmd.Flags().StringVar(&createInput.ID, "id", "", "bot ID")
+	createCmd.Flags().StringVar(&createInput.Name, "name", "", "display name")
+	createCmd.Flags().StringVar(&createInput.Username, "username", "", "Telegram username")
+	createCmd.Flags().StringVar(&createInput.Provider, "provider", "", "provider name")
+	createCmd.Flags().StringVar(&createInput.Model, "model", "", "provider model")
+	createCmd.Flags().StringVar(&createInput.Workspace, "workspace", "", "workspace path")
+
+	deleteCmd := &cobra.Command{
+		Use:  "delete <bot-id>",
+		Args: cobra.ExactArgs(1),
+		RunE: func(_ *cobra.Command, args []string) error {
+			parsed = request{Action: "delete", BotID: args[0]}
+			matched = true
+			return nil
+		},
+	}
+
+	mcpCmd := &cobra.Command{Use: "mcp"}
+	mcpListCmd := &cobra.Command{
+		Use:  "list <bot-id>",
+		Args: cobra.ExactArgs(1),
+		RunE: func(_ *cobra.Command, args []string) error {
+			parsed = request{Action: "mcp-list", BotID: args[0]}
+			matched = true
+			return nil
+		},
+	}
+	var mcpName, mcpCommand string
+	var mcpArgs, mcpEnvs []string
+	mcpAddCmd := &cobra.Command{
+		Use:  "add <bot-id>",
+		Args: cobra.ExactArgs(1),
+		RunE: func(_ *cobra.Command, args []string) error {
+			if mcpName == "" || mcpCommand == "" {
+				return errors.New("MCP add requires --name and --command")
 			}
-			input.Action, input.Server = "mcp-add", &server
-		case "delete":
-			if len(arguments) != 4 {
-				return request{}, errors.New(usage)
-			}
-			input.Action, input.Name = "mcp-delete", arguments[3]
-		default:
-			return request{}, errors.New(usage)
-		}
-		return input, nil
-	case "skill":
-		if len(arguments) >= 3 && arguments[1] == "global" {
-			input := request{}
-			switch arguments[2] {
-			case "list":
-				if len(arguments) != 3 {
-					return request{}, errors.New(usage)
+			srv := mcpserver.Server{Name: mcpName, Command: mcpCommand, Args: mcpArgs}
+			for _, raw := range mcpEnvs {
+				key, value, ok := strings.Cut(raw, "=")
+				if !ok || key == "" {
+					return errors.New("MCP environment entries must use KEY=VALUE")
 				}
-				input.Action = "global-skill-list"
-			case "add", "update":
-				if len(arguments) != 4 {
-					return request{}, errors.New(usage)
+				if srv.Env == nil {
+					srv.Env = make(map[string]string)
 				}
-				content, err := io.ReadAll(io.LimitReader(stdin, skill.MaxDocumentBytes+1))
+				srv.Env[key] = value
+			}
+			parsed = request{Action: "mcp-add", BotID: args[0], Server: &srv}
+			matched = true
+			return nil
+		},
+	}
+	mcpAddCmd.Flags().StringVar(&mcpName, "name", "", "MCP server name")
+	mcpAddCmd.Flags().StringVar(&mcpCommand, "command", "", "MCP command")
+	mcpAddCmd.Flags().StringArrayVar(&mcpArgs, "arg", nil, "command argument")
+	mcpAddCmd.Flags().StringArrayVar(&mcpEnvs, "env", nil, "KEY=VALUE environment variable")
+
+	mcpDeleteCmd := &cobra.Command{
+		Use:  "delete <bot-id> <name>",
+		Args: cobra.ExactArgs(2),
+		RunE: func(_ *cobra.Command, args []string) error {
+			parsed = request{Action: "mcp-delete", BotID: args[0], Name: args[1]}
+			matched = true
+			return nil
+		},
+	}
+	mcpCmd.AddCommand(mcpListCmd, mcpAddCmd, mcpDeleteCmd)
+
+	skillCmd := &cobra.Command{Use: "skill"}
+	skillGlobalCmd := &cobra.Command{Use: "global"}
+	skillGlobalCmd.AddCommand(
+		&cobra.Command{
+			Use:  "list",
+			Args: cobra.NoArgs,
+			RunE: func(_ *cobra.Command, _ []string) error {
+				parsed = request{Action: "global-skill-list"}
+				matched = true
+				return nil
+			},
+		},
+		&cobra.Command{
+			Use:  "add <name>",
+			Args: cobra.ExactArgs(1),
+			RunE: func(_ *cobra.Command, args []string) error {
+				content, err := readSkillStdin(stdin)
 				if err != nil {
-					return request{}, err
+					return err
 				}
-				if len(content) > skill.MaxDocumentBytes {
-					return request{}, fmt.Errorf("Skill document exceeds %d bytes", skill.MaxDocumentBytes)
+				parsed = request{Action: "global-skill-add", Name: args[0], Content: content}
+				matched = true
+				return nil
+			},
+		},
+		&cobra.Command{
+			Use:  "update <name>",
+			Args: cobra.ExactArgs(1),
+			RunE: func(_ *cobra.Command, args []string) error {
+				content, err := readSkillStdin(stdin)
+				if err != nil {
+					return err
 				}
-				input.Action, input.Name, input.Content = "global-skill-"+arguments[2], arguments[3], string(content)
-			case "delete":
-				if len(arguments) != 4 {
-					return request{}, errors.New(usage)
+				parsed = request{Action: "global-skill-update", Name: args[0], Content: content}
+				matched = true
+				return nil
+			},
+		},
+		&cobra.Command{
+			Use:  "delete <name>",
+			Args: cobra.ExactArgs(1),
+			RunE: func(_ *cobra.Command, args []string) error {
+				parsed = request{Action: "global-skill-delete", Name: args[0]}
+				matched = true
+				return nil
+			},
+		},
+	)
+	skillCmd.AddCommand(
+		skillGlobalCmd,
+		&cobra.Command{
+			Use:  "list <bot-id>",
+			Args: cobra.ExactArgs(1),
+			RunE: func(_ *cobra.Command, args []string) error {
+				parsed = request{Action: "skill-list", BotID: args[0]}
+				matched = true
+				return nil
+			},
+		},
+		&cobra.Command{
+			Use:  "add <bot-id> <name>",
+			Args: cobra.ExactArgs(2),
+			RunE: func(_ *cobra.Command, args []string) error {
+				content, err := readSkillStdin(stdin)
+				if err != nil {
+					return err
 				}
-				input.Action, input.Name = "global-skill-delete", arguments[3]
+				parsed = request{Action: "skill-add", BotID: args[0], Name: args[1], Content: content}
+				matched = true
+				return nil
+			},
+		},
+		&cobra.Command{
+			Use:  "update <bot-id> <name>",
+			Args: cobra.ExactArgs(2),
+			RunE: func(_ *cobra.Command, args []string) error {
+				content, err := readSkillStdin(stdin)
+				if err != nil {
+					return err
+				}
+				parsed = request{Action: "skill-update", BotID: args[0], Name: args[1], Content: content}
+				matched = true
+				return nil
+			},
+		},
+		&cobra.Command{
+			Use:  "delete <bot-id> <name>",
+			Args: cobra.ExactArgs(2),
+			RunE: func(_ *cobra.Command, args []string) error {
+				parsed = request{Action: "skill-delete", BotID: args[0], Name: args[1]}
+				matched = true
+				return nil
+			},
+		},
+	)
+
+	scheduleCmd := &cobra.Command{Use: "schedule"}
+	var schKind, schName, schAt, schDaily, schWeekly, schTime, schEvery, schTZ, schMisfire, schText, schPrompt string
+	schCreateCmd := &cobra.Command{
+		Use:  "create <bot-id>",
+		Args: cobra.ExactArgs(1),
+		RunE: func(_ *cobra.Command, args []string) error {
+			rawKind := strings.ToLower(strings.TrimSpace(schKind))
+			kind := ""
+			switch rawKind {
+			case "reminder":
+				kind = "reminder"
+			case "agent", "agent_turn":
+				kind = "agent_turn"
 			default:
-				return request{}, errors.New(usage)
+				return errors.New("--kind must be reminder or agent")
 			}
-			return input, nil
-		}
-		if len(arguments) < 3 {
-			return request{}, errors.New(usage)
-		}
-		input := request{BotID: arguments[2]}
-		switch arguments[1] {
-		case "list":
-			if len(arguments) != 3 {
-				return request{}, errors.New(usage)
+			if strings.TrimSpace(schName) == "" {
+				return errors.New("--name is required")
 			}
-			input.Action = "skill-list"
-		case "add", "update":
-			if len(arguments) != 4 {
-				return request{}, errors.New(usage)
+			payload := strings.TrimSpace(schText)
+			if kind == "agent_turn" {
+				payload = strings.TrimSpace(schPrompt)
+				if payload == "" {
+					payload = strings.TrimSpace(schText)
+				}
 			}
-			content, err := io.ReadAll(io.LimitReader(stdin, skill.MaxDocumentBytes+1))
-			if err != nil {
-				return request{}, err
+			if payload == "" {
+				return errors.New("--text (for reminder) or --prompt (for agent) is required")
 			}
-			if len(content) > skill.MaxDocumentBytes {
-				return request{}, fmt.Errorf("Skill document exceeds %d bytes", skill.MaxDocumentBytes)
+			var scheduleKind, scheduleSpec string
+			switch {
+			case strings.TrimSpace(schAt) != "":
+				scheduleKind, scheduleSpec = "once", strings.TrimSpace(schAt)
+			case strings.TrimSpace(schDaily) != "":
+				scheduleKind, scheduleSpec = "calendar", "daily "+strings.TrimSpace(schDaily)
+			case strings.TrimSpace(schWeekly) != "":
+				if strings.TrimSpace(schTime) == "" {
+					return errors.New("--time HH:MM is required with --weekly")
+				}
+				scheduleKind, scheduleSpec = "calendar", "weekly "+strings.TrimSpace(schWeekly)+" "+strings.TrimSpace(schTime)
+			case strings.TrimSpace(schEvery) != "":
+				scheduleKind, scheduleSpec = "interval", strings.TrimSpace(schEvery)
+			default:
+				return errors.New("specify one of --at, --daily, --weekly --time, or --every")
 			}
-			input.Name, input.Content = arguments[3], string(content)
-			input.Action = "skill-" + arguments[1]
-		case "delete":
-			if len(arguments) != 4 {
-				return request{}, errors.New(usage)
+			parsed = request{
+				Action: "schedule-create",
+				BotID:  args[0],
+				ScheduleCreate: &ScheduleCreateInput{
+					Kind:          kind,
+					Name:          strings.TrimSpace(schName),
+					Payload:       payload,
+					ScheduleKind:  scheduleKind,
+					ScheduleSpec:  scheduleSpec,
+					Timezone:      strings.TrimSpace(schTZ),
+					MisfirePolicy: strings.TrimSpace(schMisfire),
+				},
 			}
-			input.Action, input.Name = "skill-delete", arguments[3]
-		default:
-			return request{}, errors.New(usage)
-		}
-		return input, nil
-	default:
+			matched = true
+			return nil
+		},
+	}
+	schCreateCmd.Flags().StringVar(&schKind, "kind", "", "reminder or agent")
+	schCreateCmd.Flags().StringVar(&schName, "name", "", "schedule name")
+	schCreateCmd.Flags().StringVar(&schAt, "at", "", "one-time timestamp (RFC3339 or YYYY-MM-DD HH:MM)")
+	schCreateCmd.Flags().StringVar(&schDaily, "daily", "", "daily time HH:MM")
+	schCreateCmd.Flags().StringVar(&schWeekly, "weekly", "", "weekdays (e.g. Mon,Wed,Fri)")
+	schCreateCmd.Flags().StringVar(&schTime, "time", "", "time HH:MM for --weekly")
+	schCreateCmd.Flags().StringVar(&schEvery, "every", "", "interval duration (e.g. 30m, 2h)")
+	schCreateCmd.Flags().StringVar(&schTZ, "timezone", "", "IANA timezone")
+	schCreateCmd.Flags().StringVar(&schMisfire, "misfire", "run_once", "run_once or skip")
+	schCreateCmd.Flags().StringVar(&schText, "text", "", "reminder text")
+	schCreateCmd.Flags().StringVar(&schPrompt, "prompt", "", "agent prompt")
+
+	scheduleCmd.AddCommand(
+		&cobra.Command{
+			Use:  "list <bot-id>",
+			Args: cobra.ExactArgs(1),
+			RunE: func(_ *cobra.Command, args []string) error {
+				parsed = request{Action: "schedule-list", BotID: args[0]}
+				matched = true
+				return nil
+			},
+		},
+		schCreateCmd,
+		&cobra.Command{
+			Use:  "pause <bot-id> <schedule-id>",
+			Args: cobra.ExactArgs(2),
+			RunE: func(_ *cobra.Command, args []string) error {
+				parsed = request{Action: "schedule-pause", BotID: args[0], ScheduleID: args[1]}
+				matched = true
+				return nil
+			},
+		},
+		&cobra.Command{
+			Use:  "resume <bot-id> <schedule-id>",
+			Args: cobra.ExactArgs(2),
+			RunE: func(_ *cobra.Command, args []string) error {
+				parsed = request{Action: "schedule-resume", BotID: args[0], ScheduleID: args[1]}
+				matched = true
+				return nil
+			},
+		},
+		&cobra.Command{
+			Use:  "delete <bot-id> <schedule-id>",
+			Args: cobra.ExactArgs(2),
+			RunE: func(_ *cobra.Command, args []string) error {
+				parsed = request{Action: "schedule-delete", BotID: args[0], ScheduleID: args[1]}
+				matched = true
+				return nil
+			},
+		},
+		&cobra.Command{
+			Use:  "runs <bot-id> <schedule-id>",
+			Args: cobra.ExactArgs(2),
+			RunE: func(_ *cobra.Command, args []string) error {
+				parsed = request{Action: "schedule-runs", BotID: args[0], ScheduleID: args[1]}
+				matched = true
+				return nil
+			},
+		},
+	)
+
+	root.AddCommand(listCmd, createCmd, deleteCmd, mcpCmd, skillCmd, scheduleCmd)
+	root.SetArgs(arguments)
+	if err := root.Execute(); err != nil {
+		return request{}, err
+	}
+	if !matched {
 		return request{}, errors.New(usage)
 	}
+	return parsed, nil
 }
 
-func parseCreate(arguments []string) (CreateInput, error) {
-	values, err := parseFlags(arguments, map[string]bool{"id": true, "name": true, "username": true, "provider": true, "model": true, "workspace": true})
-	if err != nil {
-		return CreateInput{}, err
-	}
-	input := CreateInput{ID: values["id"], Name: values["name"], Username: values["username"], Provider: values["provider"], Model: values["model"], Workspace: values["workspace"]}
-	if input.ID == "" || input.Name == "" || input.Username == "" || input.Provider == "" {
-		return CreateInput{}, errors.New("create requires --id, --name, --username, and --provider")
-	}
-	return input, nil
-}
-
-func parseMCP(arguments []string) (mcpserver.Server, error) {
-	values, err := parseFlags(arguments, map[string]bool{"name": true, "command": true, "arg": false, "env": false})
-	if err != nil {
-		return mcpserver.Server{}, err
-	}
-	server := mcpserver.Server{Name: values["name"], Command: values["command"]}
-	if server.Name == "" || server.Command == "" {
-		return mcpserver.Server{}, errors.New("MCP add requires --name and --command")
-	}
-	server.Args = append(server.Args, repeatedValues(arguments, "arg")...)
-	for _, raw := range repeatedValues(arguments, "env") {
-		key, value, ok := strings.Cut(raw, "=")
-		if !ok || key == "" {
-			return mcpserver.Server{}, errors.New("MCP environment entries must use KEY=VALUE")
-		}
-		if server.Env == nil {
-			server.Env = make(map[string]string)
-		}
-		server.Env[key] = value
-	}
-	return server, nil
-}
-
-func parseFlags(arguments []string, accepted map[string]bool) (map[string]string, error) {
-	values := make(map[string]string)
-	for i := 0; i < len(arguments); i++ {
-		raw := strings.TrimPrefix(arguments[i], "--")
-		if raw == arguments[i] {
-			return nil, errors.New(usage)
-		}
-		key, inlineValue, inline := strings.Cut(raw, "=")
-		singleValue, ok := accepted[key]
-		if !ok {
-			return nil, fmt.Errorf("unknown option --%s", key)
-		}
-		if !singleValue {
-			if !inline {
-				if i+1 >= len(arguments) {
-					return nil, errors.New(usage)
-				}
-				i++
-			}
-			continue
-		}
-		var value string
-		if inline {
-			value = inlineValue
-		} else {
-			if i+1 >= len(arguments) {
-				return nil, errors.New(usage)
-			}
-			i++
-			value = arguments[i]
-		}
-		values[key] = value
-	}
-	return values, nil
-}
-
-func repeatedValues(arguments []string, name string) []string {
-	var values []string
-	for i := 0; i < len(arguments); i++ {
-		if !strings.HasPrefix(arguments[i], "--") {
-			continue
-		}
-		key, value, hasValue := strings.Cut(strings.TrimPrefix(arguments[i], "--"), "=")
-		if !hasValue && i+1 < len(arguments) {
-			i++
-			value = arguments[i]
-		}
-		if key == name {
-			values = append(values, value)
-		}
-	}
-	return values
-}
-
-const usage = "usage: tgbot-manager list | create --id ID --name NAME --username USERNAME --provider PROVIDER [--model MODEL] [--workspace PATH] | delete <bot-id> | mcp list <bot-id> | mcp add <bot-id> --name NAME --command COMMAND [--arg ARG ...] [--env KEY=VALUE ...] | mcp delete <bot-id> <name> | skill global list | skill global add <name> | skill global update <name> | skill global delete <name> | skill list <bot-id> | skill add <bot-id> <name> | skill update <bot-id> <name> | skill delete <bot-id> <name>"
+const usage = "usage: tgbot-manager list | create --id ID --name NAME --username USERNAME --provider PROVIDER [--model MODEL] [--workspace PATH] | delete <bot-id> | mcp list <bot-id> | mcp add <bot-id> --name NAME --command COMMAND [--arg ARG ...] [--env KEY=VALUE ...] | mcp delete <bot-id> <name> | skill global list | skill global add <name> | skill global update <name> | skill global delete <name> | skill list <bot-id> | skill add <bot-id> <name> | skill update <bot-id> <name> | skill delete <bot-id> <name> | schedule list <bot-id> | schedule create <bot-id> --kind reminder|agent --name NAME (--at TIME | --daily HH:MM | --weekly DAYS --time HH:MM | --every DUR) [--timezone TZ] [--misfire run_once|skip] (--text TEXT | --prompt PROMPT) | schedule pause|resume|delete|runs <bot-id> <schedule-id>"

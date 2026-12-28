@@ -208,12 +208,12 @@ func TestRunningJobsBecomeInterruptedAndQueuedJobsSurvive(t *testing.T) {
 	if err := s.SetProgressMessage(ctx, running.ID, 91); err != nil {
 		t.Fatal(err)
 	}
-	interrupted, err := s.MarkInterrupted(ctx)
+	recovered, interrupted, err := s.RecoverInterrupted(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(interrupted) != 1 || interrupted[0].ID != running.ID || interrupted[0].ProgressMessageID != 91 {
-		t.Fatalf("unexpected interrupted jobs: %+v", interrupted)
+	if len(recovered) != 0 || len(interrupted) != 1 || interrupted[0].ID != running.ID || interrupted[0].ProgressMessageID != 91 {
+		t.Fatalf("unexpected interrupted jobs: recovered=%+v skipped=%+v", recovered, interrupted)
 	}
 	remaining, err := s.QueuedJobs(ctx)
 	if err != nil {
@@ -462,7 +462,7 @@ func TestSwitchProviderClearsThatProvidersNativeCursor(t *testing.T) {
 	}
 }
 
-func TestSwitchAntigravityAccountStoresSelectionAndPreservesAccountCursors(t *testing.T) {
+func TestSwitchAntigravityAccountClearsTargetCursorAndPreservesOtherAccounts(t *testing.T) {
 	s, err := Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -489,8 +489,8 @@ func TestSwitchAntigravityAccountStoresSelectionAndPreservesAccountCursors(t *te
 		t.Fatalf("Antigravity account selection = %q, %v, %v", selectedAccount, found, err)
 	}
 	found, err = s.GetState(ctx, "provider_cursor_antigravity_"+accountID, &cursor)
-	if err != nil || !found || cursor != "old-account-session" {
-		t.Fatalf("selected account cursor changed: %q, %v, %v", cursor, found, err)
+	if err != nil || found {
+		t.Fatalf("selected account cursor should be cleared on switch: %q, %v, %v", cursor, found, err)
 	}
 	found, err = s.GetState(ctx, "provider_cursor_antigravity_other", &cursor)
 	if err != nil || !found || cursor != "other-account-session" {
@@ -690,5 +690,136 @@ func TestClearConversationRemovesSummaryThroughMarker(t *testing.T) {
 	var through int64
 	if found, err := s.GetState(ctx, "conversation_summary_through", &through); err != nil || found {
 		t.Fatalf("conversation_summary_through remained after clear: %d, found=%v, err=%v", through, found, err)
+	}
+}
+
+func TestCompleteJobDoesNotPolluteMessagesOnFailure(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	job, _, err := s.Enqueue(ctx, 301, 10, 1, "run task")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.StartJobWithRecovery(ctx, job.ID, "codex", "", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CompleteJob(ctx, job.ID, "Error: boom", nil, nil, "failed", "boom", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	msgs, err := s.RecentMessages(ctx, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 1 || msgs[0].Role != "user" {
+		t.Fatalf("failure message polluted transcript: %+v", msgs)
+	}
+}
+
+func TestUsageSummaryAndCancelQueuedJob(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	j1, _, err := s.Enqueue(ctx, 401, 10, 1, "one")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = s.StartJobWithRecovery(ctx, j1.ID, "codex", "m1", "", nil)
+	_ = s.CompleteJob(ctx, j1.ID, "ok", nil, json.RawMessage(`{"InputTokens":100,"OutputTokens":25,"Cost":0.15,"Currency":"USD"}`), "completed", "", "", nil)
+
+	j2, _, err := s.Enqueue(ctx, 402, 10, 2, "two")
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := s.UsageSummary(ctx, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Total.Turns != 1 || report.Total.InputTokens != 100 || report.Total.OutputTokens != 25 || len(report.ByProvider) != 1 || report.ByProvider[0].Provider != "codex" {
+		t.Fatalf("usage report = %+v", report)
+	}
+	ok, err := s.CancelQueuedJob(ctx, j2.ID)
+	if err != nil || !ok {
+		t.Fatalf("CancelQueuedJob = %v, %v", ok, err)
+	}
+	metrics, err := s.Metrics(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if metrics.QueuedCount != 0 || metrics.UndeliveredCount != 1 {
+		t.Fatalf("metrics = %+v", metrics)
+	}
+}
+
+func TestScheduledTaskTriggerIdempotencyAndOverlap(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	now := time.Now().UTC()
+	task := ScheduledTask{
+		ID: "task-1", Name: "Daily check", Kind: "agent_turn", Payload: "check status",
+		ScheduleKind: "calendar", ScheduleSpec: "daily 09:00", Timezone: "UTC",
+		NextRunAt: now.Format(time.RFC3339Nano), Enabled: true, MisfirePolicy: "run_once", OverlapPolicy: "skip",
+	}
+	if err := s.CreateScheduledTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	nextStr := now.Add(24 * time.Hour).Format(time.RFC3339Nano)
+	run, job, skipped, err := s.TriggerDueScheduledTask(ctx, task.ID, "2026-12-28T09:00@UTC", now, 42, nextStr, false, "", "run-1")
+	if err != nil || skipped || job == nil || run.JobID != job.ID {
+		t.Fatalf("first trigger = run:%+v job:%+v skipped:%v err:%v", run, job, skipped, err)
+	}
+	// Triggering with same occurrence key should skip/no-op.
+	_, _, skipped, err = s.TriggerDueScheduledTask(ctx, task.ID, "2026-12-28T09:00@UTC", now, 42, nextStr, false, "", "run-dup")
+	if err != nil || !skipped {
+		t.Fatalf("duplicate occurrence should be skipped: skipped=%v err=%v", skipped, err)
+	}
+	// Triggering a second occurrence while run-1 is still queued should skip due to overlap policy.
+	_, _, skipped, err = s.TriggerDueScheduledTask(ctx, task.ID, "2026-12-29T09:00@UTC", now.Add(24*time.Hour), 42, nextStr, false, "", "run-2")
+	if err != nil || !skipped {
+		t.Fatalf("overlapping occurrence should be skipped: skipped=%v err=%v", skipped, err)
+	}
+	// Scheduled job context should work without Telegram update_id.
+	if _, _, err := s.ContextForJob(ctx, *job, 10); err != nil {
+		t.Fatalf("ContextForJob for scheduled job failed: %v", err)
+	}
+}
+
+func TestDailyUsageReturnsFilledAscendingSeries(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	j, _, err := s.Enqueue(ctx, 601, 10, 1, "work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = s.StartJobWithRecovery(ctx, j.ID, "codex", "m1", "", nil)
+	_ = s.CompleteJob(ctx, j.ID, "ok", nil, json.RawMessage(`{"InputTokens":50,"OutputTokens":20,"Cost":0.1}`), "completed", "", "", nil)
+
+	days, err := s.DailyUsage(ctx, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(days) != 7 {
+		t.Fatalf("expected 7 daily buckets, got %d", len(days))
+	}
+	last := days[len(days)-1]
+	if last.Turns != 1 || last.InputTokens != 50 || last.OutputTokens != 20 {
+		t.Fatalf("today bucket = %+v", last)
+	}
+	if days[0].Date >= last.Date {
+		t.Fatalf("buckets not ascending: first=%s last=%s", days[0].Date, last.Date)
 	}
 }

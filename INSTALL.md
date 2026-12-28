@@ -56,16 +56,58 @@ journalctl --user -u tgbot -f
 Update Tgbot from the latest published release with:
 
 ~~~sh
-tgbot update
+tgbot self-update
 ~~~
 
-The updater selects the release for the server architecture, verifies its SHA-256 checksum, and restores the previous binary if the restarted user service fails its start check. The existing tgbot update --bot <id> ... command continues to update project Bot settings.
+The updater selects the release for the server architecture, verifies its SHA-256 checksum, and restores the previous binary if the restarted user service fails its start check. `tgbot update --bot <id> ...` is strictly for updating project Bot settings.
+
+Check overall installation and provider health with:
+
+~~~sh
+tgbot doctor --config "$HOME/.local/share/tgbot/bots.json"
+~~~
+
+Manage any registered Bot's private stdio MCP servers locally with:
+
+~~~sh
+tgbot mcp --config "$HOME/.local/share/tgbot/bots.json" list --bot project-dev
+tgbot mcp --config "$HOME/.local/share/tgbot/bots.json" add --bot project-dev --name fs --command npx --arg -y
+tgbot mcp --config "$HOME/.local/share/tgbot/bots.json" delete --bot project-dev fs
+~~~
+
+Remove a named Antigravity account with `tgbot agy --config "$HOME/.local/share/tgbot/bots.json" remove work` (Bots using it automatically fall back to `CLI default`).
+
+## Telegram Mini App Dashboard
+
+The embedded, minimal, zero-emoji Telegram Mini App HTTP server is **enabled by default** and listens on `127.0.0.1:8765`. Add an optional `webApp` block to `bots.json` (or set `TGBOT_WEBAPP_ENABLED`, `TGBOT_WEBAPP_LISTEN`, `TGBOT_WEBAPP_PUBLIC_URL`, and `TGBOT_WEBAPP_MENU_BUTTON=1`) to customize or disable it:
+
+~~~json
+{
+  "dataDir": "/var/lib/tgbot/data",
+  "webApp": {
+    "listen": "127.0.0.1:8765",
+    "publicUrl": "https://tgbot.example.ts.net",
+    "menuButton": false
+  },
+  "bots": []
+}
+~~~
+
+Set `"webApp": {"enabled": false}` (or `"listen": "off"`, or `TGBOT_WEBAPP_ENABLED=0`) to disable the HTTP server completely. On macOS dual-profile installs, `scripts/install-macos.py` configures the `test` profile on `127.0.0.1:8766` so it does not collide with `production` on `127.0.0.1:8765`.
+
+Expose `127.0.0.1:8765` over HTTPS using one of:
+
+- **Tailscale Serve (private, recommended)**: `tailscale serve --bg http://127.0.0.1:8765`
+- **Cloudflare Tunnel**: `cloudflared tunnel --url http://127.0.0.1:8765`
+- **Caddy**: `tgbot.example.com { reverse_proxy 127.0.0.1:8765 }`
+
+Once `publicUrl` is set, run `/panel` or open `/menu` inside each Bot's private chat to launch the Mini App. All API calls verify Telegram's HMAC-SHA256 `initData` signature against the Bot token and enforce owner-only access (plus Manager-only access for multi-Bot control, global Skills, and Doctor).
 
 The service starts with the current user manager. If the host does not enable systemd lingering for your account, the service may stop after your final login session and will not start at boot. Enabling linger is a one-time host administrator setting. The Tgbot installation and routine updates do not require sudo.
 
 ### Existing system-wide installations
 
-The older system service installer remains available for hosts where an administrator deliberately manages Tgbot under /usr/local/bin and /etc/systemd/system. That deployment uses a dedicated tgbot system account and requires root for installation and updates. Run scripts/install-systemd.sh and scripts/update-systemd.sh from a source checkout as documented by their usage messages. A system-wide installation can update with sudo /usr/local/bin/tgbot update.
+The older system service installer remains available for hosts where an administrator deliberately manages Tgbot under /usr/local/bin and /etc/systemd/system. That deployment uses a dedicated tgbot system account and requires root for installation and updates. Run scripts/install-systemd.sh and scripts/update-systemd.sh from a source checkout as documented by their usage messages. A system-wide installation can update with sudo /usr/local/bin/tgbot self-update.
 
 For a source build, Go 1.26 or later is required. Build for the server architecture from the repository root with CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o dist/tgbot-linux-amd64 ./cmd/tgbot. Use GOARCH=arm64 for an ARM64 host.
 

@@ -162,7 +162,7 @@ func TestTurnDoesNotRestartMissingSessionDuringRecovery(t *testing.T) {
 	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	_, err := New().Turn(context.Background(), provider.TurnInput{Prompt: "continue", Cursor: []byte("\"old-session\""), CWD: t.TempDir(), RequireResume: true}, nil)
-	if err == nil || !strings.Contains(err.Error(), "resume Claude session after restart") {
+	if err == nil || !strings.Contains(err.Error(), "resume Claude Code session after restart") {
 		t.Fatalf("missing-session recovery error = %v", err)
 	}
 }
@@ -177,13 +177,13 @@ func TestSessionUnavailableRecognizesClaudeErrors(t *testing.T) {
 
 func TestClaudeParsingHelpersCoverContentAndUsageShapes(t *testing.T) {
 	var block claudeContentBlock
-	if err := block.UnmarshalJSON([]byte("{\"type\":\"tool_use\",\"name\":\"Bash\",\"id\":\"tool-1\",\"input\":{\"command\":\"ls\"}}")); err != nil {
+	if err := json.Unmarshal([]byte("{\"type\":\"tool_use\",\"name\":\"Bash\",\"id\":\"tool-1\",\"input\":{\"command\":\"ls\"}}"), &block); err != nil {
 		t.Fatal(err)
 	}
 	if block.Type != "tool_use" || block.Name != "Bash" || block.ID != "tool-1" || string(block.Input) != "{\"command\":\"ls\"}" {
 		t.Fatalf("content block = %+v", block)
 	}
-	if err := block.UnmarshalJSON([]byte("not-json")); err == nil {
+	if err := json.Unmarshal([]byte("not-json"), &block); err == nil {
 		t.Fatal("accepted malformed Claude content block")
 	}
 	if got := claudeToolResultText([]byte("\"plain\"")); got != "plain" {

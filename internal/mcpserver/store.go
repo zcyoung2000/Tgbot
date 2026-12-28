@@ -4,13 +4,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
 
-	"golang.org/x/sys/unix"
+	"tgbot/internal/filelock"
 )
 
 var namePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
@@ -81,19 +82,8 @@ func (s *Store) Delete(name string) error {
 	return fmt.Errorf("MCP server %q not found", name)
 }
 
-func (s *Store) lock() (*os.File, error) {
-	if err := os.MkdirAll(filepath.Dir(s.path), 0o700); err != nil {
-		return nil, err
-	}
-	file, err := os.OpenFile(filepath.Join(filepath.Dir(s.path), ".mcp-servers.lock"), os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return nil, err
-	}
-	if err := unix.Flock(int(file.Fd()), unix.LOCK_EX); err != nil {
-		_ = file.Close()
-		return nil, err
-	}
-	return file, nil
+func (s *Store) lock() (io.Closer, error) {
+	return filelock.Lock(filepath.Join(filepath.Dir(s.path), ".mcp-servers.lock"))
 }
 
 func isBlockedEnvReference(name string) bool {

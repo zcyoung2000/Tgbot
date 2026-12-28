@@ -101,3 +101,28 @@ func TestAntigravityCommandAndLoginReportUsageAndProviderFailures(t *testing.T) 
 		t.Fatalf("unconfirmed Antigravity login = %v", err)
 	}
 }
+
+func TestAntigravityCommandRemoveDeletesNamedAccount(t *testing.T) {
+	root := t.TempDir()
+	dataDir := filepath.Join(root, "data")
+	configPath := filepath.Join(root, "bots.json")
+	if err := os.WriteFile(configPath, []byte(`{"dataDir":"`+dataDir+`","bots":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := antigravity.AddAccount(dataDir, "temp"); err != nil {
+		t.Fatal(err)
+	}
+	if err := antigravityCommand([]string{"--config", configPath, "remove", "temp"}); err != nil {
+		t.Fatalf("agy remove temp: %v", err)
+	}
+	accounts, err := antigravity.Accounts(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(accounts) != 1 || accounts[0].ID != "" {
+		t.Fatalf("expected only CLI default remaining, got %#v", accounts)
+	}
+	if err := antigravityCommand([]string{"--config", configPath, "remove", "default"}); err == nil {
+		t.Fatal("agy remove allowed deleting CLI default")
+	}
+}

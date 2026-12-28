@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -93,6 +94,8 @@ func parse(command string, args []string) (options, error) {
 		f.StringVar(&o.profile.Model, "model", "", "provider model")
 		f.StringVar(&o.profile.Soul, "soul", "", "bot instructions")
 		f.StringVar(&o.profile.Workspace, "workspace", "", "project directory")
+		f.StringVar(&o.profile.Timezone, "timezone", "", "default IANA timezone for schedules")
+		f.StringVar(&o.profile.TurnTimeout, "turn-timeout", "", "max duration per provider turn (e.g. 30m)")
 		f.StringVar(&o.profile.ID, "bot", "", "local project ID")
 		f.BoolVar(&o.profile.Manager, "manager", false, "enable Bot management tools")
 		if command == "update" {
@@ -189,7 +192,12 @@ func admin(command string, args []string) error {
 	if err != nil {
 		return err
 	}
-	lock, err := vault.Lock()
+	var lock io.Closer
+	if command == "list" || command == "show" || command == "owned" {
+		lock, err = vault.RLock()
+	} else {
+		lock, err = vault.Lock()
+	}
 	if err != nil {
 		return err
 	}
@@ -245,6 +253,8 @@ func admin(command string, args []string) error {
 		if err != nil {
 			return err
 		}
+		stopSignal := registerQRCleanupOnSignal()
+		defer stopSignal()
 		defer cleanupQRFiles()
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
@@ -340,7 +350,7 @@ func reportProjects(projects []config.Project, cfg config.Config, command, id st
 }
 
 func (o options) hasUpdateFields() bool {
-	for _, name := range []string{"name", "soul", "provider", "model", "workspace", "telegram-name", "about", "description", "manager", "no-manager"} {
+	for _, name := range []string{"name", "soul", "provider", "model", "workspace", "timezone", "turn-timeout", "telegram-name", "about", "description", "manager", "no-manager"} {
 		if o.changed[name] {
 			return true
 		}
@@ -385,6 +395,12 @@ func (o options) update(ctx context.Context, v *credentials.Vault, cfg config.Co
 			return err
 		}
 		project.Profile.Workspace = workspace
+	}
+	if o.changed["timezone"] {
+		project.Profile.Timezone = strings.TrimSpace(o.profile.Timezone)
+	}
+	if o.changed["turn-timeout"] {
+		project.Profile.TurnTimeout = strings.TrimSpace(o.profile.TurnTimeout)
 	}
 	if err := project.Profile.ValidateProject(); err != nil {
 		return err

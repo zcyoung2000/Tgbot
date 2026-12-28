@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"tgbot/internal/provider"
 )
@@ -78,12 +79,17 @@ func (p *Provider) Steer(ctx context.Context, text string) provider.SteerOutcome
 		active.removeWaiter(id)
 		return provider.SteerRefused
 	}
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
 	select {
 	case result := <-reply:
 		if result.success {
 			return provider.SteerAccepted
 		}
 		return provider.SteerRefused
+	case <-timer.C:
+		active.removeWaiter(id)
+		return provider.SteerIndeterminate
 	case <-ctx.Done():
 		active.removeWaiter(id)
 		return provider.SteerIndeterminate
@@ -530,6 +536,25 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 		return provider.TurnResult{}, err
 	}
 	_ = stdin.Close()
+	if settled {
+		drainDone := make(chan struct{})
+		go func() {
+			defer close(drainDone)
+			_, _ = io.Copy(io.Discard, stdout)
+		}()
+		drainTimer := time.NewTimer(5 * time.Second)
+		select {
+		case <-drainDone:
+			drainTimer.Stop()
+		case <-drainTimer.C:
+			_ = provider.KillCommand(cmd)
+			<-drainDone
+		case <-ctx.Done():
+			drainTimer.Stop()
+			_ = provider.KillCommand(cmd)
+			<-drainDone
+		}
+	}
 	waitErr := cmd.Wait()
 	if ctx.Err() != nil {
 		return provider.TurnResult{}, ctx.Err()

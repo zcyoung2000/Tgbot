@@ -3,6 +3,7 @@ package managedbot
 import (
 	"context"
 	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"math/big"
 	"strings"
@@ -83,8 +84,10 @@ func isBotFatherNextPageButton(text string) bool {
 
 func findBotFatherButton(ctx context.Context, api botFatherAPI, peer tg.InputPeerClass, botFatherID int64, afterID int, matchTarget func(string) bool) (*tg.Message, menuButton, error) {
 	inclusive := false
+	skipID := 0
+	skipFP := ""
 	for page := 0; page < botFatherMaxPages; page++ {
-		message, err := waitForButton(ctx, api, peer, botFatherID, afterID, inclusive, func(text string) bool {
+		message, err := waitForButtonAfter(ctx, api, peer, botFatherID, afterID, inclusive, skipID, skipFP, func(text string) bool {
 			return matchTarget(text) || isBotFatherNextPageButton(text)
 		})
 		if err != nil {
@@ -97,6 +100,8 @@ func findBotFatherButton(ctx context.Context, api botFatherAPI, peer tg.InputPee
 		if err != nil {
 			return nil, menuButton{}, err
 		}
+		skipID = message.ID
+		skipFP = buttonFingerprint(message)
 		if err := pressOrSend(ctx, api, peer, message, nextButton); err != nil {
 			return nil, menuButton{}, err
 		}
@@ -107,6 +112,31 @@ func findBotFatherButton(ctx context.Context, api botFatherAPI, peer tg.InputPee
 		}
 	}
 	return nil, menuButton{}, errors.New("target bot button not found across BotFather pages")
+}
+
+func buttonFingerprint(message *tg.Message) string {
+	var b strings.Builder
+	switch markup := message.ReplyMarkup.(type) {
+	case *tg.ReplyInlineMarkup:
+		for _, row := range markup.Rows {
+			for _, button := range row.Buttons {
+				b.WriteString(button.Text)
+				b.WriteByte('|')
+				if callback, ok := button.Type.(*tg.InlineButtonTypeCallback); ok {
+					b.WriteString(hex.EncodeToString(callback.Data))
+				}
+				b.WriteByte(';')
+			}
+		}
+	case *tg.ReplyKeyboardMarkup:
+		for _, row := range markup.Rows {
+			for _, button := range row.Buttons {
+				b.WriteString(button.Text)
+				b.WriteByte(';')
+			}
+		}
+	}
+	return b.String()
 }
 
 type menuButton struct {
@@ -150,6 +180,10 @@ func pressOrSend(ctx context.Context, api botFatherAPI, peer tg.InputPeerClass, 
 }
 
 func waitForButton(ctx context.Context, api botFatherAPI, peer tg.InputPeerClass, botFatherID int64, afterID int, inclusive bool, matches func(string) bool) (*tg.Message, error) {
+	return waitForButtonAfter(ctx, api, peer, botFatherID, afterID, inclusive, 0, "", matches)
+}
+
+func waitForButtonAfter(ctx context.Context, api botFatherAPI, peer tg.InputPeerClass, botFatherID int64, afterID int, inclusive bool, skipID int, skipFP string, matches func(string) bool) (*tg.Message, error) {
 	delay := 500 * time.Millisecond
 	for {
 		messages, err := history(ctx, api, peer)
@@ -158,6 +192,9 @@ func waitForButton(ctx context.Context, api botFatherAPI, peer tg.InputPeerClass
 		}
 		for _, message := range messages {
 			if message.ID < afterID || (!inclusive && message.ID == afterID) || senderID(message) != botFatherID {
+				continue
+			}
+			if skipID > 0 && message.ID == skipID && buttonFingerprint(message) == skipFP {
 				continue
 			}
 			if _, err := matchingButton(message, matches); err == nil {
@@ -169,10 +206,6 @@ func waitForButton(ctx context.Context, api botFatherAPI, peer tg.InputPeerClass
 		}
 		delay = min(delay*2, 2*time.Second)
 	}
-}
-
-func waitForText(ctx context.Context, api botFatherAPI, peer tg.InputPeerClass, botFatherID int64, afterID int, matches func(string) bool) (*tg.Message, error) {
-	return waitForTextMatching(ctx, api, peer, botFatherID, afterID, false, matches)
 }
 
 func waitForTextMatching(ctx context.Context, api botFatherAPI, peer tg.InputPeerClass, botFatherID int64, afterID int, inclusive bool, matches func(string) bool) (*tg.Message, error) {

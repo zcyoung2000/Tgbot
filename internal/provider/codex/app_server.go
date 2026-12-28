@@ -15,6 +15,8 @@ import (
 	"tgbot/internal/provider"
 )
 
+var errAppServerUnsupported = errors.New("Codex app-server is unsupported")
+
 type rpcReply struct {
 	result json.RawMessage
 	err    string
@@ -26,10 +28,12 @@ type appServer struct {
 	writeMu       sync.Mutex
 	pending       map[uint64]chan rpcReply
 	next          uint64
-	notifications chan map[string]json.RawMessage
+	sawRPCResponse bool
+	notifications  chan map[string]json.RawMessage
 }
 
-func (s *appServer) read(stdout io.Reader) {
+func (s *appServer) read(ctx context.Context, stdout io.Reader) {
+	defer close(s.notifications)
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 32*1024), 8*1024*1024)
 	for scanner.Scan() {
@@ -41,6 +45,7 @@ func (s *appServer) read(stdout io.Reader) {
 			var id uint64
 			if json.Unmarshal(raw, &id) == nil {
 				s.mu.Lock()
+				s.sawRPCResponse = true
 				waiter := s.pending[id]
 				delete(s.pending, id)
 				s.mu.Unlock()
@@ -54,14 +59,36 @@ func (s *appServer) read(stdout io.Reader) {
 				continue
 			}
 		}
-		s.notifications <- frame
+		select {
+		case s.notifications <- frame:
+		case <-ctx.Done():
+			s.failPending("Codex app-server cancelled")
+			return
+		}
 	}
+	s.failPending("Codex app-server closed")
+}
+
+func (s *appServer) failPending(reason string) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	for id, waiter := range s.pending {
 		delete(s.pending, id)
-		waiter <- rpcReply{err: "Codex app-server closed"}
+		waiter <- rpcReply{err: reason}
 	}
-	s.mu.Unlock()
+}
+
+func (s *appServer) sawValidRPCResponse() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sawRPCResponse
+}
+
+func (s *appServer) writeFrame(data []byte) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	_, err := s.stdin.Write(data)
+	return err
 }
 
 func (s *appServer) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
@@ -76,10 +103,7 @@ func (s *appServer) call(ctx context.Context, method string, params any) (json.R
 		s.remove(id)
 		return nil, err
 	}
-	s.writeMu.Lock()
-	_, err = s.stdin.Write(append(frame, '\n'))
-	s.writeMu.Unlock()
-	if err != nil {
+	if err := s.writeFrame(append(frame, '\n')); err != nil {
 		s.remove(id)
 		return nil, err
 	}
@@ -142,10 +166,26 @@ func (p *Provider) Steer(ctx context.Context, text string) provider.SteerOutcome
 
 func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent provider.EventHandler) (provider.TurnResult, error) {
 	result, err := p.appServerTurn(ctx, in, onEvent)
-	if err != nil && (strings.Contains(err.Error(), "initialize Codex app-server: Codex app-server closed") || strings.Contains(err.Error(), "initialize Codex app-server: write |")) {
+	if errors.Is(err, errAppServerUnsupported) {
 		return p.turnExecLegacy(ctx, in, onEvent)
 	}
 	return result, err
+}
+
+func formatStderrSuffix(stderr *strings.Builder) string {
+	message := strings.TrimSpace(stderr.String())
+	if message == "" {
+		return ""
+	}
+	return ": " + message
+}
+
+func looksLikeUnsupportedSubcommand(stderr string) bool {
+	lower := strings.ToLower(stderr)
+	return strings.Contains(lower, "unknown") ||
+		strings.Contains(lower, "unrecognized") ||
+		strings.Contains(lower, "unexpected argument") ||
+		strings.Contains(lower, "invalid subcommand")
 }
 
 func (p *Provider) appServerTurn(ctx context.Context, in provider.TurnInput, onEvent provider.EventHandler) (provider.TurnResult, error) {
@@ -166,13 +206,26 @@ func (p *Provider) appServerTurn(ctx context.Context, in provider.TurnInput, onE
 	if err := cmd.Start(); err != nil {
 		return provider.TurnResult{}, fmt.Errorf("start Codex app-server: %w", err)
 	}
+	readCtx, readCancel := context.WithCancel(ctx)
 	server := &appServer{stdin: stdin, pending: make(map[uint64]chan rpcReply), notifications: make(chan map[string]json.RawMessage, 256)}
-	go server.read(stdout)
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		server.read(readCtx, stdout)
+	}()
 	p.mu.Lock()
 	p.current = cmd
 	p.mu.Unlock()
+	stopProcess := func() {
+		_ = stdin.Close()
+		readCancel()
+		_ = provider.KillCommand(cmd)
+		<-readDone
+		_ = cmd.Wait()
+	}
 	defer func() {
 		_ = stdin.Close()
+		readCancel()
 		p.mu.Lock()
 		if p.current == cmd {
 			p.current = nil
@@ -183,17 +236,18 @@ func (p *Provider) appServerTurn(ctx context.Context, in provider.TurnInput, onE
 		p.mu.Unlock()
 	}()
 
-	initialized, err := server.call(ctx, "initialize", map[string]any{"clientInfo": map[string]string{"name": "tgbot", "title": "Tgbot", "version": "0.2.7"}, "capabilities": map[string]bool{"experimentalApi": true}})
+	_, err = server.call(ctx, "initialize", map[string]any{"clientInfo": map[string]string{"name": "tgbot", "title": "Tgbot", "version": "0.2.7"}, "capabilities": map[string]bool{"experimentalApi": true}})
 	if err != nil {
-		_ = provider.KillCommand(cmd)
-		_ = cmd.Wait()
-		return provider.TurnResult{}, fmt.Errorf("initialize Codex app-server: %w", err)
+		stopProcess()
+		stderrText := strings.TrimSpace(stderr.String())
+		if !server.sawValidRPCResponse() && (strings.Contains(err.Error(), "Codex app-server closed") || strings.Contains(err.Error(), "write |") || looksLikeUnsupportedSubcommand(stderrText)) {
+			return provider.TurnResult{}, fmt.Errorf("initialize Codex app-server%s: %w: %w", formatStderrSuffix(&stderr), errAppServerUnsupported, err)
+		}
+		return provider.TurnResult{}, fmt.Errorf("initialize Codex app-server%s: %w", formatStderrSuffix(&stderr), err)
 	}
-	_ = initialized
-	if _, err := stdin.Write([]byte(`{"jsonrpc":"2.0","method":"initialized","params":{}}` + "\n")); err != nil {
-		_ = provider.KillCommand(cmd)
-		_ = cmd.Wait()
-		return provider.TurnResult{}, err
+	if err := server.writeFrame([]byte(`{"jsonrpc":"2.0","method":"initialized","params":{}}` + "\n")); err != nil {
+		stopProcess()
+		return provider.TurnResult{}, fmt.Errorf("confirm Codex app-server initialization%s: %w", formatStderrSuffix(&stderr), err)
 	}
 
 	var threadID string
@@ -210,7 +264,10 @@ func (p *Provider) appServerTurn(ctx context.Context, in provider.TurnInput, onE
 		_ = json.Unmarshal(in.Cursor, &previous)
 	}
 	if previous != "" {
-		resumeParams := map[string]any{"threadId": previous, "cwd": in.CWD, "model": in.Model, "developerInstructions": in.System}
+		resumeParams := map[string]any{"threadId": previous, "cwd": in.CWD, "developerInstructions": in.System}
+		if in.Model != "" {
+			resumeParams["model"] = in.Model
+		}
 		if mcpConfig != nil {
 			resumeParams["config"] = mcpConfig
 		}
@@ -226,9 +283,8 @@ func (p *Provider) appServerTurn(ctx context.Context, in provider.TurnInput, onE
 		}
 	}
 	if threadID == "" && previous != "" && in.RequireResume {
-		_ = provider.KillCommand(cmd)
-		_ = cmd.Wait()
-		return provider.TurnResult{}, errors.New("resume Codex app-server thread after restart failed")
+		stopProcess()
+		return provider.TurnResult{}, fmt.Errorf("resume Codex app-server thread after restart failed%s", formatStderrSuffix(&stderr))
 	}
 	if threadID == "" {
 		params := map[string]any{"cwd": in.CWD, "approvalPolicy": "never", "sandbox": "danger-full-access", "developerInstructions": in.System}
@@ -243,9 +299,8 @@ func (p *Provider) appServerTurn(ctx context.Context, in provider.TurnInput, onE
 		}
 		result, startErr := server.call(ctx, "thread/start", params)
 		if startErr != nil {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
-			return provider.TurnResult{}, fmt.Errorf("start Codex thread: %w", startErr)
+			stopProcess()
+			return provider.TurnResult{}, fmt.Errorf("start Codex thread%s: %w", formatStderrSuffix(&stderr), startErr)
 		}
 		var response struct {
 			Thread struct {
@@ -253,9 +308,8 @@ func (p *Provider) appServerTurn(ctx context.Context, in provider.TurnInput, onE
 			} `json:"thread"`
 		}
 		if err := json.Unmarshal(result, &response); err != nil || response.Thread.ID == "" {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
-			return provider.TurnResult{}, errors.New("Codex app-server returned no thread id")
+			stopProcess()
+			return provider.TurnResult{}, fmt.Errorf("Codex app-server returned no thread id%s", formatStderrSuffix(&stderr))
 		}
 		threadID = response.Thread.ID
 	}
@@ -268,9 +322,8 @@ func (p *Provider) appServerTurn(ctx context.Context, in provider.TurnInput, onE
 	turnInput := []map[string]string{{"type": "text", "text": in.Prompt}}
 	turnResult, err := server.call(ctx, "turn/start", map[string]any{"threadId": threadID, "input": turnInput})
 	if err != nil {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		return provider.TurnResult{}, fmt.Errorf("start Codex turn: %w", err)
+		stopProcess()
+		return provider.TurnResult{}, fmt.Errorf("start Codex turn%s: %w", formatStderrSuffix(&stderr), err)
 	}
 	var started struct {
 		Turn struct {
@@ -285,18 +338,79 @@ func (p *Provider) appServerTurn(ctx context.Context, in provider.TurnInput, onE
 		onEvent(provider.Event{Kind: "turn", Turn: 1})
 	}
 	var answer strings.Builder
+	startedTools := make(map[string]bool)
+	completedTools := make(map[string]bool)
+	toolNames := make(map[string]string)
+	toolInputs := make(map[string]string)
+	toolOutputs := make(map[string]string)
+	emitTool := func(id, kind, name string, item codexItem, eventKind string) {
+		if id == "" {
+			id = item.ID
+		}
+		tool := toolNames[id]
+		if tool == "" {
+			if name == "" {
+				name = item.Name
+				if name == "" {
+					name = item.Tool
+				}
+			}
+			tool = codexToolName(kind, name)
+			if id != "" {
+				toolNames[id] = tool
+			}
+		}
+		if id == "" || !startedTools[id] {
+			if id != "" {
+				startedTools[id] = true
+			}
+			if onEvent != nil {
+				onEvent(provider.Event{Kind: "tool", Tool: tool, Input: codexItemInput(item)})
+			}
+		}
+		if input := codexItemInput(item); input != "" && input != toolInputs[id] {
+			toolInputs[id] = input
+			if onEvent != nil {
+				onEvent(provider.Event{Kind: "tool_input", Tool: tool, Input: input, Replace: true})
+			}
+		}
+		if output := codexItemOutput(item); output != "" && output != toolOutputs[id] {
+			toolOutputs[id] = output
+			if onEvent != nil {
+				onEvent(provider.Event{Kind: "tool_output", Tool: tool, Text: output, Replace: true})
+			}
+		}
+		if eventKind == "item/completed" && (id == "" || !completedTools[id]) {
+			if id != "" {
+				completedTools[id] = true
+			}
+			if onEvent != nil {
+				onEvent(provider.Event{Kind: "tool_done", Tool: tool, Failed: codexItemFailed(item)})
+			}
+		}
+	}
 	for {
 		select {
 		case <-ctx.Done():
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
+			stopProcess()
 			return provider.TurnResult{Text: answer.String(), Cursor: cursor}, ctx.Err()
-		case frame := <-server.notifications:
+		case frame, ok := <-server.notifications:
+			if !ok {
+				waitErr := cmd.Wait()
+				if ctx.Err() != nil {
+					return provider.TurnResult{Text: answer.String(), Cursor: cursor}, ctx.Err()
+				}
+				if waitErr != nil {
+					return provider.TurnResult{}, fmt.Errorf("Codex app-server exited unexpectedly: %w%s", waitErr, formatStderrSuffix(&stderr))
+				}
+				return provider.TurnResult{}, fmt.Errorf("Codex app-server closed before completing the turn%s", formatStderrSuffix(&stderr))
+			}
 			var method string
 			_ = json.Unmarshal(frame["method"], &method)
 			params := map[string]json.RawMessage{}
 			_ = json.Unmarshal(frame["params"], &params)
-			if method == "turn/started" {
+			switch method {
+			case "turn/started":
 				var turn struct {
 					ID string `json:"id"`
 				}
@@ -304,18 +418,54 @@ func (p *Provider) appServerTurn(ctx context.Context, in provider.TurnInput, onE
 				active.mu.Lock()
 				active.turnID = turn.ID
 				active.mu.Unlock()
-				continue
-			}
-			if method == "item/agentMessage/delta" || method == "item/agent_message/delta" {
+			case "item/agentMessage/delta", "item/agent_message/delta":
 				var delta string
 				_ = json.Unmarshal(params["delta"], &delta)
 				answer.WriteString(delta)
 				if onEvent != nil && delta != "" {
 					onEvent(provider.Event{Kind: "text", Text: delta})
 				}
-				continue
-			}
-			if method == "turn/completed" {
+			case "item/commandExecution/outputDelta", "item/command_execution/output_delta":
+				var itemID, delta string
+				_ = json.Unmarshal(params["itemId"], &itemID)
+				if itemID == "" {
+					_ = json.Unmarshal(params["item_id"], &itemID)
+				}
+				_ = json.Unmarshal(params["delta"], &delta)
+				tool := toolNames[itemID]
+				if tool == "" {
+					tool = codexToolName("command_execution", "")
+				}
+				if itemID != "" && !startedTools[itemID] {
+					startedTools[itemID] = true
+					toolNames[itemID] = tool
+					if onEvent != nil {
+						onEvent(provider.Event{Kind: "tool", Tool: tool})
+					}
+				}
+				if delta != "" && onEvent != nil {
+					onEvent(provider.Event{Kind: "tool_output", Tool: tool, Text: delta})
+				}
+			case "item/started", "item/updated", "item/completed":
+				var item codexItem
+				if json.Unmarshal(params["item"], &item) != nil {
+					continue
+				}
+				normalized := normalizeAppServerItemType(item.Type)
+				if normalized == "agent_message" {
+					if method == "item/completed" && item.Text != "" && answer.Len() == 0 {
+						answer.WriteString(item.Text)
+						if onEvent != nil {
+							onEvent(provider.Event{Kind: "text", Text: item.Text})
+						}
+					}
+					continue
+				}
+				if !codexToolItem(normalized) {
+					continue
+				}
+				emitTool(item.ID, normalized, item.Name, item, method)
+			case "turn/completed":
 				active.mu.Lock()
 				active.settled = true
 				active.mu.Unlock()
@@ -337,18 +487,35 @@ func (p *Provider) appServerTurn(ctx context.Context, in provider.TurnInput, onE
 					}
 				}
 				if (len(turn.Error) > 0 && string(turn.Error) != "null") || (turn.Status != "completed" && turn.Status != "") {
-					_ = cmd.Process.Kill()
-					_ = cmd.Wait()
-					return provider.TurnResult{}, fmt.Errorf("Codex turn failed with status %q: %s", turn.Status, turn.Error)
+					stopProcess()
+					return provider.TurnResult{}, fmt.Errorf("Codex turn failed with status %q: %s%s", turn.Status, turn.Error, formatStderrSuffix(&stderr))
 				}
 				usage := (*provider.Usage)(nil)
 				if len(turn.Usage) > 0 {
 					usage = &provider.Usage{InputTokens: int64(turn.Usage["input_tokens"]), CachedInputTokens: int64(turn.Usage["cached_input_tokens"]), OutputTokens: int64(turn.Usage["output_tokens"]), ReasoningTokens: int64(turn.Usage["reasoning_output_tokens"])}
 				}
-				_ = cmd.Process.Kill()
-				_ = cmd.Wait()
+				stopProcess()
 				return provider.TurnResult{Text: answer.String(), Cursor: cursor, Usage: usage}, nil
 			}
 		}
+	}
+}
+
+func normalizeAppServerItemType(kind string) string {
+	switch kind {
+	case "agentMessage":
+		return "agent_message"
+	case "commandExecution":
+		return "command_execution"
+	case "fileChange":
+		return "file_change"
+	case "mcpToolCall":
+		return "mcp_tool_call"
+	case "userMessage":
+		return "user_message"
+	case "systemMessage":
+		return "system_message"
+	default:
+		return kind
 	}
 }

@@ -197,8 +197,11 @@ func TestMCPServerExposesDirectTelegramTools(t *testing.T) {
 		t.Fatalf("MCP tools = %#v", tools.Tools)
 	}
 	listed, err := clientSession.CallTool(context.Background(), &mcp.CallToolParams{Name: "list_bots"})
-	if err != nil || listed.GetError() != nil {
+	if err != nil || listed.GetError() != nil || listed.StructuredContent == nil {
 		t.Fatalf("list_bots result = %#v, %v", listed, err)
+	}
+	if _, ok := listed.StructuredContent.(map[string]any); !ok {
+		t.Fatalf("list_bots structuredContent = %T (%#v), want JSON object", listed.StructuredContent, listed.StructuredContent)
 	}
 	sent, err := clientSession.CallTool(context.Background(), &mcp.CallToolParams{Name: "send_message", Arguments: map[string]any{"bot_id": "helper_bot", "message": "hello"}})
 	if err != nil || sent.IsError {

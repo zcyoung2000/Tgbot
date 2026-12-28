@@ -266,6 +266,10 @@ func sentMessageIDFromUpdates(updates []tg.UpdateClass) int {
 
 type listBotsInput struct{}
 
+type ListBotsResult struct {
+	Bots []Bot `json:"bots"`
+}
+
 type sendMessageInput struct {
 	BotID   string `json:"bot_id" jsonschema:"Bot ID or username returned by list_bots"`
 	Message string `json:"message" jsonschema:"Text to send directly to the selected Telegram Bot"`
@@ -285,9 +289,15 @@ func NewServer(service *Service) (*mcp.Server, error) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "list_bots",
 		Description: "List all Telegram Bots managed by the logged-in Telegram account.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ listBotsInput) (*mcp.CallToolResult, []Bot, error) {
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ listBotsInput) (*mcp.CallToolResult, ListBotsResult, error) {
 		bots, err := service.ListBots(ctx)
-		return nil, bots, err
+		if err != nil {
+			return nil, ListBotsResult{}, err
+		}
+		if bots == nil {
+			bots = []Bot{}
+		}
+		return nil, ListBotsResult{Bots: bots}, nil
 	})
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "send_message",

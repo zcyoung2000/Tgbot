@@ -6,56 +6,78 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
 	"tgbot/internal/provider"
 	"tgbot/internal/provider/antigravity"
 
+	tg "github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
 )
 
 const (
-	providerButtonPrefix = "Provider · "
-	modelButtonPrefix    = "Model · "
-	hideMenuButton       = "Hide menu"
-	backButton           = "← Back"
-	cancelButton         = "Cancel"
-	defaultModelButton   = "Use provider default"
-	enterModelButton     = "Enter model ID"
-	previousPageButton   = "← Previous models"
-	nextPageButton       = "More models →"
-	modelsPerPage        = 10
+	modelsPerPage = 8
+
+	cbMenu        = "ctl:menu"
+	cbClose       = "ctl:close"
+	cbProvider    = "ctl:prov"
+	cbSetProvider = "ctl:sp:"
+	cbSetAgyAcct  = "ctl:spa:"
+	cbModelsPage  = "ctl:mod:"
+	cbSetModel    = "ctl:sm:"
+	cbSetModelIdx = "ctl:smi:"
+	cbDefaultMod  = "ctl:sm_def"
+	cbCustomMod   = "ctl:sm_custom"
+	cbStatus      = "ctl:status"
+	cbQueue       = "ctl:queue"
+	cbQueueCancel = "ctl:qcancel:"
+	cbUsage       = "ctl:usage"
+	cbStopJob     = "ctl:stop:"
 )
 
 type controlMenuState struct {
-	mode            string
-	providerChoices map[string]providerChoice
-	modelChoices    map[string]string
-	models          []provider.Model
-	modelPage       int
-	modelProvider   string
-	modelAccountID  string
+	mode           string
+	models         []provider.Model
+	modelProvider  string
+	modelAccountID string
 }
 
-type providerChoice struct {
-	name      string
-	accountID string
-}
-
-func (r *Runtime) mainKeyboard(ctx context.Context) models.ReplyKeyboardMarkup {
+func (r *Runtime) mainKeyboard(ctx context.Context) models.InlineKeyboardMarkup {
 	selected, model := r.selection(ctx)
 	selected = r.providerDisplayName(ctx, selected)
 	if model == "" {
 		model = "default"
 	}
-	return models.ReplyKeyboardMarkup{
-		Keyboard: [][]models.KeyboardButton{
-			{{Text: providerButtonPrefix + selected}, {Text: modelButtonPrefix + shortLabel(model, 30)}},
-			{{Text: hideMenuButton}},
+	var rows [][]models.InlineKeyboardButton
+	if r.webAppURL != "" {
+		rows = append(rows, []models.InlineKeyboardButton{
+			{Text: "Dashboard", WebApp: &models.WebAppInfo{URL: r.webAppURL}},
+		})
+	}
+	rows = append(rows,
+		[]models.InlineKeyboardButton{
+			{Text: "Provider · " + shortLabel(selected, 24), CallbackData: cbProvider},
+			{Text: "Model · " + shortLabel(model, 24), CallbackData: cbModelsPage + "0"},
 		},
-		OneTimeKeyboard: true,
-		ResizeKeyboard:  true,
+		[]models.InlineKeyboardButton{
+			{Text: "Status", CallbackData: cbStatus},
+			{Text: "Queue", CallbackData: cbQueue},
+			{Text: "Usage", CallbackData: cbUsage},
+		},
+		[]models.InlineKeyboardButton{
+			{Text: "Close", CallbackData: cbClose},
+		},
+	)
+	return models.InlineKeyboardMarkup{InlineKeyboard: rows}
+}
+
+func stopProgressMarkup(jobID int64) models.InlineKeyboardMarkup {
+	return models.InlineKeyboardMarkup{
+		InlineKeyboard: [][]models.InlineKeyboardButton{
+			{{Text: "Stop", CallbackData: cbStopJob + strconv.FormatInt(jobID, 10)}},
+		},
 	}
 }
 
@@ -65,87 +87,250 @@ func (r *Runtime) clearControlState() {
 	r.controlMu.Unlock()
 }
 
-func (r *Runtime) handleControlText(ctx context.Context, chatID int64, text string) bool {
-	switch {
-	case strings.HasPrefix(text, providerButtonPrefix):
-		r.showProviderMenu(ctx, chatID)
-		return true
-	case strings.HasPrefix(text, modelButtonPrefix):
-		r.showModelMenu(ctx, chatID)
-		return true
-	case text == hideMenuButton:
-		r.clearControlState()
-		_, _ = r.sendRichMessage(ctx, chatID, plainRichMessage("Menu hidden. Use /menu to show it again."), models.ReplyKeyboardRemove{RemoveKeyboard: true})
-		return true
+func (r *Runtime) answerCallback(ctx context.Context, callbackID, text string) {
+	if callbackID == "" {
+		return
 	}
+	_ = r.telegramRequest(ctx, r.config.OwnerID, func(requestCtx context.Context) error {
+		_, err := r.telegram.AnswerCallbackQuery(requestCtx, &tg.AnswerCallbackQueryParams{
+			CallbackQueryID: callbackID,
+			Text:            text,
+		})
+		return err
+	})
+}
 
+func (r *Runtime) editControlMessage(ctx context.Context, chatID int64, messageID int, text string, markup models.ReplyMarkup) {
+	message := plainRichMessage(text)
+	if messageID <= 0 {
+		_, _ = r.sendRichMessage(ctx, chatID, message, markup)
+		return
+	}
+	err := r.telegramRequest(ctx, chatID, func(requestCtx context.Context) error {
+		_, editErr := r.telegram.EditMessageText(requestCtx, &tg.EditMessageTextParams{
+			ChatID:      chatID,
+			MessageID:   messageID,
+			RichMessage: &message,
+			ReplyMarkup: markup,
+		})
+		return editErr
+	})
+	if err != nil {
+		// Fall back to sending a fresh message if the original cannot be edited.
+		_, _ = r.sendRichMessage(ctx, chatID, message, markup)
+	}
+}
+
+func (r *Runtime) handleCallbackQuery(ctx context.Context, cb *models.CallbackQuery) {
+	if cb == nil || cb.From.ID != r.config.OwnerID {
+		return
+	}
+	msg := cb.Message.Message
+	if msg == nil || msg.Chat.Type != "private" {
+		return
+	}
+	chatID := msg.Chat.ID
+	messageID := msg.ID
+	data := cb.Data
+
+	switch {
+	case data == cbMenu:
+		r.clearControlState()
+		r.answerCallback(ctx, cb.ID, "")
+		selected, model := r.selection(ctx)
+		text := fmt.Sprintf("Ready. Provider: %s\nModel: %s\nUse the controls below to manage this Bot.", r.providerDisplayName(ctx, selected), modelLabel(model))
+		r.editControlMessage(ctx, chatID, messageID, text, r.mainKeyboard(ctx))
+
+	case data == cbClose:
+		r.clearControlState()
+		r.answerCallback(ctx, cb.ID, "Closed")
+		r.editControlMessage(ctx, chatID, messageID, "Menu closed. Use /menu to show it again.", nil)
+
+	case data == cbProvider:
+		r.answerCallback(ctx, cb.ID, "")
+		r.showProviderMenuAt(ctx, chatID, messageID)
+
+	case strings.HasPrefix(data, cbSetProvider):
+		target := provider.CanonicalName(strings.TrimPrefix(data, cbSetProvider))
+		if target == "" {
+			r.answerCallback(ctx, cb.ID, "Unsupported provider")
+			return
+		}
+		reply := r.applyMenuProviderResult(ctx, target, "")
+		r.answerCallback(ctx, cb.ID, "Updated")
+		r.editControlMessage(ctx, chatID, messageID, reply, r.mainKeyboard(ctx))
+
+	case strings.HasPrefix(data, cbSetAgyAcct):
+		prefix := strings.TrimPrefix(data, cbSetAgyAcct)
+		accountID := ""
+		if prefix != "default" {
+			accounts, err := antigravity.Accounts(r.serviceDataDir)
+			if err != nil {
+				r.answerCallback(ctx, cb.ID, "Account error")
+				r.editControlMessage(ctx, chatID, messageID, "Could not load Antigravity accounts: "+err.Error(), r.mainKeyboard(ctx))
+				return
+			}
+			found := false
+			for _, acct := range accounts {
+				if acct.ID != "" && (acct.ID == prefix || strings.HasPrefix(acct.ID, prefix)) {
+					accountID = acct.ID
+					found = true
+					break
+				}
+			}
+			if !found {
+				r.answerCallback(ctx, cb.ID, "Account not found")
+				r.editControlMessage(ctx, chatID, messageID, "That Antigravity account is no longer available.", r.mainKeyboard(ctx))
+				return
+			}
+		}
+		reply := r.applyMenuProviderResult(ctx, "antigravity", accountID)
+		r.answerCallback(ctx, cb.ID, "Updated")
+		r.editControlMessage(ctx, chatID, messageID, reply, r.mainKeyboard(ctx))
+
+	case strings.HasPrefix(data, cbModelsPage):
+		page, err := strconv.Atoi(strings.TrimPrefix(data, cbModelsPage))
+		if err != nil || page < 0 {
+			page = 0
+		}
+		r.answerCallback(ctx, cb.ID, "")
+		r.showModelMenuAt(ctx, chatID, messageID, page)
+
+	case strings.HasPrefix(data, cbSetModel):
+		modelID := strings.TrimPrefix(data, cbSetModel)
+		selected, _ := r.selection(ctx)
+		accountID := ""
+		if selected == "antigravity" {
+			accountID = r.safeAntigravityAccount(ctx)
+		}
+		reply := r.applyMenuModelResult(ctx, selected, accountID, modelID)
+		r.answerCallback(ctx, cb.ID, "Model updated")
+		r.editControlMessage(ctx, chatID, messageID, reply, r.mainKeyboard(ctx))
+
+	case strings.HasPrefix(data, cbSetModelIdx):
+		rest := strings.TrimPrefix(data, cbSetModelIdx)
+		pageStr, idxStr, ok := strings.Cut(rest, ":")
+		page, err1 := strconv.Atoi(pageStr)
+		idx, err2 := strconv.Atoi(idxStr)
+		if !ok || err1 != nil || err2 != nil || page < 0 || idx < 0 {
+			r.answerCallback(ctx, cb.ID, "Invalid selection")
+			return
+		}
+		selected, _ := r.selection(ctx)
+		accountID := ""
+		if selected == "antigravity" {
+			accountID = r.safeAntigravityAccount(ctx)
+		}
+		r.controlMu.Lock()
+		modelsList := r.control.models
+		sameTarget := r.control.modelProvider == selected && r.control.modelAccountID == accountID
+		r.controlMu.Unlock()
+		if !sameTarget || len(modelsList) == 0 {
+			modelsList, _ = r.loadModelCatalog(ctx, selected, accountID)
+			r.controlMu.Lock()
+			r.control.models = modelsList
+			r.control.modelProvider = selected
+			r.control.modelAccountID = accountID
+			r.controlMu.Unlock()
+		}
+		absIdx := page*modelsPerPage + idx
+		if absIdx < 0 || absIdx >= len(modelsList) {
+			r.answerCallback(ctx, cb.ID, "Catalog changed; reopening")
+			r.showModelMenuAt(ctx, chatID, messageID, 0)
+			return
+		}
+		reply := r.applyMenuModelResult(ctx, selected, accountID, modelsList[absIdx].ID)
+		r.answerCallback(ctx, cb.ID, "Model updated")
+		r.editControlMessage(ctx, chatID, messageID, reply, r.mainKeyboard(ctx))
+
+	case data == cbDefaultMod:
+		selected, _ := r.selection(ctx)
+		accountID := ""
+		if selected == "antigravity" {
+			accountID = r.safeAntigravityAccount(ctx)
+		}
+		reply := r.applyMenuModelResult(ctx, selected, accountID, "")
+		r.answerCallback(ctx, cb.ID, "Default model")
+		r.editControlMessage(ctx, chatID, messageID, reply, r.mainKeyboard(ctx))
+
+	case data == cbCustomMod:
+		selected, _ := r.selection(ctx)
+		accountID := ""
+		if selected == "antigravity" {
+			accountID = r.safeAntigravityAccount(ctx)
+		}
+		r.controlMu.Lock()
+		r.control = controlMenuState{mode: "custom-model", modelProvider: selected, modelAccountID: accountID}
+		r.controlMu.Unlock()
+		r.answerCallback(ctx, cb.ID, "")
+		markup := models.InlineKeyboardMarkup{
+			InlineKeyboard: [][]models.InlineKeyboardButton{
+				{{Text: "Use provider default", CallbackData: cbDefaultMod}, {Text: "Cancel", CallbackData: cbMenu}},
+			},
+		}
+		r.editControlMessage(ctx, chatID, messageID, "Send a model ID (one line, up to 128 characters) for the selected provider.", markup)
+
+	case data == cbStatus:
+		r.answerCallback(ctx, cb.ID, "")
+		r.editControlMessage(ctx, chatID, messageID, r.formatStatus(ctx), r.mainKeyboard(ctx))
+
+	case data == cbQueue:
+		r.answerCallback(ctx, cb.ID, "")
+		text, markup := r.queueView(ctx)
+		r.editControlMessage(ctx, chatID, messageID, text, markup)
+
+	case strings.HasPrefix(data, cbQueueCancel):
+		jobID, err := strconv.ParseInt(strings.TrimPrefix(data, cbQueueCancel), 10, 64)
+		if err != nil {
+			r.answerCallback(ctx, cb.ID, "Invalid job ID")
+			return
+		}
+		cancelled, err := r.store.CancelQueuedJob(ctx, jobID)
+		if err != nil {
+			r.answerCallback(ctx, cb.ID, "Cancel failed")
+			return
+		}
+		if cancelled {
+			r.answerCallback(ctx, cb.ID, fmt.Sprintf("Cancelled #%d", jobID))
+		} else {
+			r.answerCallback(ctx, cb.ID, "Job is no longer queued")
+		}
+		text, markup := r.queueView(ctx)
+		r.editControlMessage(ctx, chatID, messageID, text, markup)
+
+	case data == cbUsage:
+		r.answerCallback(ctx, cb.ID, "")
+		r.editControlMessage(ctx, chatID, messageID, r.formatUsage(ctx, ""), r.mainKeyboard(ctx))
+
+	case strings.HasPrefix(data, cbStopJob):
+		jobID, err := strconv.ParseInt(strings.TrimPrefix(data, cbStopJob), 10, 64)
+		if err != nil {
+			r.answerCallback(ctx, cb.ID, "Invalid job ID")
+			return
+		}
+		stopped := r.requestStopJob(jobID)
+		if stopped {
+			r.answerCallback(ctx, cb.ID, "Stopping task...")
+		} else {
+			r.answerCallback(ctx, cb.ID, "Task is no longer running.")
+		}
+
+	default:
+		r.answerCallback(ctx, cb.ID, "Unknown action")
+	}
+}
+
+func (r *Runtime) handleControlText(ctx context.Context, chatID int64, text string) bool {
 	r.controlMu.Lock()
 	state := r.control
-	if state.mode == "provider" {
-		if target, ok := state.providerChoices[text]; ok {
-			r.control = controlMenuState{}
-			r.controlMu.Unlock()
-			r.applyMenuProvider(ctx, chatID, target.name, target.accountID)
-			return true
-		}
-	}
-	if state.mode == "models" {
-		if modelID, ok := state.modelChoices[text]; ok {
-			targetProvider, accountID := state.modelProvider, state.modelAccountID
-			r.control = controlMenuState{}
-			r.controlMu.Unlock()
-			r.applyMenuModel(ctx, chatID, targetProvider, accountID, modelID)
-			return true
-		}
-		if text == defaultModelButton {
-			targetProvider, accountID := state.modelProvider, state.modelAccountID
-			r.control = controlMenuState{}
-			r.controlMu.Unlock()
-			r.applyMenuModel(ctx, chatID, targetProvider, accountID, "")
-			return true
-		}
-		if text == enterModelButton {
-			r.control.mode = "custom-model"
-			r.control.modelChoices = nil
-			r.controlMu.Unlock()
-			markup := models.ReplyKeyboardMarkup{
-				Keyboard:              [][]models.KeyboardButton{{{Text: defaultModelButton}, {Text: cancelButton}}},
-				OneTimeKeyboard:       true,
-				ResizeKeyboard:        true,
-				InputFieldPlaceholder: "Enter model ID",
-			}
-			_, _ = r.sendRichMessage(ctx, chatID, plainRichMessage("Send a model ID from the selected CLI/provider."), markup)
-			return true
-		}
-		if text == nextPageButton || text == previousPageButton {
-			page := state.modelPage
-			if text == nextPageButton {
-				page++
-			} else if page > 0 {
-				page--
-			}
-			r.controlMu.Unlock()
-			r.showModelPage(ctx, chatID, page)
-			return true
-		}
-	}
-	if state.mode == "custom-model" && text == defaultModelButton {
-		targetProvider, accountID := state.modelProvider, state.modelAccountID
-		r.control = controlMenuState{}
-		r.controlMu.Unlock()
-		r.applyMenuModel(ctx, chatID, targetProvider, accountID, "")
-		return true
-	}
-	if text == backButton || text == cancelButton {
-		r.control = controlMenuState{}
-		r.controlMu.Unlock()
-		_, _ = r.sendRichMessage(ctx, chatID, plainRichMessage("Provider and model unchanged."), r.mainKeyboard(ctx))
-		return true
-	}
 	if state.mode == "custom-model" && !strings.HasPrefix(text, "/") {
 		targetProvider, accountID := state.modelProvider, state.modelAccountID
 		r.control = controlMenuState{}
 		r.controlMu.Unlock()
+		if strings.EqualFold(strings.TrimSpace(text), "cancel") {
+			_, _ = r.sendRichMessage(ctx, chatID, plainRichMessage("Model unchanged."), r.mainKeyboard(ctx))
+			return true
+		}
 		r.applyMenuModel(ctx, chatID, targetProvider, accountID, strings.TrimSpace(text))
 		return true
 	}
@@ -157,206 +342,226 @@ func (r *Runtime) handleControlText(ctx context.Context, chatID int64, text stri
 }
 
 func (r *Runtime) showProviderMenu(ctx context.Context, chatID int64) {
+	r.showProviderMenuAt(ctx, chatID, 0)
+}
+
+func (r *Runtime) showProviderMenuAt(ctx context.Context, chatID int64, messageID int) {
 	selected, _ := r.selection(ctx)
 	selectedAccountID := ""
 	if selected == "antigravity" {
-		selectedAccountID = selectedAntigravityAccount(ctx, r.store)
+		selectedAccountID = r.safeAntigravityAccount(ctx)
 	}
-	providers := make([]providerChoice, 0, len(provider.SupportedNames()))
-	choices := make(map[string]providerChoice)
+	var rows [][]models.InlineKeyboardButton
+	var currentRow []models.InlineKeyboardButton
+	pushButton := func(btn models.InlineKeyboardButton) {
+		currentRow = append(currentRow, btn)
+		if len(currentRow) == 2 {
+			rows = append(rows, currentRow)
+			currentRow = nil
+		}
+	}
+
+	count := 0
 	for _, name := range provider.SupportedNames() {
 		canonical := provider.CanonicalName(name)
 		if canonical == "antigravity" {
 			continue
 		}
-		if _, err := newProvider(name, r.dataDir); err != nil {
+		if !provider.Available(name) {
 			continue
 		}
-		providers = append(providers, providerChoice{name: canonical})
+		label := displayProviderName(canonical)
+		if canonical == selected {
+			label = "✓ " + label
+		}
+		pushButton(models.InlineKeyboardButton{Text: label, CallbackData: cbSetProvider + canonical})
+		count++
 	}
 	agyAccounts, err := antigravity.Accounts(r.serviceDataDir)
 	if err != nil {
-		r.sendProviderError(ctx, chatID, "Could not load Antigravity accounts: "+err.Error())
+		r.editControlMessage(ctx, chatID, messageID, "Could not load Antigravity accounts: "+err.Error(), r.mainKeyboard(ctx))
 		return
 	}
-	if _, err := newProvider("agy", r.dataDir); err == nil {
+	if provider.Available("agy") {
 		for _, account := range agyAccounts {
-			providers = append(providers, providerChoice{name: "antigravity", accountID: account.ID})
-		}
-	}
-	keyboard := make([][]models.KeyboardButton, 0, (len(providers)+1)/2+1)
-	for index := 0; index < len(providers); index += 2 {
-		row := make([]models.KeyboardButton, 0, 2)
-		for _, choice := range providers[index:min(index+2, len(providers))] {
-			label := displayProviderName(choice.name)
-			if choice.name == "antigravity" {
-				for _, account := range agyAccounts {
-					if account.ID == choice.accountID {
-						label = "agy · " + account.Name
-						break
-					}
-				}
-			}
-			if choice.name == selected && choice.accountID == selectedAccountID {
+			label := "agy · " + shortLabel(account.Name, 24)
+			if selected == "antigravity" && selectedAccountID == account.ID {
 				label = "✓ " + label
 			}
-			choices[label] = choice
-			row = append(row, models.KeyboardButton{Text: label})
+			cbKey := "default"
+			if account.ID != "" {
+				cbKey = account.ID
+				if len(cbKey) > 16 {
+					cbKey = cbKey[:16]
+				}
+			}
+			pushButton(models.InlineKeyboardButton{Text: label, CallbackData: cbSetAgyAcct + cbKey})
+			count++
 		}
-		keyboard = append(keyboard, row)
 	}
-	keyboard = append(keyboard, []models.KeyboardButton{{Text: backButton}})
-	r.controlMu.Lock()
-	r.control = controlMenuState{mode: "provider", providerChoices: choices}
-	r.controlMu.Unlock()
-	if len(providers) == 0 {
-		r.clearControlState()
-		_, _ = r.sendRichMessage(ctx, chatID, plainRichMessage("No supported provider CLI is available on this service PATH."), r.mainKeyboard(ctx))
+	if len(currentRow) > 0 {
+		rows = append(rows, currentRow)
+	}
+	if count == 0 {
+		r.editControlMessage(ctx, chatID, messageID, "No supported provider CLI is available on this service PATH.", r.mainKeyboard(ctx))
 		return
 	}
-	markup := models.ReplyKeyboardMarkup{Keyboard: keyboard, OneTimeKeyboard: true, ResizeKeyboard: true}
-	_, _ = r.sendRichMessage(ctx, chatID, plainRichMessage("Choose a provider and, for agy, the Google account."), markup)
+	rows = append(rows, []models.InlineKeyboardButton{{Text: "← Back", CallbackData: cbMenu}})
+	markup := models.InlineKeyboardMarkup{InlineKeyboard: rows}
+	r.editControlMessage(ctx, chatID, messageID, "Choose a provider and, for agy, the Google account.", markup)
 }
 
-func (r *Runtime) showModelMenu(ctx context.Context, chatID int64) {
-	selected, _ := r.selection(ctx)
-	agyAccountID := ""
-	if selected == "antigravity" {
-		agyAccountID = selectedAntigravityAccount(ctx, r.store)
-	}
+func (r *Runtime) loadModelCatalog(ctx context.Context, selected, agyAccountID string) ([]provider.Model, error) {
 	if selected == "pi" {
 		if _, err := preparePiAgentProfile(r.dataDir); err != nil {
-			r.showCustomModelInput(ctx, chatID, selected, agyAccountID, "Could not prepare the Pi agent profile. Enter a model ID or choose the provider default.")
-			return
+			return nil, err
 		}
 	}
 	adapter, err := newProviderForAccount(selected, r.dataDir, r.serviceDataDir, agyAccountID)
 	if err != nil {
-		r.showCustomModelInput(ctx, chatID, selected, agyAccountID, "The selected provider is unavailable. Enter a model ID or choose the provider default.")
-		return
+		return nil, err
 	}
 	catalog, ok := adapter.(provider.ModelCatalog)
 	if !ok {
-		r.showCustomModelInput(ctx, chatID, selected, agyAccountID, "This provider does not expose a model catalog. Enter a model ID or choose the provider default.")
-		return
+		return nil, fmt.Errorf("provider %s does not expose a model catalog", selected)
 	}
 	lookupCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	available, err := catalog.Models(lookupCtx, r.config.Workspace)
-	if err != nil {
-		slog.Warn("load provider model catalog", "bot", r.config.ID, "provider", selected, "error", r.redact(err.Error()))
-		r.showCustomModelInput(ctx, chatID, selected, agyAccountID, "Could not load the provider model catalog. Enter a model ID or choose the provider default.")
-		return
+	return catalog.Models(lookupCtx, r.config.Workspace)
+}
+
+func (r *Runtime) showModelMenu(ctx context.Context, chatID int64) {
+	r.showModelMenuAt(ctx, chatID, 0, 0)
+}
+
+func (r *Runtime) showModelMenuAt(ctx context.Context, chatID int64, messageID int, page int) {
+	selected, _ := r.selection(ctx)
+	agyAccountID := ""
+	if selected == "antigravity" {
+		agyAccountID = r.safeAntigravityAccount(ctx)
 	}
+	var available []provider.Model
 	r.controlMu.Lock()
-	r.control = controlMenuState{mode: "models", models: available, modelProvider: selected, modelAccountID: agyAccountID}
+	if page > 0 && r.control.modelProvider == selected && r.control.modelAccountID == agyAccountID && len(r.control.models) > 0 {
+		available = r.control.models
+	}
 	r.controlMu.Unlock()
 	if len(available) == 0 {
-		r.showCustomModelInput(ctx, chatID, selected, agyAccountID, "No model catalog was returned. Enter a model ID or choose the provider default.")
+		var err error
+		available, err = r.loadModelCatalog(ctx, selected, agyAccountID)
+		if err != nil {
+			slog.Warn("load provider model catalog", "bot", r.config.ID, "provider", selected, "error", r.redact(err.Error()))
+			r.showCustomModelInputAt(ctx, chatID, messageID, selected, agyAccountID, "Could not load the provider model catalog. Enter a model ID or choose the provider default.")
+			return
+		}
+	}
+	if len(available) == 0 {
+		r.showCustomModelInputAt(ctx, chatID, messageID, selected, agyAccountID, "No model catalog was returned. Enter a model ID or choose the provider default.")
 		return
 	}
-	r.showModelPage(ctx, chatID, 0)
-}
-
-func (r *Runtime) showCustomModelInput(ctx context.Context, chatID int64, selected, accountID, message string) {
 	r.controlMu.Lock()
-	r.control = controlMenuState{mode: "models", modelProvider: selected, modelAccountID: accountID}
+	r.control = controlMenuState{models: available, modelProvider: selected, modelAccountID: agyAccountID}
 	r.controlMu.Unlock()
-	markup := models.ReplyKeyboardMarkup{
-		Keyboard:        [][]models.KeyboardButton{{{Text: enterModelButton}, {Text: defaultModelButton}}, {{Text: backButton}}},
-		OneTimeKeyboard: true,
-		ResizeKeyboard:  true,
-	}
-	_, _ = r.sendRichMessage(ctx, chatID, plainRichMessage(message), markup)
+	r.showModelPageAt(ctx, chatID, messageID, selected, agyAccountID, available, page)
 }
 
-func (r *Runtime) showModelPage(ctx context.Context, chatID int64, page int) {
+func (r *Runtime) showCustomModelInputAt(ctx context.Context, chatID int64, messageID int, selected, accountID, message string) {
 	r.controlMu.Lock()
-	state := r.control
+	r.control = controlMenuState{mode: "custom-model", modelProvider: selected, modelAccountID: accountID}
+	r.controlMu.Unlock()
+	markup := models.InlineKeyboardMarkup{
+		InlineKeyboard: [][]models.InlineKeyboardButton{
+			{{Text: "Enter model ID", CallbackData: cbCustomMod}, {Text: "Use provider default", CallbackData: cbDefaultMod}},
+			{{Text: "← Back", CallbackData: cbMenu}},
+		},
+	}
+	r.editControlMessage(ctx, chatID, messageID, message, markup)
+}
+
+func (r *Runtime) showModelPageAt(ctx context.Context, chatID int64, messageID int, providerName, accountID string, modelsList []provider.Model, page int) {
 	if page < 0 {
 		page = 0
 	}
-	maxPage := (len(state.models) - 1) / modelsPerPage
+	maxPage := (len(modelsList) - 1) / modelsPerPage
 	if maxPage < 0 {
 		maxPage = 0
 	}
 	if page > maxPage {
 		page = maxPage
 	}
-	state.modelPage = page
-	state.modelChoices = make(map[string]string)
-	r.control = state
-	r.controlMu.Unlock()
-
-	selectedModel, _ := r.modelForProvider(ctx, state.modelProvider, state.modelAccountID)
+	selectedModel, _ := r.modelForProvider(ctx, providerName, accountID)
 	start := page * modelsPerPage
-	end := min(start+modelsPerPage, len(state.models))
-	keyboard := make([][]models.KeyboardButton, 0, end-start+5)
+	end := min(start+modelsPerPage, len(modelsList))
+	rows := make([][]models.InlineKeyboardButton, 0, end-start+4)
 	for index := start; index < end; index++ {
-		model := state.models[index]
+		model := modelsList[index]
 		name := model.Name
 		if name == "" {
 			name = model.ID
 		}
-		label := fmt.Sprintf("%d · %s", index+1, shortLabel(name, 48))
+		label := fmt.Sprintf("%d · %s", index+1, shortLabel(name, 42))
 		if selectedModel == model.ID {
 			label = "✓ " + label
 		}
-		state.modelChoices[label] = model.ID
-		keyboard = append(keyboard, []models.KeyboardButton{{Text: label}})
+		cbData := cbSetModel + model.ID
+		if len(cbData) > 64 {
+			cbData = fmt.Sprintf("%s%d:%d", cbSetModelIdx, page, index-start)
+		}
+		rows = append(rows, []models.InlineKeyboardButton{{Text: label, CallbackData: cbData}})
 	}
+	var nav []models.InlineKeyboardButton
 	if page > 0 {
-		keyboard = append(keyboard, []models.KeyboardButton{{Text: previousPageButton}})
+		nav = append(nav, models.InlineKeyboardButton{Text: "← Prev", CallbackData: cbModelsPage + strconv.Itoa(page-1)})
 	}
 	if page < maxPage {
-		keyboard = append(keyboard, []models.KeyboardButton{{Text: nextPageButton}})
+		nav = append(nav, models.InlineKeyboardButton{Text: "Next →", CallbackData: cbModelsPage + strconv.Itoa(page+1)})
 	}
-	keyboard = append(keyboard, []models.KeyboardButton{{Text: enterModelButton}})
-	keyboard = append(keyboard, []models.KeyboardButton{{Text: defaultModelButton}})
-	keyboard = append(keyboard, []models.KeyboardButton{{Text: backButton}})
-	r.controlMu.Lock()
-	r.control.modelChoices = state.modelChoices
-	r.controlMu.Unlock()
-	markup := models.ReplyKeyboardMarkup{Keyboard: keyboard, OneTimeKeyboard: true, ResizeKeyboard: true}
-	_, _ = r.sendRichMessage(ctx, chatID, plainRichMessage(fmt.Sprintf("Choose a model reported by %s · page %d of %d.", r.providerDisplayName(ctx, state.modelProvider), page+1, maxPage+1)), markup)
+	if len(nav) > 0 {
+		rows = append(rows, nav)
+	}
+	rows = append(rows, []models.InlineKeyboardButton{
+		{Text: "Enter model ID", CallbackData: cbCustomMod},
+		{Text: "Default", CallbackData: cbDefaultMod},
+	})
+	rows = append(rows, []models.InlineKeyboardButton{{Text: "← Back", CallbackData: cbMenu}})
+	markup := models.InlineKeyboardMarkup{InlineKeyboard: rows}
+	r.editControlMessage(ctx, chatID, messageID, fmt.Sprintf("Choose a model reported by %s · page %d of %d.", r.providerDisplayNameForAccount(providerName, accountID), page+1, maxPage+1), markup)
 }
 
 func (r *Runtime) applyMenuProvider(ctx context.Context, chatID int64, target, accountID string) {
+	reply := r.applyMenuProviderResult(ctx, target, accountID)
+	_, _ = r.sendRichMessage(ctx, chatID, plainRichMessage(reply), r.mainKeyboard(ctx))
+}
+
+func (r *Runtime) applyMenuProviderResult(ctx context.Context, target, accountID string) string {
 	current, _ := r.selection(ctx)
 	currentAccountID := ""
 	if current == "antigravity" {
-		currentAccountID = selectedAntigravityAccount(ctx, r.store)
+		currentAccountID = r.safeAntigravityAccount(ctx)
 	}
 	if current == target && currentAccountID == accountID {
-		_, _ = r.sendRichMessage(ctx, chatID, plainRichMessage("Provider is already "+r.providerDisplayName(ctx, current)+"."), r.mainKeyboard(ctx))
-		return
+		return "Provider is already " + r.providerDisplayNameForAccount(current, currentAccountID) + "."
 	}
 	if _, err := newProviderForAccount(target, r.dataDir, r.serviceDataDir, accountID); err != nil {
-		r.sendProviderError(ctx, chatID, "Provider unavailable: "+err.Error())
-		return
+		return "Provider unavailable: " + err.Error()
 	}
 	model, err := r.modelForProvider(ctx, target, accountID)
 	if err != nil {
-		r.sendProviderError(ctx, chatID, "Could not load model selection.")
-		return
+		return "Could not load model selection."
 	}
-	agyHome, err := antigravity.ProfileDirectory(r.serviceDataDir, accountID)
-	if target != "antigravity" {
-		agyHome = ""
-		err = nil
-	}
-	if err != nil {
-		r.sendProviderError(ctx, chatID, "Could not load the selected Antigravity account.")
-		return
+	agyHome := ""
+	if target == "antigravity" {
+		agyHome, err = antigravity.ProfileDirectory(r.serviceDataDir, accountID)
+		if err != nil {
+			return "Could not load the selected Antigravity account."
+		}
 	}
 	if err := checkProviderAuthentication(target, model, agyHome); err != nil {
-		r.sendProviderError(ctx, chatID, "Provider authentication check failed: "+r.redact(err.Error()))
-		return
+		return "Provider authentication check failed: " + r.redact(err.Error())
 	}
 	if target == "pi" && !r.isProviderTurnActive("pi") {
 		if err := removePiSession(r.dataDir); err != nil {
-			r.sendProviderError(ctx, chatID, "Could not start a fresh Pi session: "+err.Error())
-			return
+			return "Could not start a fresh Pi session: " + err.Error()
 		}
 	}
 	if target == "antigravity" {
@@ -365,10 +570,9 @@ func (r *Runtime) applyMenuProvider(ctx context.Context, chatID int64, target, a
 		err = r.store.SwitchProvider(ctx, target)
 	}
 	if err != nil {
-		r.sendProviderError(ctx, chatID, "Could not save provider selection.")
-		return
+		return "Could not save provider selection."
 	}
-	_, _ = r.sendRichMessage(ctx, chatID, plainRichMessage("Provider switched to "+r.providerDisplayNameForAccount(target, accountID)+". The next task will use the saved conversation history."), r.mainKeyboard(ctx))
+	return "Provider switched to " + r.providerDisplayNameForAccount(target, accountID) + ". The next task will use the saved conversation history."
 }
 
 func removePiSession(dataDir string) error {
@@ -380,9 +584,13 @@ func removePiSession(dataDir string) error {
 }
 
 func (r *Runtime) applyMenuModel(ctx context.Context, chatID int64, providerName, accountID, model string) {
+	reply := r.applyMenuModelResult(ctx, providerName, accountID, model)
+	_, _ = r.sendRichMessage(ctx, chatID, plainRichMessage(reply), r.mainKeyboard(ctx))
+}
+
+func (r *Runtime) applyMenuModelResult(ctx context.Context, providerName, accountID, model string) string {
 	if len([]rune(model)) > 128 || strings.ContainsAny(model, "\r\n") {
-		_, _ = r.sendRichMessage(ctx, chatID, plainRichMessage("Model ID must be at most 128 characters on one line. Try again."), r.mainKeyboard(ctx))
-		return
+		return "Model ID must be at most 128 characters on one line. Try again."
 	}
 	var err error
 	key := modelStateKey(providerName, accountID)
@@ -392,21 +600,19 @@ func (r *Runtime) applyMenuModel(ctx context.Context, chatID int64, providerName
 		err = r.store.SetState(ctx, key, model)
 	}
 	if err != nil {
-		_, _ = r.sendRichMessage(ctx, chatID, plainRichMessage("Could not save model selection."), r.mainKeyboard(ctx))
-		return
+		return "Could not save model selection."
 	}
 	if model == "" {
 		model = "provider default"
 	}
-	_, _ = r.sendRichMessage(ctx, chatID, plainRichMessage(fmt.Sprintf("Using %s · %s for the next task.", r.providerDisplayNameForAccount(providerName, accountID), model)), r.mainKeyboard(ctx))
+	return fmt.Sprintf("Using %s · %s for the next task.", r.providerDisplayNameForAccount(providerName, accountID), model)
 }
 
 func (r *Runtime) providerDisplayName(ctx context.Context, name string) string {
 	if name != "antigravity" {
 		return displayProviderName(name)
 	}
-	accountID := selectedAntigravityAccount(ctx, r.store)
-	return r.providerDisplayNameForAccount(name, accountID)
+	return r.providerDisplayNameForAccount(name, r.safeAntigravityAccount(ctx))
 }
 
 func (r *Runtime) providerDisplayNameForAccount(name, accountID string) string {

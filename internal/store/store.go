@@ -4,9 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -26,6 +29,10 @@ type Job struct {
 	ChatID                    int64
 	MessageID                 int
 	Text                      string
+	Kind                      string
+	Source                    string
+	SourceKey                 string
+	ScheduleRunID             int64
 	Status                    string
 	Answer                    string
 	ProgressMessageID         int
@@ -45,7 +52,74 @@ type Job struct {
 	RecoveryCount             int
 	Files                     []string
 	Usage                     json.RawMessage
+	CreatedAt                 string
 }
+
+type ScheduledTask struct {
+	ID            string
+	Name          string
+	Kind          string // "reminder" or "agent_turn"
+	Payload       string
+	ScheduleKind  string // "once", "interval", or "calendar"
+	ScheduleSpec  string
+	Timezone      string
+	NextRunAt     string // RFC3339Nano UTC
+	Enabled       bool
+	MisfirePolicy string // "run_once" or "skip"
+	OverlapPolicy string // "skip"
+	CreatedAt     string
+	UpdatedAt     string
+}
+
+type ScheduledRun struct {
+	ID             string
+	TaskID         string
+	OccurrenceKey  string
+	ScheduledAt    string
+	TaskName       string
+	Kind           string
+	Payload        string
+	Status         string
+	JobID          int64
+	StartedAt      string
+	FinishedAt     string
+	Error          string
+	DeliveryStatus string
+	CreatedAt      string
+	UpdatedAt      string
+}
+
+type UsageTotals struct {
+	Provider          string
+	Turns             int64
+	InputTokens       int64
+	CachedInputTokens int64
+	CacheWriteTokens  int64
+	OutputTokens      int64
+	ReasoningTokens   int64
+	Cost              float64
+	Currency          string
+}
+
+type UsageReport struct {
+	Total      UsageTotals
+	ByProvider []UsageTotals
+}
+
+type DailyUsage struct {
+	Date         string  `json:"date"`
+	Turns        int64   `json:"turns"`
+	InputTokens  int64   `json:"inputTokens"`
+	OutputTokens int64   `json:"outputTokens"`
+	Cost         float64 `json:"cost"`
+}
+
+type RuntimeMetrics struct {
+	QueuedCount           int
+	UndeliveredCount      int
+	EnabledSchedulesCount int
+}
+
 type Store struct{ db *sql.DB }
 
 func Open(root string) (*Store, error) {
@@ -65,40 +139,44 @@ func Open(root string) (*Store, error) {
 	return s, nil
 }
 
+const currentSchemaVersion = 2
+
 func (s *Store) migrate() error {
-	query := "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;" +
-		"CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, role TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL, update_id INTEGER UNIQUE);" +
+	if _, err := s.db.Exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;"); err != nil {
+		return fmt.Errorf("configure sqlite: %w", err)
+	}
+	var version int
+	if err := s.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		return fmt.Errorf("read sqlite schema version: %w", err)
+	}
+	if version < 1 {
+		if err := s.migrateV1(); err != nil {
+			return err
+		}
+		version = 1
+	}
+	if version < 2 {
+		if err := s.migrateV2(); err != nil {
+			return err
+		}
+	}
+	if version > currentSchemaVersion {
+		return fmt.Errorf("database schema version %d is newer than supported version %d", version, currentSchemaVersion)
+	}
+	return nil
+}
+
+func (s *Store) migrateV1() error {
+	query := "CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, role TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL, update_id INTEGER UNIQUE);" +
 		"CREATE INDEX IF NOT EXISTS messages_created_at ON messages(created_at);" +
 		"CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL);" +
 		"CREATE TABLE IF NOT EXISTS jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, update_id INTEGER NOT NULL UNIQUE, chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, text TEXT NOT NULL, answer TEXT NOT NULL DEFAULT '', files TEXT NOT NULL DEFAULT '[]', usage TEXT NOT NULL DEFAULT 'null', progress_message_id INTEGER NOT NULL DEFAULT 0, delivered INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL CHECK(status IN ('queued','steering','steered','running','completed','failed','cancelled','interrupted')), error TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);" +
 		"CREATE INDEX IF NOT EXISTS jobs_status_id ON jobs(status, id);"
 	if _, err := s.db.Exec(query); err != nil {
-		return fmt.Errorf("migrate sqlite: %w", err)
+		return fmt.Errorf("migrate sqlite v1: %w", err)
 	}
-	columns, err := s.db.Query("PRAGMA table_info(messages)")
-	if err != nil {
-		return fmt.Errorf("inspect message schema: %w", err)
-	}
-	hasUpdateID := false
-	for columns.Next() {
-		var cid, notnull, pk int
-		var name, kind string
-		var defaultValue any
-		if err := columns.Scan(&cid, &name, &kind, &notnull, &defaultValue, &pk); err != nil {
-			columns.Close()
-			return err
-		}
-		if name == "update_id" {
-			hasUpdateID = true
-		}
-	}
-	if err := columns.Close(); err != nil {
+	if err := s.ensureColumn("messages", "update_id", "INTEGER"); err != nil {
 		return err
-	}
-	if !hasUpdateID {
-		if _, err := s.db.Exec("ALTER TABLE messages ADD COLUMN update_id INTEGER"); err != nil {
-			return fmt.Errorf("add message update id: %w", err)
-		}
 	}
 	if _, err := s.db.Exec("CREATE UNIQUE INDEX IF NOT EXISTS messages_update_id ON messages(update_id)"); err != nil {
 		return fmt.Errorf("index update ids: %w", err)
@@ -130,7 +208,11 @@ func (s *Store) migrate() error {
 			return err
 		}
 	}
-	return s.migrateSteerStatuses()
+	if err := s.migrateSteerStatuses(); err != nil {
+		return err
+	}
+	_, err := s.db.Exec("PRAGMA user_version = 1")
+	return err
 }
 
 func (s *Store) migrateSteerStatuses() error {
@@ -161,6 +243,109 @@ func (s *Store) migrateSteerStatuses() error {
 	}
 	if _, err := tx.Exec("CREATE INDEX IF NOT EXISTS jobs_status_id ON jobs(status, id)"); err != nil {
 		return fmt.Errorf("recreate job status index: %w", err)
+	}
+	return tx.Commit()
+}
+
+func (s *Store) migrateV2() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	const v1Columns = "id,update_id,chat_id,message_id,text,answer,files,usage,progress_message_id,delivered,status,error,created_at,updated_at,delivery_text_parts,delivery_rich_parts,delivery_rich_documents_sent,delivery_files_sent,steer_confirmed,recovery_provider,recovery_model,recovery_account_id,recovery_cursor,recovery_count,delivery_attempts,delivery_retry_at,delivery_error"
+	createJobsV2 := `CREATE TABLE jobs_v2 (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		update_id INTEGER UNIQUE,
+		chat_id INTEGER NOT NULL,
+		message_id INTEGER NOT NULL,
+		text TEXT NOT NULL,
+		kind TEXT NOT NULL DEFAULT 'provider_turn' CHECK(kind IN ('provider_turn','reminder_delivery')),
+		source TEXT NOT NULL DEFAULT 'telegram' CHECK(source IN ('telegram','schedule')),
+		source_key TEXT NOT NULL UNIQUE,
+		schedule_run_id INTEGER NOT NULL DEFAULT 0,
+		answer TEXT NOT NULL DEFAULT '',
+		files TEXT NOT NULL DEFAULT '[]',
+		usage TEXT NOT NULL DEFAULT 'null',
+		progress_message_id INTEGER NOT NULL DEFAULT 0,
+		delivered INTEGER NOT NULL DEFAULT 0,
+		status TEXT NOT NULL CHECK(status IN ('queued','steering','steered','running','completed','failed','cancelled','interrupted')),
+		error TEXT NOT NULL DEFAULT '',
+		created_at TEXT NOT NULL,
+		updated_at TEXT NOT NULL,
+		delivery_text_parts INTEGER NOT NULL DEFAULT 0,
+		delivery_rich_parts INTEGER NOT NULL DEFAULT 0,
+		delivery_rich_documents_sent INTEGER NOT NULL DEFAULT 0,
+		delivery_files_sent INTEGER NOT NULL DEFAULT 0,
+		steer_confirmed INTEGER NOT NULL DEFAULT 0,
+		recovery_provider TEXT NOT NULL DEFAULT '',
+		recovery_model TEXT NOT NULL DEFAULT '',
+		recovery_account_id TEXT NOT NULL DEFAULT '',
+		recovery_cursor TEXT NOT NULL DEFAULT '',
+		recovery_count INTEGER NOT NULL DEFAULT 0,
+		delivery_attempts INTEGER NOT NULL DEFAULT 0,
+		delivery_retry_at TEXT NOT NULL DEFAULT '',
+		delivery_error TEXT NOT NULL DEFAULT ''
+	)`
+	if _, err := tx.Exec(createJobsV2); err != nil {
+		return fmt.Errorf("create jobs v2 table: %w", err)
+	}
+	copySQL := "INSERT INTO jobs_v2 (" + v1Columns + ",kind,source,source_key,schedule_run_id) " +
+		"SELECT " + v1Columns + ",'provider_turn','telegram','telegram:' || COALESCE(CAST(update_id AS TEXT), 'job-' || CAST(id AS TEXT)),0 FROM jobs"
+	if _, err := tx.Exec(copySQL); err != nil {
+		return fmt.Errorf("copy jobs to v2 table: %w", err)
+	}
+	if _, err := tx.Exec("DROP TABLE jobs"); err != nil {
+		return fmt.Errorf("drop v1 jobs table: %w", err)
+	}
+	if _, err := tx.Exec("ALTER TABLE jobs_v2 RENAME TO jobs"); err != nil {
+		return fmt.Errorf("rename jobs v2 table: %w", err)
+	}
+	if _, err := tx.Exec("CREATE INDEX IF NOT EXISTS jobs_status_id ON jobs(status, id)"); err != nil {
+		return fmt.Errorf("recreate job status index: %w", err)
+	}
+	createSchedules := `
+		CREATE TABLE IF NOT EXISTS scheduled_tasks (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL,
+			kind TEXT NOT NULL CHECK(kind IN ('reminder','agent_turn')),
+			payload TEXT NOT NULL,
+			schedule_kind TEXT NOT NULL CHECK(schedule_kind IN ('once','interval','calendar')),
+			schedule_spec TEXT NOT NULL,
+			timezone TEXT NOT NULL,
+			next_run_at TEXT NOT NULL,
+			enabled INTEGER NOT NULL DEFAULT 1,
+			misfire_policy TEXT NOT NULL DEFAULT 'run_once' CHECK(misfire_policy IN ('run_once','skip')),
+			overlap_policy TEXT NOT NULL DEFAULT 'skip' CHECK(overlap_policy IN ('skip')),
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		);
+		CREATE INDEX IF NOT EXISTS scheduled_tasks_enabled_next ON scheduled_tasks(enabled, next_run_at, id);
+		CREATE TABLE IF NOT EXISTS scheduled_runs (
+			id TEXT PRIMARY KEY,
+			task_id TEXT NOT NULL,
+			occurrence_key TEXT NOT NULL,
+			scheduled_at TEXT NOT NULL,
+			task_name TEXT NOT NULL,
+			kind TEXT NOT NULL,
+			payload TEXT NOT NULL,
+			status TEXT NOT NULL CHECK(status IN ('queued','running','completed','failed','cancelled','skipped','interrupted')),
+			job_id INTEGER NOT NULL DEFAULT 0,
+			started_at TEXT NOT NULL DEFAULT '',
+			finished_at TEXT NOT NULL DEFAULT '',
+			error TEXT NOT NULL DEFAULT '',
+			delivery_status TEXT NOT NULL DEFAULT 'pending',
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL,
+			UNIQUE(task_id, occurrence_key)
+		);
+		CREATE INDEX IF NOT EXISTS scheduled_runs_task_created ON scheduled_runs(task_id, created_at DESC);
+		CREATE INDEX IF NOT EXISTS scheduled_runs_job_id ON scheduled_runs(job_id);
+		PRAGMA user_version = 2;
+	`
+	if _, err := tx.Exec(createSchedules); err != nil {
+		return fmt.Errorf("create schedule tables: %w", err)
 	}
 	return tx.Commit()
 }
@@ -203,7 +388,8 @@ func (s *Store) Enqueue(ctx context.Context, updateID int64, chatID int64, messa
 	}
 	defer tx.Rollback()
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	result, err := tx.ExecContext(ctx, "INSERT INTO jobs(update_id,chat_id,message_id,text,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(update_id) DO NOTHING", updateID, chatID, messageID, text, "queued", now, now)
+	sourceKey := "telegram:" + strconv.FormatInt(updateID, 10)
+	result, err := tx.ExecContext(ctx, "INSERT INTO jobs(update_id,chat_id,message_id,text,kind,source,source_key,schedule_run_id,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(source_key) DO NOTHING", updateID, chatID, messageID, text, "provider_turn", "telegram", sourceKey, 0, "queued", now, now)
 	if err != nil {
 		return Job{}, false, fmt.Errorf("enqueue job: %w", err)
 	}
@@ -213,17 +399,21 @@ func (s *Store) Enqueue(ctx context.Context, updateID int64, chatID int64, messa
 	}
 	if inserted == 0 {
 		var job Job
-		err := tx.QueryRowContext(ctx, "SELECT id,update_id,chat_id,message_id,text,status FROM jobs WHERE update_id=?", updateID).Scan(&job.ID, &job.UpdateID, &job.ChatID, &job.MessageID, &job.Text, &job.Status)
+		var uid sql.NullInt64
+		err := tx.QueryRowContext(ctx, "SELECT id,update_id,chat_id,message_id,text,kind,source,source_key,schedule_run_id,status,created_at FROM jobs WHERE source_key=?", sourceKey).Scan(&job.ID, &uid, &job.ChatID, &job.MessageID, &job.Text, &job.Kind, &job.Source, &job.SourceKey, &job.ScheduleRunID, &job.Status, &job.CreatedAt)
+		job.UpdateID = uid.Int64
 		return job, false, err
 	}
 	if _, err = tx.ExecContext(ctx, "INSERT INTO messages(role,content,created_at,update_id) VALUES(?,?,?,?)", "user", text, now, updateID); err != nil {
 		return Job{}, false, fmt.Errorf("persist user message: %w", err)
 	}
 	var job Job
-	err = tx.QueryRowContext(ctx, "SELECT id,update_id,chat_id,message_id,text,status FROM jobs WHERE update_id=?", updateID).Scan(&job.ID, &job.UpdateID, &job.ChatID, &job.MessageID, &job.Text, &job.Status)
+	var uid sql.NullInt64
+	err = tx.QueryRowContext(ctx, "SELECT id,update_id,chat_id,message_id,text,kind,source,source_key,schedule_run_id,status,created_at FROM jobs WHERE source_key=?", sourceKey).Scan(&job.ID, &uid, &job.ChatID, &job.MessageID, &job.Text, &job.Kind, &job.Source, &job.SourceKey, &job.ScheduleRunID, &job.Status, &job.CreatedAt)
 	if err != nil {
 		return Job{}, false, err
 	}
+	job.UpdateID = uid.Int64
 	if err := tx.Commit(); err != nil {
 		return Job{}, false, err
 	}
@@ -231,7 +421,7 @@ func (s *Store) Enqueue(ctx context.Context, updateID int64, chatID int64, messa
 }
 
 func (s *Store) QueuedJobs(ctx context.Context) ([]Job, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT id,update_id,chat_id,message_id,text,status,answer,files,usage,progress_message_id,delivered,delivery_text_parts,delivery_rich_parts,delivery_rich_documents_sent,delivery_files_sent,recovery_provider,recovery_model,recovery_account_id,recovery_cursor,recovery_count FROM jobs WHERE status='queued' ORDER BY id")
+	rows, err := s.db.QueryContext(ctx, "SELECT id,update_id,chat_id,message_id,text,kind,source,source_key,schedule_run_id,status,answer,files,usage,progress_message_id,delivered,delivery_text_parts,delivery_rich_parts,delivery_rich_documents_sent,delivery_files_sent,recovery_provider,recovery_model,recovery_account_id,recovery_cursor,recovery_count,created_at FROM jobs WHERE status='queued' AND kind='provider_turn' ORDER BY id")
 	if err != nil {
 		return nil, err
 	}
@@ -239,12 +429,14 @@ func (s *Store) QueuedJobs(ctx context.Context) ([]Job, error) {
 	var jobs []Job
 	for rows.Next() {
 		var job Job
+		var uid sql.NullInt64
 		var files string
 		var usage string
 		var cursor string
-		if err := rows.Scan(&job.ID, &job.UpdateID, &job.ChatID, &job.MessageID, &job.Text, &job.Status, &job.Answer, &files, &usage, &job.ProgressMessageID, &job.Delivered, &job.DeliveryTextParts, &job.DeliveryRichParts, &job.DeliveryRichDocumentsSent, &job.DeliveryFilesSent, &job.RecoveryProvider, &job.RecoveryModel, &job.RecoveryAccountID, &cursor, &job.RecoveryCount); err != nil {
+		if err := rows.Scan(&job.ID, &uid, &job.ChatID, &job.MessageID, &job.Text, &job.Kind, &job.Source, &job.SourceKey, &job.ScheduleRunID, &job.Status, &job.Answer, &files, &usage, &job.ProgressMessageID, &job.Delivered, &job.DeliveryTextParts, &job.DeliveryRichParts, &job.DeliveryRichDocumentsSent, &job.DeliveryFilesSent, &job.RecoveryProvider, &job.RecoveryModel, &job.RecoveryAccountID, &cursor, &job.RecoveryCount, &job.CreatedAt); err != nil {
 			return nil, err
 		}
+		job.UpdateID = uid.Int64
 		job.Usage = json.RawMessage(usage)
 		if cursor != "" {
 			job.RecoveryCursor = json.RawMessage(cursor)
@@ -270,7 +462,7 @@ func deliveryTimestamp(value time.Time) string {
 }
 
 func (s *Store) undeliveredJobs(ctx context.Context, dueAt string) ([]Job, error) {
-	query := "SELECT id,update_id,chat_id,message_id,text,status,answer,files,usage,progress_message_id,delivered,delivery_text_parts,delivery_rich_parts,delivery_rich_documents_sent,delivery_files_sent,delivery_attempts,delivery_retry_at,delivery_error FROM jobs WHERE status IN ('completed','failed','cancelled') AND delivered=0 AND answer<>''"
+	query := "SELECT id,update_id,chat_id,message_id,text,kind,source,source_key,schedule_run_id,status,answer,files,usage,progress_message_id,delivered,delivery_text_parts,delivery_rich_parts,delivery_rich_documents_sent,delivery_files_sent,delivery_attempts,delivery_retry_at,delivery_error,created_at FROM jobs WHERE status IN ('completed','failed','cancelled') AND delivered=0 AND answer<>''"
 	if dueAt != "" {
 		query += " AND (delivery_retry_at='' OR delivery_retry_at<=?)"
 	}
@@ -289,11 +481,13 @@ func (s *Store) undeliveredJobs(ctx context.Context, dueAt string) ([]Job, error
 	var jobs []Job
 	for rows.Next() {
 		var job Job
+		var uid sql.NullInt64
 		var files string
 		var usage string
-		if err := rows.Scan(&job.ID, &job.UpdateID, &job.ChatID, &job.MessageID, &job.Text, &job.Status, &job.Answer, &files, &usage, &job.ProgressMessageID, &job.Delivered, &job.DeliveryTextParts, &job.DeliveryRichParts, &job.DeliveryRichDocumentsSent, &job.DeliveryFilesSent, &job.DeliveryAttempts, &job.DeliveryRetryAt, &job.DeliveryError); err != nil {
+		if err := rows.Scan(&job.ID, &uid, &job.ChatID, &job.MessageID, &job.Text, &job.Kind, &job.Source, &job.SourceKey, &job.ScheduleRunID, &job.Status, &job.Answer, &files, &usage, &job.ProgressMessageID, &job.Delivered, &job.DeliveryTextParts, &job.DeliveryRichParts, &job.DeliveryRichDocumentsSent, &job.DeliveryFilesSent, &job.DeliveryAttempts, &job.DeliveryRetryAt, &job.DeliveryError, &job.CreatedAt); err != nil {
 			return nil, err
 		}
+		job.UpdateID = uid.Int64
 		job.Usage = json.RawMessage(usage)
 		if err := json.Unmarshal([]byte(files), &job.Files); err != nil {
 			return nil, err
@@ -304,8 +498,19 @@ func (s *Store) undeliveredJobs(ctx context.Context, dueAt string) ([]Job, error
 }
 
 func (s *Store) MarkDelivered(ctx context.Context, id int64) error {
-	_, err := s.db.ExecContext(ctx, "UPDATE jobs SET delivered=1,delivery_retry_at='',delivery_error='',updated_at=? WHERE id=?", time.Now().UTC().Format(time.RFC3339Nano), id)
-	return err
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, "UPDATE jobs SET delivered=1,delivery_retry_at='',delivery_error='',updated_at=? WHERE id=?", now, id); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE scheduled_runs SET delivery_status='delivered',status=CASE WHEN kind='reminder' THEN 'completed' ELSE status END,finished_at=CASE WHEN kind='reminder' AND finished_at='' THEN ? ELSE finished_at END,updated_at=? WHERE job_id=?", now, now, id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) RecordDeliveryFailure(ctx context.Context, id int64, requestedDelay time.Duration, failure string) error {
@@ -323,8 +528,12 @@ func (s *Store) RecordDeliveryFailure(ctx context.Context, id int64, requestedDe
 	} else {
 		delay += time.Second
 	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
 	retryAt := deliveryTimestamp(time.Now().Add(delay))
-	_, err := s.db.ExecContext(ctx, "UPDATE jobs SET delivery_attempts=delivery_attempts+1,delivery_retry_at=?,delivery_error=?,updated_at=? WHERE id=? AND delivered=0", retryAt, failure, time.Now().UTC().Format(time.RFC3339Nano), id)
+	_, err := s.db.ExecContext(ctx, "UPDATE jobs SET delivery_attempts=delivery_attempts+1,delivery_retry_at=?,delivery_error=?,updated_at=? WHERE id=? AND delivered=0", retryAt, failure, now, id)
+	if err == nil {
+		_, _ = s.db.ExecContext(ctx, "UPDATE scheduled_runs SET delivery_status='retrying',updated_at=? WHERE job_id=?", now, id)
+	}
 	return err
 }
 
@@ -338,41 +547,50 @@ func (s *Store) AdvanceDeliveryFiles(ctx context.Context, id int64) error {
 	return err
 }
 
-func (s *Store) MarkInterrupted(ctx context.Context) ([]Job, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT id,update_id,chat_id,message_id,text,status,progress_message_id FROM jobs WHERE status='running' ORDER BY id")
-	if err != nil {
-		return nil, err
-	}
-	var jobs []Job
-	for rows.Next() {
-		var job Job
-		if err := rows.Scan(&job.ID, &job.UpdateID, &job.ChatID, &job.MessageID, &job.Text, &job.Status, &job.ProgressMessageID); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		jobs = append(jobs, job)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	_, err = s.db.ExecContext(ctx, "UPDATE jobs SET status='interrupted', error='process stopped during turn', updated_at=? WHERE status='running'", time.Now().UTC().Format(time.RFC3339Nano))
-	if err == nil {
-		_, err = s.db.ExecContext(ctx, "UPDATE jobs SET status='steered',error='steer delivery was uncertain after restart; not replayed to prevent duplicate execution',steer_confirmed=0,updated_at=? WHERE status='steering'", time.Now().UTC().Format(time.RFC3339Nano))
-	}
-	return jobs, err
-}
-
 func (s *Store) StartJob(ctx context.Context, id int64) (bool, error) {
 	return s.StartJobWithRecovery(ctx, id, "", "", "", nil)
 }
 
 func (s *Store) StartJobWithRecovery(ctx context.Context, id int64, providerName, model, accountID string, cursor json.RawMessage) (bool, error) {
-	result, err := s.db.ExecContext(ctx, "UPDATE jobs SET status='running',error='',recovery_provider=?,recovery_model=?,recovery_account_id=?,recovery_cursor=?,updated_at=? WHERE id=? AND status='queued'", providerName, model, accountID, string(cursor), time.Now().UTC().Format(time.RFC3339Nano), id)
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, "UPDATE jobs SET status='running',error='',recovery_provider=?,recovery_model=?,recovery_account_id=?,recovery_cursor=?,updated_at=? WHERE id=? AND status='queued' AND kind='provider_turn'", providerName, model, accountID, string(cursor), now, id)
 	if err != nil {
 		return false, err
 	}
 	count, err := result.RowsAffected()
-	return count == 1, err
+	if err != nil || count != 1 {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE scheduled_runs SET status='running',started_at=CASE WHEN started_at='' THEN ? ELSE started_at END,updated_at=? WHERE job_id=?", now, now, id); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
+}
+
+func (s *Store) CancelQueuedJob(ctx context.Context, id int64) (bool, error) {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, "UPDATE jobs SET status='cancelled',error='cancelled by owner',delivered=1,updated_at=? WHERE id=? AND status='queued' AND kind='provider_turn'", now, id)
+	if err != nil {
+		return false, err
+	}
+	count, err := result.RowsAffected()
+	if err != nil || count != 1 {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE scheduled_runs SET status='cancelled',finished_at=?,error='cancelled by owner',updated_at=? WHERE job_id=? AND status='queued'", now, now, id); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
 }
 
 func (s *Store) CheckpointJobCursor(ctx context.Context, id int64, cursor json.RawMessage) error {
@@ -395,17 +613,19 @@ func (s *Store) RecoverInterrupted(ctx context.Context) (recovered []Job, skippe
 		return nil, nil, err
 	}
 	defer tx.Rollback()
-	rows, err := tx.QueryContext(ctx, "SELECT id,update_id,chat_id,message_id,text,status,progress_message_id,recovery_provider,recovery_model,recovery_account_id,recovery_cursor,recovery_count FROM jobs WHERE status='running' ORDER BY id")
+	rows, err := tx.QueryContext(ctx, "SELECT id,update_id,chat_id,message_id,text,kind,source,source_key,schedule_run_id,status,progress_message_id,recovery_provider,recovery_model,recovery_account_id,recovery_cursor,recovery_count FROM jobs WHERE status='running' ORDER BY id")
 	if err != nil {
 		return nil, nil, err
 	}
 	for rows.Next() {
 		var job Job
+		var uid sql.NullInt64
 		var cursor string
-		if err := rows.Scan(&job.ID, &job.UpdateID, &job.ChatID, &job.MessageID, &job.Text, &job.Status, &job.ProgressMessageID, &job.RecoveryProvider, &job.RecoveryModel, &job.RecoveryAccountID, &cursor, &job.RecoveryCount); err != nil {
+		if err := rows.Scan(&job.ID, &uid, &job.ChatID, &job.MessageID, &job.Text, &job.Kind, &job.Source, &job.SourceKey, &job.ScheduleRunID, &job.Status, &job.ProgressMessageID, &job.RecoveryProvider, &job.RecoveryModel, &job.RecoveryAccountID, &cursor, &job.RecoveryCount); err != nil {
 			rows.Close()
 			return nil, nil, err
 		}
+		job.UpdateID = uid.Int64
 		if cursor != "" {
 			job.RecoveryCursor = json.RawMessage(cursor)
 		}
@@ -427,6 +647,9 @@ func (s *Store) RecoverInterrupted(ctx context.Context) (recovered []Job, skippe
 		if _, err := tx.ExecContext(ctx, "UPDATE jobs SET status='queued',error=?,recovery_count=?,updated_at=? WHERE id=? AND status='running'", fmt.Sprintf("service restart; automatic resume attempt %d of %d", job.RecoveryCount, MaxAutomaticRecoveries), job.RecoveryCount, now, job.ID); err != nil {
 			return nil, nil, err
 		}
+		if _, err := tx.ExecContext(ctx, "UPDATE scheduled_runs SET status='queued',updated_at=? WHERE job_id=?", now, job.ID); err != nil {
+			return nil, nil, err
+		}
 	}
 	for _, job := range skipped {
 		reason := "process stopped during turn; no resumable provider session was checkpointed"
@@ -434,6 +657,9 @@ func (s *Store) RecoverInterrupted(ctx context.Context) (recovered []Job, skippe
 			reason = fmt.Sprintf("automatic resume limit reached after %d attempts", MaxAutomaticRecoveries)
 		}
 		if _, err := tx.ExecContext(ctx, "UPDATE jobs SET status='interrupted',error=?,updated_at=? WHERE id=? AND status='running'", reason, now, job.ID); err != nil {
+			return nil, nil, err
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE scheduled_runs SET status='interrupted',finished_at=?,error=?,updated_at=? WHERE job_id=?", now, reason, now, job.ID); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -481,8 +707,11 @@ func (s *Store) CompleteJob(ctx context.Context, id int64, answer string, files 
 		return err
 	}
 	defer tx.Rollback()
-	if status == "completed" || answer != "" {
-		if _, err := tx.ExecContext(ctx, "INSERT INTO messages(role,content,created_at,update_id) VALUES(?,?,?,NULL)", "assistant", answer, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	// Only persist completed assistant replies into conversation history so
+	// failure/cancellation messages never pollute future context or summaries.
+	if status == "completed" && answer != "" {
+		if _, err := tx.ExecContext(ctx, "INSERT INTO messages(role,content,created_at,update_id) VALUES(?,?,?,NULL)", "assistant", answer, now); err != nil {
 			return err
 		}
 	}
@@ -501,13 +730,17 @@ func (s *Store) CompleteJob(ctx context.Context, id int64, answer string, files 
 	if !json.Valid(usage) {
 		return fmt.Errorf("invalid usage JSON")
 	}
-	if _, err := tx.ExecContext(ctx, "UPDATE jobs SET status=?,error=?,answer=?,files=?,usage=?,delivered=0,delivery_text_parts=0,delivery_rich_parts=0,delivery_rich_documents_sent=0,delivery_files_sent=0,delivery_attempts=0,delivery_retry_at='',delivery_error='',updated_at=? WHERE id=?", status, failure, answer, string(filesJSON), string(usage), time.Now().UTC().Format(time.RFC3339Nano), id); err != nil {
+	if _, err := tx.ExecContext(ctx, "UPDATE jobs SET status=?,error=?,answer=?,files=?,usage=?,delivered=0,delivery_text_parts=0,delivery_rich_parts=0,delivery_rich_documents_sent=0,delivery_files_sent=0,delivery_attempts=0,delivery_retry_at='',delivery_error='',updated_at=? WHERE id=?", status, failure, answer, string(filesJSON), string(usage), now, id); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE scheduled_runs SET status=?,finished_at=?,error=?,updated_at=? WHERE job_id=?", status, now, failure, now, id); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
 func (s *Store) ClearConversation(ctx context.Context) error {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -516,7 +749,10 @@ func (s *Store) ClearConversation(ctx context.Context) error {
 	if _, err := tx.ExecContext(ctx, "DELETE FROM messages"); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, "UPDATE jobs SET status='cancelled',error='conversation cleared',updated_at=? WHERE status IN ('queued','steering')", time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+	if _, err := tx.ExecContext(ctx, "UPDATE scheduled_runs SET status='cancelled',finished_at=?,error='conversation cleared',updated_at=? WHERE job_id IN (SELECT id FROM jobs WHERE status IN ('queued','steering') AND kind='provider_turn')", now, now); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE jobs SET status='cancelled',error='conversation cleared',delivered=1,updated_at=? WHERE status IN ('queued','steering') AND kind='provider_turn'", now); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, "DELETE FROM state WHERE key IN ('conversation_summary','conversation_summary_through') OR key LIKE 'provider_cursor_%'"); err != nil {
@@ -559,6 +795,28 @@ func (s *Store) RecentMessages(ctx context.Context, limit int) ([]Message, error
 		newest[left], newest[right] = newest[right], newest[left]
 	}
 	return newest, nil
+}
+
+// ContextForJob returns conversation summary and recent messages for a job.
+// Telegram-originated jobs exclude their own message and advance compaction;
+// scheduled agent turns read the latest bounded transcript directly.
+func (s *Store) ContextForJob(ctx context.Context, job Job, recentLimit int) (string, []Message, error) {
+	if job.UpdateID > 0 {
+		return s.ContextBeforeUpdate(ctx, job.UpdateID, recentLimit)
+	}
+	if recentLimit < 1 {
+		recentLimit = 20
+	}
+	var summary string
+	_, err := s.GetState(ctx, "conversation_summary", &summary)
+	if err != nil {
+		return "", nil, err
+	}
+	messages, err := s.RecentMessages(ctx, recentLimit)
+	if err != nil {
+		return "", nil, err
+	}
+	return summary, messages, nil
 }
 
 func (s *Store) ContextBeforeUpdate(ctx context.Context, updateID int64, recentLimit int) (string, []Message, error) {
@@ -732,6 +990,13 @@ func (s *Store) SwitchAntigravityAccount(ctx context.Context, accountID string) 
 	if _, err := tx.ExecContext(ctx, "INSERT INTO state(key,value) VALUES('selected_antigravity_account',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", string(accountData)); err != nil {
 		return err
 	}
+	cursorKey := "provider_cursor_antigravity"
+	if accountID != "" {
+		cursorKey = "provider_cursor_antigravity_" + accountID
+	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM state WHERE key=?", cursorKey); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -763,6 +1028,430 @@ func (s *Store) GetState(ctx context.Context, key string, target any) (bool, err
 func (s *Store) DeleteState(ctx context.Context, key string) error {
 	_, err := s.db.ExecContext(ctx, "DELETE FROM state WHERE key=?", key)
 	return err
+}
+
+func (s *Store) UsageSummary(ctx context.Context, since time.Time) (UsageReport, error) {
+	query := "SELECT recovery_provider, usage, created_at FROM jobs WHERE usage <> 'null' AND usage <> ''"
+	rows, err := s.db.QueryContext(ctx, query)
+	if err != nil {
+		return UsageReport{}, err
+	}
+	defer rows.Close()
+	byProvider := make(map[string]*UsageTotals)
+	var report UsageReport
+	for rows.Next() {
+		var providerName, rawUsage, createdAt string
+		if err := rows.Scan(&providerName, &rawUsage, &createdAt); err != nil {
+			return UsageReport{}, err
+		}
+		if !since.IsZero() {
+			ts, parseErr := time.Parse(time.RFC3339Nano, createdAt)
+			if parseErr != nil || ts.Before(since) {
+				continue
+			}
+		}
+		var u struct {
+			InputTokens       int64   `json:"InputTokens"`
+			CachedInputTokens int64   `json:"CachedInputTokens"`
+			CacheWriteTokens  int64   `json:"CacheWriteTokens"`
+			OutputTokens      int64   `json:"OutputTokens"`
+			ReasoningTokens   int64   `json:"ReasoningTokens"`
+			Cost              float64 `json:"Cost"`
+			Currency          string  `json:"Currency"`
+		}
+		if json.Unmarshal([]byte(rawUsage), &u) != nil {
+			continue
+		}
+		if providerName == "" {
+			providerName = "unknown"
+		}
+		bucket := byProvider[providerName]
+		if bucket == nil {
+			bucket = &UsageTotals{Provider: providerName}
+			byProvider[providerName] = bucket
+		}
+		bucket.Turns++
+		bucket.InputTokens += u.InputTokens
+		bucket.CachedInputTokens += u.CachedInputTokens
+		bucket.CacheWriteTokens += u.CacheWriteTokens
+		bucket.OutputTokens += u.OutputTokens
+		bucket.ReasoningTokens += u.ReasoningTokens
+		bucket.Cost += u.Cost
+		if bucket.Currency == "" && u.Currency != "" {
+			bucket.Currency = u.Currency
+		}
+		report.Total.Turns++
+		report.Total.InputTokens += u.InputTokens
+		report.Total.CachedInputTokens += u.CachedInputTokens
+		report.Total.CacheWriteTokens += u.CacheWriteTokens
+		report.Total.OutputTokens += u.OutputTokens
+		report.Total.ReasoningTokens += u.ReasoningTokens
+		report.Total.Cost += u.Cost
+		if report.Total.Currency == "" && u.Currency != "" {
+			report.Total.Currency = u.Currency
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return UsageReport{}, err
+	}
+	for _, total := range byProvider {
+		report.ByProvider = append(report.ByProvider, *total)
+	}
+	sort.Slice(report.ByProvider, func(i, j int) bool { return report.ByProvider[i].Provider < report.ByProvider[j].Provider })
+	return report, nil
+}
+
+func (s *Store) DailyUsage(ctx context.Context, days int) ([]DailyUsage, error) {
+	if days <= 0 {
+		days = 14
+	}
+	if days > 90 {
+		days = 90
+	}
+	now := time.Now().UTC()
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	start := today.AddDate(0, 0, -(days - 1))
+	buckets := make(map[string]*DailyUsage, days)
+	result := make([]DailyUsage, days)
+	for i := 0; i < days; i++ {
+		day := start.AddDate(0, 0, i).Format("2006-01-02")
+		result[i] = DailyUsage{Date: day}
+		buckets[day] = &result[i]
+	}
+	rows, err := s.db.QueryContext(ctx, "SELECT usage, created_at FROM jobs WHERE usage <> 'null' AND usage <> ''")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var rawUsage, createdAt string
+		if err := rows.Scan(&rawUsage, &createdAt); err != nil {
+			return nil, err
+		}
+		ts, parseErr := time.Parse(time.RFC3339Nano, createdAt)
+		if parseErr != nil {
+			continue
+		}
+		day := ts.UTC().Format("2006-01-02")
+		bucket, ok := buckets[day]
+		if !ok {
+			continue
+		}
+		var u struct {
+			InputTokens  int64   `json:"InputTokens"`
+			OutputTokens int64   `json:"OutputTokens"`
+			Cost         float64 `json:"Cost"`
+		}
+		if json.Unmarshal([]byte(rawUsage), &u) != nil {
+			continue
+		}
+		bucket.Turns++
+		bucket.InputTokens += u.InputTokens
+		bucket.OutputTokens += u.OutputTokens
+		bucket.Cost += u.Cost
+	}
+	return result, rows.Err()
+}
+
+func (s *Store) Metrics(ctx context.Context) (RuntimeMetrics, error) {
+	var m RuntimeMetrics
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM jobs WHERE status='queued' AND kind='provider_turn'").Scan(&m.QueuedCount); err != nil {
+		return m, err
+	}
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM jobs WHERE status IN ('completed','failed','cancelled') AND delivered=0 AND answer<>''").Scan(&m.UndeliveredCount); err != nil {
+		return m, err
+	}
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM scheduled_tasks WHERE enabled=1").Scan(&m.EnabledSchedulesCount); err != nil {
+		return m, err
+	}
+	return m, nil
+}
+
+func (s *Store) CreateScheduledTask(ctx context.Context, task ScheduledTask) error {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if task.CreatedAt == "" {
+		task.CreatedAt = now
+	}
+	task.UpdatedAt = now
+	if task.MisfirePolicy == "" {
+		task.MisfirePolicy = "run_once"
+	}
+	if task.OverlapPolicy == "" {
+		task.OverlapPolicy = "skip"
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO scheduled_tasks(id,name,kind,payload,schedule_kind,schedule_spec,timezone,next_run_at,enabled,misfire_policy,overlap_policy,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		task.ID, task.Name, task.Kind, task.Payload, task.ScheduleKind, task.ScheduleSpec, task.Timezone, task.NextRunAt, task.Enabled, task.MisfirePolicy, task.OverlapPolicy, task.CreatedAt, task.UpdatedAt,
+	)
+	return err
+}
+
+func (s *Store) GetScheduledTask(ctx context.Context, id string) (ScheduledTask, bool, error) {
+	var task ScheduledTask
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id,name,kind,payload,schedule_kind,schedule_spec,timezone,next_run_at,enabled,misfire_policy,overlap_policy,created_at,updated_at FROM scheduled_tasks WHERE id=?`,
+		id,
+	).Scan(&task.ID, &task.Name, &task.Kind, &task.Payload, &task.ScheduleKind, &task.ScheduleSpec, &task.Timezone, &task.NextRunAt, &task.Enabled, &task.MisfirePolicy, &task.OverlapPolicy, &task.CreatedAt, &task.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ScheduledTask{}, false, nil
+	}
+	return task, err == nil, err
+}
+
+func (s *Store) ListScheduledTasks(ctx context.Context) ([]ScheduledTask, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id,name,kind,payload,schedule_kind,schedule_spec,timezone,next_run_at,enabled,misfire_policy,overlap_policy,created_at,updated_at FROM scheduled_tasks ORDER BY enabled DESC, next_run_at ASC, id ASC`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var tasks []ScheduledTask
+	for rows.Next() {
+		var task ScheduledTask
+		if err := rows.Scan(&task.ID, &task.Name, &task.Kind, &task.Payload, &task.ScheduleKind, &task.ScheduleSpec, &task.Timezone, &task.NextRunAt, &task.Enabled, &task.MisfirePolicy, &task.OverlapPolicy, &task.CreatedAt, &task.UpdatedAt); err != nil {
+			return nil, err
+		}
+		tasks = append(tasks, task)
+	}
+	return tasks, rows.Err()
+}
+
+func (s *Store) DueScheduledTasks(ctx context.Context, now time.Time) ([]ScheduledTask, error) {
+	cutoff := now.UTC().Format("2006-01-02T15:04:05.000000000Z")
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id,name,kind,payload,schedule_kind,schedule_spec,timezone,next_run_at,enabled,misfire_policy,overlap_policy,created_at,updated_at FROM scheduled_tasks WHERE enabled=1 AND next_run_at<>'' AND next_run_at<=? ORDER BY next_run_at ASC, CASE WHEN kind='reminder' THEN 0 ELSE 1 END ASC, id ASC`,
+		cutoff,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var tasks []ScheduledTask
+	for rows.Next() {
+		var task ScheduledTask
+		if err := rows.Scan(&task.ID, &task.Name, &task.Kind, &task.Payload, &task.ScheduleKind, &task.ScheduleSpec, &task.Timezone, &task.NextRunAt, &task.Enabled, &task.MisfirePolicy, &task.OverlapPolicy, &task.CreatedAt, &task.UpdatedAt); err != nil {
+			return nil, err
+		}
+		tasks = append(tasks, task)
+	}
+	return tasks, rows.Err()
+}
+
+func (s *Store) NextScheduledWake(ctx context.Context) (time.Time, bool, error) {
+	var raw string
+	err := s.db.QueryRowContext(ctx, `SELECT next_run_at FROM scheduled_tasks WHERE enabled=1 AND next_run_at<>'' ORDER BY next_run_at ASC LIMIT 1`).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, false, nil
+	}
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	t, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	return t, true, nil
+}
+
+func (s *Store) SetScheduledTaskEnabled(ctx context.Context, id string, enabled bool, nextRunAt string) (bool, error) {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	var result sql.Result
+	var err error
+	if nextRunAt != "" {
+		result, err = s.db.ExecContext(ctx, `UPDATE scheduled_tasks SET enabled=?,next_run_at=?,updated_at=? WHERE id=?`, enabled, nextRunAt, now, id)
+	} else {
+		result, err = s.db.ExecContext(ctx, `UPDATE scheduled_tasks SET enabled=?,updated_at=? WHERE id=?`, enabled, now, id)
+	}
+	if err != nil {
+		return false, err
+	}
+	count, err := result.RowsAffected()
+	return count == 1, err
+}
+
+func (s *Store) DeleteScheduledTask(ctx context.Context, id string) (bool, error) {
+	result, err := s.db.ExecContext(ctx, `DELETE FROM scheduled_tasks WHERE id=?`, id)
+	if err != nil {
+		return false, err
+	}
+	count, err := result.RowsAffected()
+	return count == 1, err
+}
+
+func (s *Store) ListScheduledRuns(ctx context.Context, taskID string, limit int) ([]ScheduledRun, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id,task_id,occurrence_key,scheduled_at,task_name,kind,payload,status,job_id,started_at,finished_at,error,delivery_status,created_at,updated_at FROM scheduled_runs WHERE task_id=? ORDER BY created_at DESC LIMIT ?`,
+		taskID, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var runs []ScheduledRun
+	for rows.Next() {
+		var r ScheduledRun
+		if err := rows.Scan(&r.ID, &r.TaskID, &r.OccurrenceKey, &r.ScheduledAt, &r.TaskName, &r.Kind, &r.Payload, &r.Status, &r.JobID, &r.StartedAt, &r.FinishedAt, &r.Error, &r.DeliveryStatus, &r.CreatedAt, &r.UpdatedAt); err != nil {
+			return nil, err
+		}
+		runs = append(runs, r)
+	}
+	return runs, rows.Err()
+}
+
+func (s *Store) CancelScheduledRun(ctx context.Context, runID string) (jobID int64, status string, cancelled bool, err error) {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, "", false, err
+	}
+	defer tx.Rollback()
+	err = tx.QueryRowContext(ctx, `SELECT job_id, status FROM scheduled_runs WHERE id=?`, runID).Scan(&jobID, &status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, "", false, nil
+	}
+	if err != nil {
+		return 0, "", false, err
+	}
+	if status == "queued" {
+		if _, err := tx.ExecContext(ctx, `UPDATE scheduled_runs SET status='cancelled',finished_at=?,error='cancelled by owner',updated_at=? WHERE id=?`, now, now, runID); err != nil {
+			return 0, status, false, err
+		}
+		if jobID > 0 {
+			if _, err := tx.ExecContext(ctx, `UPDATE jobs SET status='cancelled',error='cancelled by owner',delivered=1,updated_at=? WHERE id=? AND status='queued'`, now, jobID); err != nil {
+				return 0, status, false, err
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return 0, status, false, err
+		}
+		return jobID, "cancelled", true, nil
+	}
+	return jobID, status, false, tx.Commit()
+}
+
+// TriggerDueScheduledTask atomically records a due occurrence, advances the
+// task's next_run_at/enabled fields, and enqueues either a reminder_delivery or
+// provider_turn job. When occurrenceKey is empty (misfire skip), it only
+// advances next_run_at and enabled without creating a run or job.
+func (s *Store) TriggerDueScheduledTask(ctx context.Context, taskID, occurrenceKey string, scheduledAt time.Time, chatID int64, nextRunAt string, disableAfter bool, reminderPrefix string, runID string) (run ScheduledRun, createdJob *Job, skipped bool, err error) {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return run, nil, false, err
+	}
+	defer tx.Rollback()
+
+	var task ScheduledTask
+	err = tx.QueryRowContext(ctx,
+		`SELECT id,name,kind,payload,schedule_kind,schedule_spec,timezone,next_run_at,enabled,misfire_policy,overlap_policy FROM scheduled_tasks WHERE id=? AND enabled=1`,
+		taskID,
+	).Scan(&task.ID, &task.Name, &task.Kind, &task.Payload, &task.ScheduleKind, &task.ScheduleSpec, &task.Timezone, &task.NextRunAt, &task.Enabled, &task.MisfirePolicy, &task.OverlapPolicy)
+	if errors.Is(err, sql.ErrNoRows) {
+		return run, nil, true, nil
+	}
+	if err != nil {
+		return run, nil, false, err
+	}
+
+	nextEnabled := !disableAfter
+	if _, err := tx.ExecContext(ctx, `UPDATE scheduled_tasks SET next_run_at=?,enabled=?,updated_at=? WHERE id=?`, nextRunAt, nextEnabled, now, taskID); err != nil {
+		return run, nil, false, err
+	}
+	if occurrenceKey == "" {
+		return run, nil, true, tx.Commit()
+	}
+
+	scheduledAtStr := scheduledAt.UTC().Format("2006-01-02T15:04:05.000000000Z")
+	var activeCount int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM scheduled_runs WHERE task_id=? AND status IN ('queued','running')`, taskID).Scan(&activeCount); err != nil {
+		return run, nil, false, err
+	}
+	if activeCount > 0 && task.OverlapPolicy == "skip" {
+		run = ScheduledRun{
+			ID: runID, TaskID: taskID, OccurrenceKey: occurrenceKey, ScheduledAt: scheduledAtStr,
+			TaskName: task.Name, Kind: task.Kind, Payload: task.Payload,
+			Status: "skipped", Error: "previous run still active", DeliveryStatus: "skipped",
+			CreatedAt: now, UpdatedAt: now,
+		}
+		_, err = tx.ExecContext(ctx,
+			`INSERT INTO scheduled_runs(id,task_id,occurrence_key,scheduled_at,task_name,kind,payload,status,job_id,error,delivery_status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,0,?,?,?,?) ON CONFLICT(task_id,occurrence_key) DO NOTHING`,
+			run.ID, run.TaskID, run.OccurrenceKey, run.ScheduledAt, run.TaskName, run.Kind, run.Payload, run.Status, run.Error, run.DeliveryStatus, run.CreatedAt, run.UpdatedAt,
+		)
+		if err != nil {
+			return run, nil, false, err
+		}
+		return run, nil, true, tx.Commit()
+	}
+
+	sourceKey := "schedule:" + runID
+	run = ScheduledRun{
+		ID: runID, TaskID: taskID, OccurrenceKey: occurrenceKey, ScheduledAt: scheduledAtStr,
+		TaskName: task.Name, Kind: task.Kind, Payload: task.Payload,
+		Status: "queued", DeliveryStatus: "pending", CreatedAt: now, UpdatedAt: now,
+	}
+	res, err := tx.ExecContext(ctx,
+		`INSERT INTO scheduled_runs(id,task_id,occurrence_key,scheduled_at,task_name,kind,payload,status,job_id,error,delivery_status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,0,'',?,?,?) ON CONFLICT(task_id,occurrence_key) DO NOTHING`,
+		run.ID, run.TaskID, run.OccurrenceKey, run.ScheduledAt, run.TaskName, run.Kind, run.Payload, run.Status, run.DeliveryStatus, run.CreatedAt, run.UpdatedAt,
+	)
+	if err != nil {
+		return run, nil, false, err
+	}
+	inserted, err := res.RowsAffected()
+	if err != nil {
+		return run, nil, false, err
+	}
+	if inserted == 0 {
+		return run, nil, true, tx.Commit()
+	}
+
+	var job KindJob
+	if task.Kind == "reminder" {
+		body := task.Payload
+		if reminderPrefix != "" {
+			body = reminderPrefix + body
+		}
+		job = KindJob{kind: "reminder_delivery", status: "completed", text: task.Name, answer: body}
+	} else {
+		job = KindJob{kind: "provider_turn", status: "queued", text: task.Payload, answer: ""}
+	}
+	jobRes, err := tx.ExecContext(ctx,
+		`INSERT INTO jobs(update_id,chat_id,message_id,text,kind,source,source_key,schedule_run_id,answer,files,usage,delivered,status,created_at,updated_at) VALUES(NULL,?,0,?,?,'schedule',?,?,?,'[]','null',0,?,?,?)`,
+		chatID, job.text, job.kind, sourceKey, 0, job.answer, job.status, now, now,
+	)
+	if err != nil {
+		return run, nil, false, err
+	}
+	jobID, err := jobRes.LastInsertId()
+	if err != nil {
+		return run, nil, false, err
+	}
+	run.JobID = jobID
+	if _, err := tx.ExecContext(ctx, `UPDATE scheduled_runs SET job_id=? WHERE id=?`, jobID, run.ID); err != nil {
+		return run, nil, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return run, nil, false, err
+	}
+	createdJob = &Job{
+		ID:        jobID,
+		ChatID:    chatID,
+		Text:      job.text,
+		Kind:      job.kind,
+		Source:    "schedule",
+		SourceKey: sourceKey,
+		Status:    job.status,
+		Answer:    job.answer,
+		CreatedAt: now,
+	}
+	return run, createdJob, false, nil
+}
+
+type KindJob struct {
+	kind, status, text, answer string
 }
 
 func (s *Store) Close() error { return s.db.Close() }

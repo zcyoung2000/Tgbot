@@ -3,6 +3,7 @@ package skill
 import (
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -10,7 +11,8 @@ import (
 	"sort"
 	"strings"
 
-	"gopkg.in/yaml.v2"
+	"go.yaml.in/yaml/v3"
+	"tgbot/internal/filelock"
 )
 
 const MaxDocumentBytes = 256 * 1024
@@ -134,6 +136,10 @@ func (s *Store) Get(name string) (Document, error) {
 	return s.read(name)
 }
 
+func (s *Store) lock() (io.Closer, error) {
+	return filelock.Lock(filepath.Join(s.root, ".skills.lock"))
+}
+
 func (s *Store) Create(name, content string) error {
 	if err := validateName(name); err != nil {
 		return err
@@ -142,6 +148,11 @@ func (s *Store) Create(name, content string) error {
 	if err != nil {
 		return err
 	}
+	lock, err := s.lock()
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	directory := filepath.Join(s.root, name)
 	if err := os.Mkdir(directory, 0o700); err != nil {
 		if errors.Is(err, os.ErrExist) {
@@ -160,6 +171,11 @@ func (s *Store) Update(name, content string) error {
 	if err := validateName(name); err != nil {
 		return err
 	}
+	lock, err := s.lock()
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	if _, err := s.read(name); err != nil {
 		return err
 	}
@@ -192,6 +208,11 @@ func (s *Store) Delete(name string) error {
 	if err := validateName(name); err != nil {
 		return err
 	}
+	lock, err := s.lock()
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	if _, err := s.read(name); err != nil {
 		return err
 	}
@@ -230,14 +251,27 @@ func parse(name, content string) (Document, error) {
 	if !strings.HasPrefix(normalized, "---\n") {
 		return Document{}, errors.New("skill must start with YAML frontmatter")
 	}
-	end := strings.Index(normalized[4:], "\n---\n")
-	if end < 0 {
+	rest := normalized[4:]
+	lines := strings.Split(rest, "\n")
+	endLine := -1
+	bodyOffset := 0
+	for i, line := range lines {
+		if strings.TrimSpace(line) == "---" {
+			endLine = i
+			bodyOffset += len(line) + 1
+			break
+		}
+		bodyOffset += len(line) + 1
+	}
+	if endLine < 0 {
 		return Document{}, errors.New("skill frontmatter must end with ---")
 	}
-	headerText := normalized[4 : 4+end]
+	headerText := strings.Join(lines[:endLine], "\n")
 	var raw map[string]any
-	if err := yaml.UnmarshalStrict([]byte(headerText), &raw); err != nil {
-		return Document{}, errors.New("invalid skill frontmatter")
+	if strings.TrimSpace(headerText) != "" {
+		if err := yaml.Unmarshal([]byte(headerText), &raw); err != nil {
+			return Document{}, errors.New("invalid skill frontmatter")
+		}
 	}
 	frontmatterName, _ := raw["name"].(string)
 	if strings.TrimSpace(frontmatterName) != name {
@@ -248,7 +282,11 @@ func parse(name, content string) (Document, error) {
 	if description == "" {
 		return Document{}, errors.New("skill description must not be empty")
 	}
-	if strings.TrimSpace(normalized[4+end+5:]) == "" {
+	body := ""
+	if bodyOffset < len(rest) {
+		body = rest[bodyOffset:]
+	}
+	if strings.TrimSpace(body) == "" {
 		return Document{}, errors.New("skill instructions must not be empty")
 	}
 	return Document{Name: name, Description: description, Content: content}, nil

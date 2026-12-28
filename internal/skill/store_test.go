@@ -236,7 +236,7 @@ func TestSyncWorkspaceLinksCreatesAndRemovesOnlyManagedLinks(t *testing.T) {
 	if err := os.Symlink(otherTarget, otherLink); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SyncWorkspaceLinks(workspace); err != nil {
+	if err := NewLibrary(nil, store).SyncWorkspaceLinks(workspace); err != nil {
 		t.Fatal(err)
 	}
 	for _, directory := range []string{agentsDirectory, claudeDirectory, codeBuddyDirectory} {
@@ -255,7 +255,7 @@ func TestSyncWorkspaceLinksCreatesAndRemovesOnlyManagedLinks(t *testing.T) {
 	if err := store.Delete("summarize"); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SyncWorkspaceLinks(workspace); err != nil {
+	if err := NewLibrary(nil, store).SyncWorkspaceLinks(workspace); err != nil {
 		t.Fatal(err)
 	}
 	for _, directory := range []string{agentsDirectory, claudeDirectory, codeBuddyDirectory} {
@@ -271,7 +271,7 @@ func TestSyncWorkspaceLinksDoesNotCreateEmptyNativeDirectories(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SyncWorkspaceLinks(workspace); err != nil {
+	if err := NewLibrary(nil, store).SyncWorkspaceLinks(workspace); err != nil {
 		t.Fatal(err)
 	}
 	for _, directory := range []string{".agents", ".claude", ".codebuddy"} {
@@ -327,7 +327,7 @@ func TestSyncWorkspaceLinksDoesNotTraverseSymlinkedNativeDirectory(t *testing.T)
 	if err := os.Symlink(external, filepath.Join(workspace, ".agents")); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SyncWorkspaceLinks(workspace); err == nil {
+	if err := NewLibrary(nil, store).SyncWorkspaceLinks(workspace); err == nil {
 		t.Fatal("symlinked native directory unexpectedly succeeded")
 	}
 	if _, err := os.Lstat(filepath.Join(external, "skills")); !os.IsNotExist(err) {
@@ -345,7 +345,7 @@ func TestToolSocketSupportsCreateListUpdateDelete(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	socket, stop, err := Start(ctx, store)
+	socket, stop, err := StartLibrary(ctx, NewLibrary(nil, store))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -424,7 +424,7 @@ func TestSkillExecuteHandlesUnavailableSocketInputAndOutputFailures(t *testing.T
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	socket, stop, err := Start(ctx, store)
+	socket, stop, err := StartLibrary(ctx, NewLibrary(nil, store))
 	if err != nil {
 		t.Fatal(err)
 	}

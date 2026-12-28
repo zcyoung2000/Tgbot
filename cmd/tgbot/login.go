@@ -9,9 +9,11 @@ import (
 	"image/png"
 	"os"
 	"os/exec"
+	"os/signal"
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 
 	"github.com/gotd/td/telegram/auth/qrlogin"
 	"github.com/gotd/td/telegram/user"
@@ -27,6 +29,25 @@ var qrFiles struct {
 
 var openQRPreview = func(path string) error {
 	return exec.Command("open", "-a", "Preview", path).Start()
+}
+
+func registerQRCleanupOnSignal() func() {
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, os.Interrupt, syscall.SIGTERM)
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-ch:
+			cleanupQRFiles()
+			signal.Stop(ch)
+			os.Exit(130)
+		case <-done:
+		}
+	}()
+	return func() {
+		signal.Stop(ch)
+		close(done)
+	}
 }
 
 func cleanupQRFiles() {

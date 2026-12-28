@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <title>Tgbot Dashboard</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <div id="gate" class="gate hidden">
+    <div class="card gate-card">
+      <h1 class="gate-title">Tgbot Dashboard</h1>
+      <p id="gate-message" class="muted">Open this page from your Telegram Bot using /panel or the Dashboard button.</p>
+    </div>
+  </div>
+
+  <div id="app" class="app hidden">
+    <header class="topbar">
+      <div class="topbar-left">
+        <span id="status-dot" class="dot dot-idle"></span>
+        <span id="bot-title" class="bot-title">Bot</span>
+        <select id="bot-switcher" class="bot-switcher hidden" aria-label="Switch bot"></select>
+      </div>
+      <div class="topbar-right">
+        <button id="refresh-btn" class="btn btn-ghost btn-sm" type="button">Refresh</button>
+      </div>
+    </header>
+
+    <div id="toast" class="toast hidden" role="status"></div>
+
+    <main id="view-overview" class="view">
+      <section class="card">
+        <div class="card-head">
+          <h2 class="section-title">Runtime</h2>
+          <span id="live-indicator" class="badge badge-muted">Connecting</span>
+        </div>
+        <div id="active-state" class="active-state">
+          <div class="active-main">
+            <div id="active-title" class="active-title">Idle</div>
+            <div id="active-meta" class="muted small">Ready for tasks</div>
+          </div>
+          <button id="stop-btn" class="btn btn-danger btn-sm hidden" type="button">Stop</button>
+        </div>
+        <div class="kv-grid">
+          <div class="kv"><span class="kv-label">Provider</span><span id="ov-provider" class="kv-val">-</span></div>
+          <div class="kv"><span class="kv-label">Model</span><span id="ov-model" class="kv-val mono">-</span></div>
+          <div class="kv"><span class="kv-label">Queue</span><span id="ov-queue" class="kv-val num">0</span></div>
+          <div class="kv"><span class="kv-label">Schedules</span><span id="ov-schedules" class="kv-val num">0</span></div>
+          <div class="kv"><span class="kv-label">Timeout</span><span id="ov-timeout" class="kv-val mono">-</span></div>
+          <div class="kv"><span class="kv-label">Timezone</span><span id="ov-timezone" class="kv-val mono">-</span></div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2 class="section-title">Provider and Model</h2>
+        </div>
+        <div id="provider-list" class="pill-group"></div>
+        <div class="divider"></div>
+        <div class="row gap-sm">
+          <input id="model-search" class="input" type="search" placeholder="Search or enter model ID">
+          <button id="load-models-btn" class="btn btn-ghost btn-sm" type="button">Catalog</button>
+        </div>
+        <div class="row gap-sm mt-sm">
+          <button id="apply-model-btn" class="btn btn-primary btn-sm" type="button">Set Model</button>
+          <button id="default-model-btn" class="btn btn-ghost btn-sm" type="button">Use Default</button>
+        </div>
+        <div id="model-list" class="list mt-sm hidden"></div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2 class="section-title">Queue and Outbox</h2>
+          <button id="retry-outbox-btn" class="btn btn-ghost btn-sm hidden" type="button">Retry Outbox</button>
+        </div>
+        <div id="queue-list" class="list"></div>
+        <div id="outbox-list" class="list mt-sm"></div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2 class="section-title">Activity</h2>
+          <button id="clear-log-btn" class="btn btn-ghost btn-sm" type="button">Clear</button>
+        </div>
+        <div id="activity-log" class="activity-log mono small"></div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2 class="section-title">Conversation</h2>
+        </div>
+        <div class="row gap-sm">
+          <button id="clear-history-btn" class="btn btn-ghost btn-sm" type="button">Clear History</button>
+          <button id="reset-memory-btn" class="btn btn-danger-outline btn-sm" type="button">Reset Memory</button>
+        </div>
+      </section>
+    </main>
+
+    <main id="view-schedules" class="view hidden">
+      <section class="card">
+        <div class="card-head">
+          <h2 class="section-title">Scheduled Tasks</h2>
+          <button id="toggle-sch-form-btn" class="btn btn-primary btn-sm" type="button">New</button>
+        </div>
+        <form id="sch-form" class="form hidden">
+          <div class="field">
+            <label for="sch-kind">Kind</label>
+            <select id="sch-kind" class="input">
+              <option value="reminder">Reminder</option>
+              <option value="agent_turn">Agent Task</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="sch-name">Name</label>
+            <input id="sch-name" class="input" type="text" placeholder="Morning check" required>
+          </div>
+          <div class="field">
+            <label for="sch-type">Frequency</label>
+            <select id="sch-type" class="input">
+              <option value="daily">Daily</option>
+              <option value="weekly">Weekly</option>
+              <option value="once">Once</option>
+              <option value="interval">Interval</option>
+            </select>
+          </div>
+          <div id="sch-weekly-days" class="field hidden">
+            <label>Days</label>
+            <div class="pill-group" id="weekday-picker"></div>
+          </div>
+          <div id="sch-time-field" class="field">
+            <label for="sch-time">Time (HH:MM)</label>
+            <input id="sch-time" class="input mono" type="text" value="09:00" placeholder="09:00">
+          </div>
+          <div id="sch-once-field" class="field hidden">
+            <label for="sch-at">Date and Time (YYYY-MM-DD HH:MM)</label>
+            <input id="sch-at" class="input mono" type="text" placeholder="2026-12-30 09:00">
+          </div>
+          <div id="sch-interval-field" class="field hidden">
+            <label for="sch-every">Interval (e.g. 30m, 2h)</label>
+            <input id="sch-every" class="input mono" type="text" placeholder="1h">
+          </div>
+          <div class="row gap-sm">
+            <div class="field flex-1">
+              <label for="sch-tz">Timezone</label>
+              <input id="sch-tz" class="input mono" type="text" value="UTC" placeholder="Asia/Shanghai">
+            </div>
+            <div class="field flex-1">
+              <label for="sch-misfire">Misfire</label>
+              <select id="sch-misfire" class="input">
+                <option value="run_once">run_once</option>
+                <option value="skip">skip</option>
+              </select>
+            </div>
+          </div>
+          <div class="field">
+            <label id="sch-payload-label" for="sch-payload">Reminder Text</label>
+            <textarea id="sch-payload" class="input textarea" rows="3" placeholder="Message or prompt" required></textarea>
+          </div>
+          <div class="row gap-sm">
+            <button class="btn btn-primary btn-sm" type="submit">Create</button>
+            <button id="cancel-sch-form-btn" class="btn btn-ghost btn-sm" type="button">Cancel</button>
+          </div>
+        </form>
+        <div id="schedule-list" class="list mt-sm"></div>
+      </section>
+    </main>
+
+    <main id="view-usage" class="view hidden">
+      <section class="card">
+        <div class="segmented" id="usage-periods">
+          <button type="button" class="seg-btn" data-period="today">Today</button>
+          <button type="button" class="seg-btn active" data-period="week">7D</button>
+          <button type="button" class="seg-btn" data-period="month">30D</button>
+          <button type="button" class="seg-btn" data-period="all">All</button>
+        </div>
+        <div class="stats-grid mt-sm">
+          <div class="stat"><div class="stat-label">Turns</div><div id="u-turns" class="stat-val num">0</div></div>
+          <div class="stat"><div class="stat-label">Input / Cached</div><div id="u-input" class="stat-val num">0</div></div>
+          <div class="stat"><div class="stat-label">Output / Reason</div><div id="u-output" class="stat-val num">0</div></div>
+          <div class="stat"><div class="stat-label">Cost</div><div id="u-cost" class="stat-val num">$0.0000</div></div>
+        </div>
+      </section>
+      <section class="card">
+        <div class="card-head">
+          <h2 class="section-title">Daily Turns (14D)</h2>
+          <span id="chart-hover" class="muted small mono"></span>
+        </div>
+        <div id="usage-chart" class="chart-wrap"></div>
+      </section>
+      <section class="card">
+        <div class="card-head"><h2 class="section-title">By Provider</h2></div>
+        <div id="usage-providers" class="list"></div>
+      </section>
+    </main>
+
+    <main id="view-config" class="view hidden">
+      <section class="card">
+        <div class="segmented" id="config-tabs">
+          <button type="button" class="seg-btn active" data-sub="memory">Memory</button>
+          <button type="button" class="seg-btn" data-sub="soul">Soul</button>
+          <button type="button" class="seg-btn" data-sub="skills">Skills</button>
+          <button type="button" class="seg-btn" data-sub="mcp">MCP</button>
+        </div>
+
+        <div id="cfg-memory" class="cfg-pane mt-sm">
+          <textarea id="memory-editor" class="input textarea mono" rows="12" placeholder="MEMORY.md"></textarea>
+          <div class="row gap-sm mt-sm">
+            <button id="save-memory-btn" class="btn btn-primary btn-sm" type="button">Save Memory</button>
+          </div>
+        </div>
+
+        <div id="cfg-soul" class="cfg-pane mt-sm hidden">
+          <textarea id="soul-editor" class="input textarea" rows="10" placeholder="Bot system instructions"></textarea>
+          <div class="row gap-sm mt-sm">
+            <button id="save-soul-btn" class="btn btn-primary btn-sm" type="button">Save and Reload</button>
+          </div>
+        </div>
+
+        <div id="cfg-skills" class="cfg-pane mt-sm hidden">
+          <div class="row gap-sm">
+            <input id="skill-name-input" class="input mono" type="text" placeholder="skill-name">
+            <button id="new-skill-btn" class="btn btn-ghost btn-sm" type="button">New</button>
+          </div>
+          <div id="skills-list" class="list mt-sm"></div>
+          <div id="skill-editor-wrap" class="mt-sm hidden">
+            <div class="card-head">
+              <span id="skill-editor-title" class="mono small">SKILL.md</span>
+              <button id="delete-skill-btn" class="btn btn-danger-outline btn-sm hidden" type="button">Delete</button>
+            </div>
+            <textarea id="skill-editor" class="input textarea mono" rows="12"></textarea>
+            <div class="row gap-sm mt-sm">
+              <button id="save-skill-btn" class="btn btn-primary btn-sm" type="button">Save Private Override</button>
+              <button id="close-skill-btn" class="btn btn-ghost btn-sm" type="button">Close</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="cfg-mcp" class="cfg-pane mt-sm hidden">
+          <div id="mcp-list" class="list"></div>
+          <div class="divider"></div>
+          <form id="mcp-form" class="form">
+            <div class="row gap-sm">
+              <input id="mcp-name" class="input flex-1 mono" type="text" placeholder="server-name" required>
+              <input id="mcp-cmd" class="input flex-1 mono" type="text" placeholder="command" required>
+            </div>
+            <input id="mcp-args" class="input mono" type="text" placeholder="Args separated by spaces (optional)">
+            <textarea id="mcp-env" class="input textarea mono" rows="2" placeholder="KEY=@env:VAR (one per line, optional)"></textarea>
+            <button class="btn btn-primary btn-sm" type="submit">Add MCP Server</button>
+          </form>
+        </div>
+      </section>
+    </main>
+
+    <main id="view-files" class="view hidden">
+      <section class="card">
+        <div class="card-head">
+          <div id="file-breadcrumb" class="breadcrumb mono small"></div>
+          <button id="file-up-btn" class="btn btn-ghost btn-sm hidden" type="button">Up</button>
+        </div>
+        <div id="file-list" class="list"></div>
+      </section>
+      <section id="file-preview-card" class="card hidden">
+        <div class="card-head">
+          <span id="file-preview-name" class="mono small"></span>
+          <div class="row gap-sm">
+            <button id="file-send-btn" class="btn btn-primary btn-sm" type="button">Send to Chat</button>
+            <button id="file-close-btn" class="btn btn-ghost btn-sm" type="button">Close</button>
+          </div>
+        </div>
+        <pre id="file-preview-body" class="code-preview mono small"></pre>
+      </section>
+    </main>
+
+    <main id="view-system" class="view hidden">
+      <section class="card">
+        <div class="card-head">
+          <h2 class="section-title">All Bots</h2>
+          <button id="sys-reload-btn" class="btn btn-ghost btn-sm" type="button">Reload All</button>
+        </div>
+        <div id="sys-bots-list" class="list"></div>
+      </section>
+      <section class="card">
+        <div class="card-head">
+          <h2 class="section-title">Global Skills</h2>
+          <button id="new-global-skill-btn" class="btn btn-ghost btn-sm" type="button">New</button>
+        </div>
+        <div id="global-skills-list" class="list"></div>
+        <div id="global-skill-editor-wrap" class="mt-sm hidden">
+          <div class="row gap-sm">
+            <input id="global-skill-name" class="input mono flex-1" type="text" placeholder="skill-name">
+            <button id="delete-global-skill-btn" class="btn btn-danger-outline btn-sm hidden" type="button">Delete</button>
+          </div>
+          <textarea id="global-skill-editor" class="input textarea mono mt-sm" rows="10"></textarea>
+          <div class="row gap-sm mt-sm">
+            <button id="save-global-skill-btn" class="btn btn-primary btn-sm" type="button">Save Global Skill</button>
+            <button id="close-global-skill-btn" class="btn btn-ghost btn-sm" type="button">Close</button>
+          </div>
+        </div>
+      </section>
+      <section class="card">
+        <div class="card-head">
+          <h2 class="section-title">Doctor</h2>
+          <button id="sys-doctor-btn" class="btn btn-ghost btn-sm" type="button">Run</button>
+        </div>
+        <div id="sys-doctor-list" class="list"></div>
+      </section>
+    </main>
+
+    <nav class="tabbar" aria-label="Navigation">
+      <button type="button" class="tab-btn active" data-view="overview">Home</button>
+      <button type="button" class="tab-btn" data-view="schedules">Tasks</button>
+      <button type="button" class="tab-btn" data-view="usage">Usage</button>
+      <button type="button" class="tab-btn" data-view="config">Config</button>
+      <button type="button" class="tab-btn" data-view="files">Files</button>
+      <button type="button" class="tab-btn hidden" id="tab-system" data-view="system">System</button>
+    </nav>
+  </div>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

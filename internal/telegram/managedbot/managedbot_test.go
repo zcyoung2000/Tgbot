@@ -13,6 +13,14 @@ import (
 	"github.com/gotd/td/tgerr"
 )
 
+func createRetryAfter(err error) time.Duration {
+	var createErr *CreateError
+	if !errors.As(err, &createErr) {
+		return 0
+	}
+	return createErr.RetryAfter
+}
+
 func TestCreateRejectsExistingBotBeforeTokenLookup(t *testing.T) {
 	manager := Manager{ID: 1, OwnerID: 7}
 	bots := []*tg.User{
@@ -20,7 +28,7 @@ func TestCreateRejectsExistingBotBeforeTokenLookup(t *testing.T) {
 		{ID: 2, Bot: true, Username: "other_bot"},
 	}
 	for _, username := range []string{"MANAGER_bot", "Other_Bot"} {
-		created, err := manager.Create(context.Background(), nil, bots, 7, "Test", username)
+		created, err := manager.CreateWithReservation(context.Background(), nil, bots, 7, "Test", username, nil)
 		if created != nil || err == nil || !strings.Contains(err.Error(), "已存在") {
 			t.Errorf("expected rejection of existing username %q, got %v", username, err)
 		}
@@ -29,7 +37,7 @@ func TestCreateRejectsExistingBotBeforeTokenLookup(t *testing.T) {
 
 func TestCreateHonorsPersistedCooldown(t *testing.T) {
 	manager := Manager{CreateNotBefore: time.Now().Add(time.Hour)}
-	if _, err := manager.Create(context.Background(), nil, nil, 0, "New", "new_bot"); err == nil || !strings.Contains(err.Error(), "创建冷却") || CreateRetryAfter(err) <= 0 {
+	if _, err := manager.CreateWithReservation(context.Background(), nil, nil, 0, "New", "new_bot", nil); err == nil || !strings.Contains(err.Error(), "创建冷却") || createRetryAfter(err) <= 0 {
 		t.Fatalf("creation reservation was not enforced: %v", err)
 	}
 }
@@ -45,11 +53,11 @@ func TestCreateLimitUsesLaterDeadline(t *testing.T) {
 		}
 	}
 	manager.CreateNotBefore = now.Add(time.Hour)
-	if err := manager.CheckCreateLimit(now); CreateRetryAfter(err) != 4*time.Hour {
+	if err := manager.CheckCreateLimit(now); createRetryAfter(err) != 4*time.Hour {
 		t.Fatalf("short server wait should respect the local window: %v", err)
 	}
 	manager.CreateNotBefore = now.Add(6 * time.Hour)
-	if err := manager.CheckCreateLimit(now); CreateRetryAfter(err) != 6*time.Hour {
+	if err := manager.CheckCreateLimit(now); createRetryAfter(err) != 6*time.Hour {
 		t.Fatalf("long server wait should override the local window: %v", err)
 	}
 	if err := manager.CheckCreateLimit(manager.CreateNotBefore); err != nil {
@@ -99,10 +107,10 @@ func TestCreateAndRefreshOnlyNewIdentity(t *testing.T) {
 		body := strings.NewReader(`{"ok":true,"result":` + result + "}")
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(body)}, nil
 	})}
-	if _, err := manager.Create(ctx, creationAPI{resultID: 2}, bots, 7, "New", "new_bot"); err == nil {
+	if _, err := manager.CreateWithReservation(ctx, creationAPI{resultID: 2}, bots, 7, "New", "new_bot", nil); err == nil {
 		t.Fatal("accepted an existing ID under a new username")
 	}
-	created, err := manager.Create(ctx, creationAPI{resultID: 3}, bots, 7, "New", "new_bot")
+	created, err := manager.CreateWithReservation(ctx, creationAPI{resultID: 3}, bots, 7, "New", "new_bot", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -256,7 +264,7 @@ func TestConfigureAndCreateRejectManagerAndTelegramFailures(t *testing.T) {
 		{manager, 7, []*tg.User{{ID: 8, Bot: true, AccessHash: 1}}, "请先为当前账号运行"},
 		{manager, 7, []*tg.User{{ID: 1, Bot: true, AccessHash: 0}}, "请先为当前账号运行"},
 	} {
-		if _, err := test.manager.Create(context.Background(), managedAPI{}, test.bots, test.owner, "New", "new_bot"); err == nil || !strings.Contains(err.Error(), test.want) {
+		if _, err := test.manager.CreateWithReservation(context.Background(), managedAPI{}, test.bots, test.owner, "New", "new_bot", nil); err == nil || !strings.Contains(err.Error(), test.want) {
 			t.Errorf("Create failure = %v, want %q", err, test.want)
 		}
 	}
@@ -279,7 +287,7 @@ func TestConfigureAndCreateRejectManagerAndTelegramFailures(t *testing.T) {
 		t.Fatal("accepted username check error")
 	}
 	api.checkErr = tgerr.New(420, "FLOOD_PREMIUM_WAIT_3601")
-	if err := create(); CreateRetryAfter(err) != 3601*time.Second || !strings.Contains(err.Error(), "3601 秒") || reservations != 0 {
+	if err := create(); createRetryAfter(err) != 3601*time.Second || !strings.Contains(err.Error(), "3601 秒") || reservations != 0 {
 		t.Fatalf("username check flood wait = %v, reservations = %d", err, reservations)
 	}
 	api.checkErr = nil
@@ -288,23 +296,23 @@ func TestConfigureAndCreateRejectManagerAndTelegramFailures(t *testing.T) {
 	}
 	api.createErr = tgerr.New(400, "USERNAME_OCCUPIED")
 	var rejected *CreateError
-	if _, err := manager.Create(context.Background(), api, bots, 7, "New", "new_bot"); !errors.As(err, &rejected) || !rejected.Rejected || !strings.Contains(err.Error(), "用户名已被占用") {
+	if _, err := manager.CreateWithReservation(context.Background(), api, bots, 7, "New", "new_bot", nil); !errors.As(err, &rejected) || !rejected.Rejected || !strings.Contains(err.Error(), "用户名已被占用") {
 		t.Fatalf("classified create error = %v", err)
 	}
 	api.createErr = tgerr.New(420, "FLOOD_WAIT_3600")
-	if _, err := manager.Create(context.Background(), api, bots, 7, "New", "new_bot"); err == nil || !strings.Contains(err.Error(), "1 小时") || CreateRetryAfter(err) != time.Hour {
-		t.Fatalf("classified frequency limit = %v, retry=%s", err, CreateRetryAfter(err))
+	if _, err := manager.CreateWithReservation(context.Background(), api, bots, 7, "New", "new_bot", nil); err == nil || !strings.Contains(err.Error(), "1 小时") || createRetryAfter(err) != time.Hour {
+		t.Fatalf("classified frequency limit = %v, retry=%s", err, createRetryAfter(err))
 	}
 	api.createErr = tgerr.New(400, "BOT_CREATE_LIMIT_EXCEEDED")
-	if _, err := manager.Create(context.Background(), api, bots, 7, "New", "new_bot"); err == nil || !strings.Contains(err.Error(), "数量已达到") {
+	if _, err := manager.CreateWithReservation(context.Background(), api, bots, 7, "New", "new_bot", nil); err == nil || !strings.Contains(err.Error(), "数量已达到") {
 		t.Fatalf("classified bot count limit = %v", err)
 	}
 	api.createErr = tgerr.New(500, "INTERNAL")
-	if _, err := manager.Create(context.Background(), api, bots, 7, "New", "new_bot"); err == nil || !strings.Contains(err.Error(), "可能已创建") {
+	if _, err := manager.CreateWithReservation(context.Background(), api, bots, 7, "New", "new_bot", nil); err == nil || !strings.Contains(err.Error(), "可能已创建") {
 		t.Fatalf("uncertain server error = %v", err)
 	}
 	api.createErr = errors.New("unknown")
-	if _, err := manager.Create(context.Background(), api, bots, 7, "New", "new_bot"); err == nil || !strings.Contains(err.Error(), "可能已创建") {
+	if _, err := manager.CreateWithReservation(context.Background(), api, bots, 7, "New", "new_bot", nil); err == nil || !strings.Contains(err.Error(), "可能已创建") {
 		t.Fatalf("unknown create error = %v", err)
 	}
 }
@@ -450,8 +458,33 @@ func TestDeleteBotReportsBotFatherAndContextFailures(t *testing.T) {
 	if _, err := waitForButton(cancelled, fake, &tg.InputPeerUser{}, 99, 0, false, func(string) bool { return true }); err == nil {
 		t.Fatal("waitForButton ignored cancellation")
 	}
-	if _, err := waitForText(cancelled, fake, &tg.InputPeerUser{}, 99, 0, func(string) bool { return true }); err == nil {
-		t.Fatal("waitForText ignored cancellation")
+	if _, err := waitForTextMatching(cancelled, fake, &tg.InputPeerUser{}, 99, 0, false, func(string) bool { return true }); err == nil {
+		t.Fatal("waitForTextMatching ignored cancellation")
+	}
+}
+
+func TestDeleteBotPaginationWaitsForStalePageUpdate(t *testing.T) {
+	page1 := &tg.Message{
+		ID: 11, Message: "Choose a bot (page 1)", PeerID: &tg.PeerUser{UserID: 99},
+		ReplyMarkup: &tg.ReplyInlineMarkup{Rows: []tg.KeyboardInlineButtonRow{{Buttons: []tg.KeyboardInlineButton{{
+			Text: "»", Type: &tg.InlineButtonTypeCallback{Data: []byte("next-page")},
+		}}}}},
+	}
+	page2 := &tg.Message{
+		ID: 11, Message: "Choose a bot (page 2)", PeerID: &tg.PeerUser{UserID: 99},
+		ReplyMarkup: &tg.ReplyInlineMarkup{Rows: []tg.KeyboardInlineButtonRow{{Buttons: []tg.KeyboardInlineButton{{
+			Text: "@child_bot", Type: &tg.InlineButtonTypeCallback{Data: []byte("select-child")},
+		}}}}},
+	}
+	editedConfirmation := &tg.Message{ID: 11, Message: "Are you sure you want to delete this bot?", PeerID: &tg.PeerUser{UserID: 99}}
+	gone := &tg.Message{ID: 12, Message: "Bot is gone", PeerID: &tg.PeerUser{UserID: 99}}
+	// Return page1 twice after clicking next page to simulate a slow BotFather edit.
+	fake := &botFatherFake{history: [][]*tg.Message{{{ID: 10}}, {page1}, {page1}, {page1}, {page2}, {editedConfirmation}, {gone}}}
+	if err := DeleteBot(context.Background(), fake, "child_bot"); err != nil {
+		t.Fatalf("DeleteBot with stale page edit failed: %v", err)
+	}
+	if string(fake.callback) != "select-child" {
+		t.Fatalf("last callback = %q, want select-child", fake.callback)
 	}
 }
 

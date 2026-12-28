@@ -1,6 +1,9 @@
 package provider
 
-import "strings"
+import (
+	"os/exec"
+	"strings"
+)
 
 // CanonicalName accepts CLI aliases and keeps persisted state stable.
 func CanonicalName(name string) string {
@@ -18,6 +21,34 @@ func CanonicalName(name string) string {
 	default:
 		return ""
 	}
+}
+
+// CommandName returns the CLI executable name for a provider name or alias.
+func CommandName(name string) string {
+	switch CanonicalName(name) {
+	case "codex":
+		return "codex"
+	case "claude":
+		return "claude"
+	case "codebuddy":
+		return "codebuddy"
+	case "pi":
+		return "pi"
+	case "antigravity":
+		return "agy"
+	default:
+		return ""
+	}
+}
+
+// Available reports whether the provider's CLI binary is present on PATH.
+func Available(name string) bool {
+	command := CommandName(name)
+	if command == "" {
+		return false
+	}
+	_, err := exec.LookPath(command)
+	return err == nil
 }
 
 func SupportedNames() []string {

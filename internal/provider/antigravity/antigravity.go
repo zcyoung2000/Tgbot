@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	acp "github.com/coder/acp-go-sdk"
 	"tgbot/internal/provider"
@@ -322,6 +323,9 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 		return provider.TurnResult{}, stopAndWait(cmd, fmt.Errorf("Antigravity prompt: %w", err))
 	}
 	_ = stdin.Close()
+	if err := waitForConnection(ctx, cmd, connection); err != nil {
+		return provider.TurnResult{}, err
+	}
 	waitErr := cmd.Wait()
 	if ctx.Err() != nil {
 		return provider.TurnResult{}, ctx.Err()
@@ -332,7 +336,6 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 	if waitErr != nil {
 		return provider.TurnResult{}, fmt.Errorf("Antigravity exited: %w: %s", waitErr, strings.TrimSpace(stderr.String()))
 	}
-	<-connection.Done()
 	answerText, clientUsage := acpClient.snapshot()
 	if strings.TrimSpace(answerText) == "" {
 		return provider.TurnResult{}, errors.New("Antigravity returned no assistant text")
@@ -408,6 +411,7 @@ func (p *Provider) Models(ctx context.Context, cwd string) ([]provider.Model, er
 		return nil, stopAndWait(cmd, fmt.Errorf("create Antigravity ACP session for model discovery: %w", err))
 	}
 	_ = stdin.Close()
+	_ = waitForConnection(ctx, cmd, connection)
 	if err := cmd.Wait(); err != nil {
 		return nil, fmt.Errorf("Antigravity ACP model discovery exited: %w: %s", err, strings.TrimSpace(stderr.String()))
 	}
@@ -462,6 +466,23 @@ func isModelOption(option *acp.SessionConfigOptionSelect) bool {
 		return true
 	}
 	return option.Category != nil && strings.EqualFold(string(*option.Category), "model")
+}
+
+func waitForConnection(ctx context.Context, cmd *exec.Cmd, connection *acp.ClientSideConnection) error {
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-connection.Done():
+		return nil
+	case <-timer.C:
+		_ = provider.KillCommand(cmd)
+		<-connection.Done()
+		return nil
+	case <-ctx.Done():
+		_ = provider.KillCommand(cmd)
+		<-connection.Done()
+		return ctx.Err()
+	}
 }
 
 func stopAndWait(cmd *exec.Cmd, err error) error {

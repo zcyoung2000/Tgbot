@@ -161,3 +161,41 @@ func TestAccountWriterCannotReplaceRegistryDirectory(t *testing.T) {
 		t.Fatal("replaced a directory with the account registry file")
 	}
 }
+
+func TestRemoveAccountDeletesProfileAndProtectsDefault(t *testing.T) {
+	dataDir := t.TempDir()
+	work, err := AddAccount(dataDir, "Work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	home, err := ProfileDirectory(dataDir, work.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RemoveAccount(dataDir, "default"); err == nil {
+		t.Fatal("removed CLI default")
+	}
+	if _, err := RemoveAccount(dataDir, "CLI default"); err == nil {
+		t.Fatal("removed CLI default by name")
+	}
+	if _, err := RemoveAccount(dataDir, "missing"); err == nil {
+		t.Fatal("removed missing account")
+	}
+	removed, err := RemoveAccount(dataDir, "work")
+	if err != nil {
+		t.Fatalf("RemoveAccount: %v", err)
+	}
+	if removed.ID != work.ID {
+		t.Fatalf("removed ID = %q, want %q", removed.ID, work.ID)
+	}
+	if _, err := os.Stat(home); !os.IsNotExist(err) {
+		t.Fatalf("profile dir still exists: %v", err)
+	}
+	accounts, err := Accounts(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(accounts) != 1 || accounts[0].ID != "" {
+		t.Fatalf("remaining accounts = %#v", accounts)
+	}
+}

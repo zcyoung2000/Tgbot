@@ -23,6 +23,7 @@ import (
 
 	tg "github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
+	"golang.org/x/time/rate"
 	"tgbot/internal/config"
 	"tgbot/internal/managerbot"
 	"tgbot/internal/mcpserver"
@@ -35,6 +36,7 @@ import (
 	"tgbot/internal/sendfile"
 	"tgbot/internal/skill"
 	"tgbot/internal/store"
+	"tgbot/internal/transcribe"
 )
 
 type Runtime struct {
@@ -45,7 +47,9 @@ type Runtime struct {
 	toolPath            string
 	skillStore          *skill.Store
 	globalSkills        *skill.Store
+	transcriber         transcribe.Transcriber
 	queue               chan store.Job
+	scheduleWake        chan struct{}
 	provider            provider.Provider
 	providerKey         string
 	providerMu          sync.Mutex
@@ -54,15 +58,25 @@ type Runtime struct {
 	laneMu              sync.Mutex
 	activeMu            sync.Mutex
 	activeJob           int64
+	activeStartedAt     time.Time
+	activeAction        string
+	activeSteps         int64
 	activeStop          context.CancelFunc
+	activeStopReq       *atomic.Bool
 	activeDone          chan struct{}
 	activeSteerer       provider.Steerer
+	webAppURL           string
+	webAppMenuButton    bool
+	eventsMu            sync.Mutex
+	eventsClosed        bool
+	eventSubs           map[chan LiveEvent]struct{}
 	deliveryMu          sync.Mutex
 	progressInterval    time.Duration
+	turnTimeoutDur      time.Duration
 	telegramRateMu      sync.Mutex
 	telegramRate        map[int64]*chatRateState
 	globalRateMu        sync.Mutex
-	globalNextSend      time.Time
+	globalLimiter       *rate.Limiter
 	privateRateInterval time.Duration
 	groupRateInterval   time.Duration
 	globalRateInterval  time.Duration
@@ -74,7 +88,7 @@ type Runtime struct {
 
 type chatRateState struct {
 	mu           sync.Mutex
-	nextAllowed  time.Time
+	limiter      *rate.Limiter
 	blockedUntil time.Time
 	finalWaiting atomic.Int64
 }
@@ -87,7 +101,7 @@ var createTelegramBot = func(token string, options ...tg.Option) (*tg.Bot, error
 
 const telegramDeliveryTimeout = 2 * time.Minute
 
-func NewRuntime(cfg config.BotConfig, dataRoot, configPath string) (*Runtime, error) {
+func NewRuntime(cfg config.BotConfig, dataRoot, configPath string, opts ...RuntimeOption) (*Runtime, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -152,15 +166,21 @@ func NewRuntime(cfg config.BotConfig, dataRoot, configPath string) (*Runtime, er
 		selected = persisted
 	}
 	agyAccountID := ""
+	agyHome := ""
 	if selected == "antigravity" {
 		agyAccountID = selectedAntigravityAccount(context.Background(), s)
+		if agyAccountID != "" {
+			resolvedHome, homeErr := antigravity.ProfileDirectory(serviceDataDir, agyAccountID)
+			if homeErr != nil {
+				slog.Warn("selected Antigravity account unavailable; falling back to CLI default", "bot", cfg.ID, "account", agyAccountID, "error", homeErr)
+				_ = s.DeleteState(context.Background(), "selected_antigravity_account")
+				agyAccountID = ""
+			} else {
+				agyHome = resolvedHome
+			}
+		}
 	}
 	providerInstance, err := newProviderForAccount(selected, root, serviceDataDir, agyAccountID)
-	if err != nil {
-		_ = s.Close()
-		return nil, err
-	}
-	agyHome, err := antigravity.ProfileDirectory(serviceDataDir, agyAccountID)
 	if err != nil {
 		_ = s.Close()
 		return nil, err
@@ -178,8 +198,32 @@ func NewRuntime(cfg config.BotConfig, dataRoot, configPath string) (*Runtime, er
 		_ = s.Close()
 		return nil, err
 	}
-	r := &Runtime{config: cfg, dataDir: root, serviceDataDir: serviceDataDir, configPath: configPath, toolPath: toolPath, skillStore: skillStore, globalSkills: globalSkills, queue: make(chan store.Job, 128), provider: providerInstance, providerKey: runtimeProviderKey(selected, agyAccountID), store: s, privateRateInterval: 1100 * time.Millisecond, groupRateInterval: 3100 * time.Millisecond, globalRateInterval: 35 * time.Millisecond, httpClient: &http.Client{Timeout: telegramDeliveryTimeout}}
-	telegram, err := createTelegramBot(cfg.Token(), tg.WithSkipGetMe(), tg.WithHTTPClient(time.Minute, &http.Client{Timeout: telegramDeliveryTimeout}), tg.WithWorkers(1), tg.WithDefaultHandler(r.handleUpdate), tg.WithErrorsHandler(func(err error) {
+	r := &Runtime{
+		config:              cfg,
+		dataDir:             root,
+		serviceDataDir:      serviceDataDir,
+		configPath:          configPath,
+		toolPath:            toolPath,
+		skillStore:          skillStore,
+		globalSkills:        globalSkills,
+		transcriber:         transcribe.FromEnv(),
+		queue:               make(chan store.Job, 128),
+		scheduleWake:        make(chan struct{}, 1),
+		provider:            providerInstance,
+		providerKey:         runtimeProviderKey(selected, agyAccountID),
+		store:               s,
+		privateRateInterval: 1100 * time.Millisecond,
+		groupRateInterval:   3100 * time.Millisecond,
+		globalRateInterval:  35 * time.Millisecond,
+		globalLimiter:       rate.NewLimiter(rate.Every(35*time.Millisecond), 1),
+		httpClient:          &http.Client{Timeout: telegramDeliveryTimeout},
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(r)
+		}
+	}
+	telegram, err := createTelegramBot(cfg.Token(), tg.WithSkipGetMe(), tg.WithHTTPClient(time.Minute, &http.Client{Timeout: telegramDeliveryTimeout}), tg.WithWorkers(4), tg.WithDefaultHandler(r.handleUpdate), tg.WithErrorsHandler(func(err error) {
 		slog.Error("Telegram client error", "bot", cfg.ID, "error", r.redact(err.Error()))
 	}))
 	if err != nil {
@@ -199,7 +243,7 @@ func NewRuntime(cfg config.BotConfig, dataRoot, configPath string) (*Runtime, er
 	}
 	r.telegram = telegram
 	r.telegramID = telegramUser.ID
-	if err := configureTelegramMenu(ctx, telegram, cfg.OwnerID); err != nil {
+	if err := configureTelegramMenu(ctx, telegram, cfg.OwnerID, r.webAppURL, r.webAppMenuButton); err != nil {
 		slog.Warn("configure Telegram menu", "bot", cfg.ID, "error", r.redact(err.Error()))
 	}
 	return r, nil
@@ -256,14 +300,17 @@ func removeTool(dataDir, name string) error {
 }
 
 func (r *Runtime) Close() {
+	r.eventsMu.Lock()
+	r.eventsClosed = true
+	for ch := range r.eventSubs {
+		close(ch)
+	}
+	r.eventSubs = nil
+	r.eventsMu.Unlock()
 	r.providerMu.Lock()
 	_ = r.provider.Stop()
 	r.providerMu.Unlock()
 	_ = r.store.Close()
-}
-
-func newProvider(name, dataDir string) (provider.Provider, error) {
-	return newProviderForAccount(name, dataDir, dataDir, "")
 }
 
 func newProviderForAccount(name, botDataDir, serviceDataDir, agyAccountID string) (provider.Provider, error) {
@@ -401,6 +448,8 @@ func (r *Runtime) Run(ctx context.Context) {
 	go func() { defer close(workerDone); r.processQueue(ctx) }()
 	deliveryDone := make(chan struct{})
 	go r.runDeliveryRecovery(ctx, deliveryDone)
+	schedulerDone := make(chan struct{})
+	go r.runScheduler(ctx, schedulerDone)
 	for _, job := range queued {
 		select {
 		case r.queue <- job:
@@ -412,12 +461,17 @@ func (r *Runtime) Run(ctx context.Context) {
 	}
 	slog.Info("Telegram bot started", "id", r.config.ID, "name", r.config.Name)
 	r.telegram.Start(ctx)
+	<-schedulerDone
 	<-workerDone
 	<-deliveryDone
 	slog.Info("Telegram bot stopped", "id", r.config.ID)
 }
 
 func (r *Runtime) handleUpdate(ctx context.Context, _ *tg.Bot, update *models.Update) {
+	if update.CallbackQuery != nil {
+		r.handleCallbackQuery(ctx, update.CallbackQuery)
+		return
+	}
 	if update.Message == nil || update.Message.From == nil {
 		return
 	}
@@ -444,13 +498,41 @@ func (r *Runtime) handleUpdate(ctx context.Context, _ *tg.Bot, update *models.Up
 		}
 		text += "Please inspect this file and use it as context: " + path
 	}
-	if text == "" {
-		if m.Audio != nil || m.Video != nil || m.Voice != nil || m.Animation != nil || m.Sticker != nil || m.VideoNote != nil || m.PaidMedia != nil {
-			_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("This media type is not supported yet. Send a document, photo, or text message."), nil)
-			return
-		} else {
+	if !hasMedia && (m.Voice != nil || m.Audio != nil) {
+		if r.transcriber == nil {
+			_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("Voice/audio transcription is not configured. Set TGBOT_STT_PROVIDER (or OPENAI_API_KEY / local whisper-cli / mlx_whisper) to enable it."), nil)
 			return
 		}
+		audioPath, audioErr := r.receiveAudioFile(ctx, m, update.ID)
+		if audioErr != nil {
+			_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("I could not receive that audio file: "+r.redact(audioErr.Error())), nil)
+			return
+		}
+		transcribeCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+		transcript, trErr := r.transcriber.Transcribe(transcribeCtx, audioPath)
+		cancel()
+		if trErr != nil {
+			_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("Could not transcribe audio: "+r.redact(trErr.Error())), nil)
+			return
+		}
+		transcript = strings.TrimSpace(transcript)
+		if transcript == "" {
+			_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("The audio transcript was empty."), nil)
+			return
+		}
+		_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("Transcribed voice message: "+shortLabel(transcript, 400)), nil)
+		if text != "" {
+			text += "\n\n"
+		}
+		text += "[Voice transcript]: " + transcript
+		hasMedia = true
+	}
+	if text == "" {
+		if m.Video != nil || m.Animation != nil || m.Sticker != nil || m.VideoNote != nil || m.PaidMedia != nil {
+			_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("This media type is not supported yet. Send a document, photo, voice/audio message, or text message."), nil)
+			return
+		}
+		return
 	}
 	if !hasMedia && r.handleControlText(ctx, m.Chat.ID, text) {
 		return
@@ -462,25 +544,64 @@ func (r *Runtime) handleUpdate(ctx context.Context, _ *tg.Bot, update *models.Up
 		switch command {
 		case "/start", "/help":
 			selected, model := r.selection(ctx)
-			text := fmt.Sprintf("Ready. Provider: %s\nModel: %s\nSend a task, or use the buttons below to change them.", r.providerDisplayName(ctx, selected), modelLabel(model))
+			text := fmt.Sprintf("Ready. Provider: %s\nModel: %s\nSend a task, or use the buttons below to manage this Bot.", r.providerDisplayName(ctx, selected), modelLabel(model))
 			_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage(text), r.mainKeyboard(ctx))
 			return
 		case "/menu":
-			_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("Provider and model controls."), r.mainKeyboard(ctx))
+			_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("Provider, model, queue, and usage controls."), r.mainKeyboard(ctx))
+			return
+		case "/panel":
+			if r.webAppURL == "" {
+				_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("Dashboard public URL is not configured. Set webApp.publicUrl (HTTPS) in bots.json to open the Telegram Mini App."), nil)
+				return
+			}
+			markup := models.InlineKeyboardMarkup{
+				InlineKeyboard: [][]models.InlineKeyboardButton{
+					{{Text: "Open Dashboard", WebApp: &models.WebAppInfo{URL: r.webAppURL}}},
+				},
+			}
+			_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("Open the Bot dashboard:"), markup)
 			return
 		case "/status":
-			selected, model := r.selection(ctx)
-			_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage(fmt.Sprintf("Bot: %s\nProvider: %s\nModel: %s\nWorkspace: %s", r.config.Name, r.providerDisplayName(ctx, selected), modelLabel(model), r.config.Workspace)), r.mainKeyboard(ctx))
+			_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage(r.formatStatus(ctx)), r.mainKeyboard(ctx))
+			return
+		case "/queue":
+			if len(fields) == 3 && strings.EqualFold(fields[1], "cancel") {
+				var jobID int64
+				if _, scanErr := fmt.Sscanf(fields[2], "%d", &jobID); scanErr != nil || jobID <= 0 {
+					_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("Usage: /queue cancel <job-id>"), nil)
+					return
+				}
+				cancelled, cancelErr := r.store.CancelQueuedJob(ctx, jobID)
+				if cancelErr != nil {
+					_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("Could not cancel job."), nil)
+					return
+				}
+				if !cancelled {
+					_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage(fmt.Sprintf("Job #%d is not queued.", jobID)), nil)
+					return
+				}
+				_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage(fmt.Sprintf("Cancelled queued job #%d.", jobID)), nil)
+				return
+			}
+			view, markup := r.queueView(ctx)
+			_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage(view), markup)
+			return
+		case "/usage":
+			period := ""
+			if len(fields) > 1 {
+				period = fields[1]
+			}
+			_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage(r.formatUsage(ctx, period)), r.mainKeyboard(ctx))
+			return
+		case "/schedule":
+			r.handleScheduleCommand(ctx, m.Chat.ID, text)
 			return
 		case "/stop":
-			r.activeMu.Lock()
-			stop := r.activeStop
-			r.activeMu.Unlock()
-			if stop == nil {
+			if !r.requestStopJob(0) {
 				_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("No task is currently running."), nil)
 				return
 			}
-			stop()
 			_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("Stop requested for the active task."), nil)
 			return
 		case "/provider":
@@ -524,7 +645,7 @@ func (r *Runtime) handleUpdate(ctx context.Context, _ *tg.Bot, update *models.Up
 			selected, _ := r.selection(ctx)
 			accountID := ""
 			if selected == "antigravity" {
-				accountID = selectedAntigravityAccount(ctx, r.store)
+				accountID = r.safeAntigravityAccount(ctx)
 			}
 			if len(fields) == 2 && fields[1] == "default" {
 				if err := r.store.DeleteState(ctx, modelStateKey(selected, accountID)); err != nil {
@@ -562,7 +683,7 @@ func (r *Runtime) handleUpdate(ctx context.Context, _ *tg.Bot, update *models.Up
 					_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("Usage: /memory add <durable fact or preference, up to 4000 characters>"), nil)
 					return
 				}
-				file, err := os.OpenFile(filepath.Join(r.dataDir, "MEMORY.md"), os.O_APPEND|os.O_WRONLY, 0o600)
+				file, err := os.OpenFile(filepath.Join(r.dataDir, "MEMORY.md"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 				if err == nil {
 					_, err = fmt.Fprintf(file, "\n- %s\n", strings.ReplaceAll(entry, "\n", " "))
 					closeErr := file.Close()
@@ -600,6 +721,7 @@ func (r *Runtime) handleUpdate(ctx context.Context, _ *tg.Bot, update *models.Up
 	}
 	select {
 	case r.queue <- job:
+		r.publishEvent(LiveEvent{Type: "queue_update", JobID: job.ID, Message: "Task queued"})
 	case <-ctx.Done():
 	}
 }
@@ -620,7 +742,9 @@ func (r *Runtime) trySteer(ctx context.Context, job store.Job) (bool, provider.S
 	if !started {
 		return false, provider.SteerRefused
 	}
-	outcome := steerer.Steer(ctx, job.Text)
+	steerCtx, steerCancel := context.WithTimeout(ctx, 5*time.Second)
+	outcome := steerer.Steer(steerCtx, job.Text)
+	steerCancel()
 	if outcome != provider.SteerAccepted && outcome != provider.SteerRefused && outcome != provider.SteerIndeterminate {
 		slog.Error("provider returned invalid steer outcome", "bot", r.config.ID, "job", job.ID, "outcome", outcome)
 		outcome = provider.SteerIndeterminate
@@ -658,8 +782,14 @@ func (r *Runtime) processQueue(ctx context.Context) {
 			agyAccountID := ""
 			if job.RecoveryCount > 0 {
 				selected, model, agyAccountID = job.RecoveryProvider, job.RecoveryModel, job.RecoveryAccountID
+				if selected == "antigravity" && agyAccountID != "" {
+					if _, err := antigravity.ProfileDirectory(r.serviceDataDir, agyAccountID); err != nil {
+						slog.Warn("recovery Antigravity account unavailable; falling back to CLI default", "bot", r.config.ID, "account", agyAccountID, "error", err)
+						agyAccountID = ""
+					}
+				}
 			} else if selected == "antigravity" {
-				agyAccountID = selectedAntigravityAccount(ctx, r.store)
+				agyAccountID = r.safeAntigravityAccount(ctx)
 			}
 			var recoveryCursor json.RawMessage
 			if job.RecoveryCount > 0 {
@@ -680,11 +810,14 @@ func (r *Runtime) processQueue(ctx context.Context) {
 				r.laneMu.Unlock()
 				continue
 			}
-			turnCtx, turnCancel := context.WithCancel(ctx)
+			turnTimeout := r.turnTimeout()
+			turnCtx, turnCancel := context.WithTimeout(ctx, turnTimeout)
+			stopReq := &atomic.Bool{}
 			r.activeMu.Lock()
-			r.activeJob, r.activeStop, r.activeDone = job.ID, turnCancel, make(chan struct{})
+			r.activeJob, r.activeStartedAt, r.activeAction, r.activeSteps, r.activeStop, r.activeStopReq, r.activeDone = job.ID, time.Now(), "Starting", 0, turnCancel, stopReq, make(chan struct{})
 			r.activeMu.Unlock()
 			r.laneMu.Unlock()
+			r.publishEvent(LiveEvent{Type: "turn_start", JobID: job.ID, Status: "running", Message: shortLabel(job.Text, 80)})
 			job.RecoveryProvider, job.RecoveryModel, job.RecoveryAccountID, job.RecoveryCursor = selected, model, agyAccountID, recoveryCursor
 			slog.Info("turn started", "bot", r.config.ID, "job", job.ID, "update", job.UpdateID, "provider", selected)
 			if err := r.ensureProvider(selected, agyAccountID); err != nil {
@@ -705,16 +838,17 @@ func (r *Runtime) processQueue(ctx context.Context) {
 			r.activeMu.Unlock()
 			progressState := &turnProgress{startedAt: time.Now()}
 			progressMessage := plainRichMessage(r.progressText(progressState.message(0)))
+			progressMarkup := stopProgressMarkup(job.ID)
 			progressMessageID := job.ProgressMessageID
 			var progressErr error
 			if job.RecoveryCount > 0 && progressMessageID > 0 {
 				progressErr = r.telegramProgressRequest(ctx, job.ChatID, func(requestCtx context.Context) error {
-					_, editErr := r.telegram.EditMessageText(requestCtx, &tg.EditMessageTextParams{ChatID: job.ChatID, MessageID: progressMessageID, RichMessage: &progressMessage})
+					_, editErr := r.telegram.EditMessageText(requestCtx, &tg.EditMessageTextParams{ChatID: job.ChatID, MessageID: progressMessageID, RichMessage: &progressMessage, ReplyMarkup: progressMarkup})
 					return editErr
 				})
 			}
 			if progressMessageID == 0 || progressErr != nil {
-				progress, sendErr := r.sendProgressMessage(ctx, job.ChatID, progressMessage)
+				progress, sendErr := r.sendProgressMessage(ctx, job.ChatID, progressMessage, progressMarkup)
 				progressErr = sendErr
 				if sendErr == nil {
 					progressMessageID = progress.ID
@@ -735,12 +869,38 @@ func (r *Runtime) processQueue(ctx context.Context) {
 				}
 				stopProgress = make(chan struct{})
 				progressStopped = make(chan struct{})
-				go r.refreshProgress(turnCtx, job.ChatID, progressMessageID, progressState, stopProgress, progressStopped)
+				go r.refreshProgress(turnCtx, job.ID, job.ChatID, progressMessageID, progressState, stopProgress, progressStopped)
 			} else {
 				slog.Warn("send progress message", "bot", r.config.ID, "job", job.ID, "error", r.redact(progressErr.Error()))
 			}
 			answer, cursor, usage, turnErr := r.handleMessage(turnCtx, job, selected, model, agyAccountID, func(event provider.Event) {
 				progressState.observe(event)
+				action := progressAction(event.Tool)
+				if event.Kind == "status" {
+					if st := progressStatus(event.Text); st != "" {
+						action = st
+					}
+				}
+				steps := progressState.steps.Load()
+				r.activeMu.Lock()
+				if r.activeJob == job.ID {
+					if event.Kind == "tool" || event.Kind == "tool_done" || event.Kind == "status" {
+						r.activeAction = action
+					}
+					r.activeSteps = steps
+				}
+				r.activeMu.Unlock()
+				if event.Kind == "tool" || event.Kind == "tool_done" || event.Kind == "status" {
+					r.publishEvent(LiveEvent{
+						Type:       event.Kind,
+						JobID:      job.ID,
+						Tool:       event.Tool,
+						Action:     action,
+						Steps:      steps,
+						ElapsedSec: max(int64(time.Since(progressState.startedAt).Seconds()), 0),
+						Failed:     event.Failed,
+					})
+				}
 			})
 			if stopProgress != nil {
 				close(stopProgress)
@@ -753,7 +913,12 @@ func (r *Runtime) processQueue(ctx context.Context) {
 			}
 			status, failure := "completed", ""
 			files := []string(nil)
-			if turnCtx.Err() != nil {
+			if stopReq.Load() {
+				status, failure, answer = "cancelled", "stopped by owner", "Task stopped by owner."
+			} else if errors.Is(turnCtx.Err(), context.DeadlineExceeded) {
+				failure = fmt.Sprintf("task timed out after %s", turnTimeout)
+				status, answer = "failed", "Error: "+failure
+			} else if turnCtx.Err() != nil {
 				status, failure, answer = "cancelled", "stopped by owner", "Task stopped by owner."
 			} else if turnErr != nil {
 				failure = r.redact(turnErr.Error())
@@ -768,13 +933,14 @@ func (r *Runtime) processQueue(ctx context.Context) {
 			turnCancel()
 			r.finishJob(ctx, job, answer, files, usage, status, failure, cursorKey, cursor)
 			r.clearActive(job.ID)
+			r.publishEvent(LiveEvent{Type: "turn_end", JobID: job.ID, Status: status, Message: shortLabel(failure, 120)})
 		}
 	}
 }
 
 func (r *Runtime) handleMessage(ctx context.Context, item store.Job, selected, model, agyAccountID string, onEvent func(provider.Event)) (string, json.RawMessage, *provider.Usage, error) {
 	startedAt := time.Now()
-	summary, history, err := r.store.ContextBeforeUpdate(ctx, item.UpdateID, 20)
+	summary, history, err := r.store.ContextForJob(ctx, item, 20)
 	if err != nil {
 		return "", nil, nil, err
 	}
@@ -830,12 +996,12 @@ func (r *Runtime) handleMessage(ctx context.Context, item store.Job, selected, m
 	var managerSocket string
 	if r.config.Manager {
 		var stopManagerTool func()
-		managerSocket, stopManagerTool, err = managerbot.Start(ctx, r.configPath, r.serviceDataDir, r.config.ID)
+		managerSocket, stopManagerTool, err = managerbot.Start(ctx, r.configPath, r.config.ID)
 		if err != nil {
 			return "", nil, nil, fmt.Errorf("start Bot management tool: %w", err)
 		}
 		defer stopManagerTool()
-		system += "\n\nThis Bot is a Tgbot Manager. Use tgbot-manager list to inspect other Bots, create --id ID --name NAME --username USERNAME --provider PROVIDER to create one, and delete <bot-id> to delete it from Tgbot and Telegram through BotFather. Use tgbot-manager mcp list <bot-id>, mcp add <bot-id> --name NAME --command COMMAND [--arg ARG ...] [--env KEY=VALUE ...], and mcp delete <bot-id> <name> to manage that Bot's private MCP servers. Use tgbot-manager skill global list|add|update|delete to manage shared Skills, and skill list|add|update|delete <bot-id> to manage a Bot's private Skills. Skill add and update read a complete SKILL.md document from stdin. Use @env:VARIABLE_NAME for MCP environment values that should come from the Tgbot service environment. Only create, delete, or modify Bots or Skills when the owner explicitly asks. MCP server and Skill changes take effect on the next turn.\n"
+		system += "\n\nThis Bot is a Tgbot Manager. Use tgbot-manager list to inspect other Bots, create --id ID --name NAME --username USERNAME --provider PROVIDER to create one, and delete <bot-id> to delete it from Tgbot and Telegram through BotFather. Use tgbot-manager mcp list <bot-id>, mcp add <bot-id> --name NAME --command COMMAND [--arg ARG ...] [--env KEY=VALUE ...], and mcp delete <bot-id> <name> to manage that Bot's private MCP servers. Use tgbot-manager skill global list|add|update|delete to manage shared Skills, and skill list|add|update|delete <bot-id> to manage a Bot's private Skills. Skill add and update read a complete SKILL.md document from stdin. Use tgbot-manager schedule list|create|pause|resume|delete|runs <bot-id> to manage another Bot's scheduled reminders and agent tasks. Use @env:VARIABLE_NAME for MCP environment values that should come from the Tgbot service environment. Only create, delete, or modify Bots, Skills, or schedules when the owner explicitly asks. MCP server and Skill changes take effect on the next turn.\n"
 	}
 	configuredMCPServers, err := mcpserver.NewStore(r.dataDir).List()
 	if err != nil {
@@ -1119,7 +1285,7 @@ func (r *Runtime) selection(ctx context.Context) (string, string) {
 	_, _ = r.store.GetState(ctx, "selected_provider", &providerName)
 	agyAccountID := ""
 	if providerName == "antigravity" {
-		agyAccountID = selectedAntigravityAccount(ctx, r.store)
+		agyAccountID = r.safeAntigravityAccount(ctx)
 	}
 	model, _ := r.modelForProvider(ctx, providerName, agyAccountID)
 	return providerName, model
@@ -1178,6 +1344,47 @@ func selectedAntigravityAccount(ctx context.Context, persistence *store.Store) s
 	return accountID
 }
 
+func (r *Runtime) safeAntigravityAccount(ctx context.Context) string {
+	accountID := selectedAntigravityAccount(ctx, r.store)
+	if accountID == "" || r.serviceDataDir == "" {
+		return accountID
+	}
+	if _, err := antigravity.ProfileDirectory(r.serviceDataDir, accountID); err != nil {
+		slog.Warn("selected Antigravity account unavailable; falling back to CLI default", "bot", r.config.ID, "account", accountID, "error", err)
+		_ = r.store.DeleteState(ctx, "selected_antigravity_account")
+		return ""
+	}
+	return accountID
+}
+
+func (r *Runtime) turnTimeout() time.Duration {
+	if r.turnTimeoutDur > 0 {
+		return r.turnTimeoutDur
+	}
+	if raw := strings.TrimSpace(r.config.TurnTimeout); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			return d
+		}
+	}
+	return 30 * time.Minute
+}
+
+func (r *Runtime) requestStopJob(jobID int64) bool {
+	r.activeMu.Lock()
+	activeID := r.activeJob
+	stop := r.activeStop
+	stopReq := r.activeStopReq
+	r.activeMu.Unlock()
+	if stop == nil || (jobID != 0 && activeID != jobID) {
+		return false
+	}
+	if stopReq != nil {
+		stopReq.Store(true)
+	}
+	stop()
+	return true
+}
+
 func runtimeProviderKey(name, accountID string) string {
 	if name == "antigravity" && accountID != "" {
 		return name + ":" + accountID
@@ -1210,7 +1417,7 @@ func (r *Runtime) clearActive(jobID int64) {
 	r.activeMu.Lock()
 	if r.activeJob == jobID {
 		done := r.activeDone
-		r.activeJob, r.activeStop, r.activeDone = 0, nil, nil
+		r.activeJob, r.activeStartedAt, r.activeAction, r.activeSteps, r.activeStop, r.activeStopReq, r.activeDone = 0, time.Time{}, "", 0, nil, nil, nil
 		r.activeSteerer = nil
 		if done != nil {
 			close(done)
@@ -1223,9 +1430,12 @@ func (r *Runtime) clearConversation(ctx context.Context, reset bool) (string, er
 	r.laneMu.Lock()
 	defer r.laneMu.Unlock()
 	r.activeMu.Lock()
-	stop, done := r.activeStop, r.activeDone
+	stop, stopReq, done := r.activeStop, r.activeStopReq, r.activeDone
 	r.activeMu.Unlock()
 	if stop != nil {
+		if stopReq != nil {
+			stopReq.Store(true)
+		}
 		stop()
 		select {
 		case <-done:
@@ -1236,6 +1446,11 @@ func (r *Runtime) clearConversation(ctx context.Context, reset bool) (string, er
 	if err := r.store.ClearConversation(ctx); err != nil {
 		return "", err
 	}
+	r.providerMu.Lock()
+	if r.provider != nil {
+		_ = r.provider.Stop()
+	}
+	r.providerMu.Unlock()
 	if err := os.RemoveAll(filepath.Join(r.dataDir, "sessions")); err != nil {
 		return "", err
 	}
@@ -1404,13 +1619,14 @@ func progressText(elapsed time.Duration, steps int64) string {
 	return fmt.Sprintf("Working %ds · %d %s", int64(elapsed.Seconds()), steps, unit)
 }
 
-func (r *Runtime) refreshProgress(ctx context.Context, chatID int64, messageID int, progress *turnProgress, stop <-chan struct{}, stopped chan<- struct{}) {
+func (r *Runtime) refreshProgress(ctx context.Context, jobID int64, chatID int64, messageID int, progress *turnProgress, stop <-chan struct{}, stopped chan<- struct{}) {
 	defer close(stopped)
 	interval := progressRefreshInterval(r.progressInterval, 0)
 	timer := time.NewTimer(interval)
 	defer timer.Stop()
 	var blockedUntil time.Time
 	lastMessage := ""
+	markup := stopProgressMarkup(jobID)
 	for {
 		select {
 		case <-stop:
@@ -1433,7 +1649,7 @@ func (r *Runtime) refreshProgress(ctx context.Context, chatID int64, messageID i
 			message := plainRichMessage(text)
 			err := r.telegramProgressRequest(editCtx, chatID, func(requestCtx context.Context) error {
 				_, editErr := r.telegram.EditMessageText(requestCtx, &tg.EditMessageTextParams{
-					ChatID: chatID, MessageID: messageID, RichMessage: &message,
+					ChatID: chatID, MessageID: messageID, RichMessage: &message, ReplyMarkup: markup,
 				})
 				return editErr
 			})
@@ -1529,34 +1745,31 @@ func (r *Runtime) telegramRequestWithPriority(ctx context.Context, chatID int64,
 	}
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	if progress && state.finalWaiting.Load() > 0 {
+	if progress && (state.finalWaiting.Load() > 0 || time.Now().Before(state.blockedUntil)) {
 		return errProgressSuperseded
 	}
-	interval := r.privateRateInterval
-	if r.config.OwnerID != 0 && chatID != r.config.OwnerID {
-		interval = r.groupRateInterval
-	}
-	if waitUntil := laterTime(state.nextAllowed, state.blockedUntil); time.Until(waitUntil) > 0 {
-		timer := time.NewTimer(time.Until(waitUntil))
+	if remaining := time.Until(state.blockedUntil); remaining > 0 {
+		timer := time.NewTimer(remaining)
 		select {
 		case <-timer.C:
 		case <-ctx.Done():
 			timer.Stop()
-			if remaining := time.Until(state.blockedUntil); remaining > 0 {
-				seconds := int((remaining + time.Second - 1) / time.Second)
+			seconds := int((time.Until(state.blockedUntil) + time.Second - 1) / time.Second)
+			if seconds > 0 {
 				return &tg.TooManyRequestsError{Message: "chat is cooling down after Telegram rate limit", RetryAfter: seconds}
 			}
 			return ctx.Err()
 		}
 	}
+	if err := state.limiter.Wait(ctx); err != nil {
+		return err
+	}
 	if err := r.waitGlobalTelegramSlot(ctx); err != nil {
 		return err
 	}
 	err := request(ctx)
-	now := time.Now()
-	state.nextAllowed = now.Add(interval)
 	if retryAfter := telegramRetryAfter(err); retryAfter > 0 {
-		state.blockedUntil = now.Add(retryAfter + time.Second)
+		state.blockedUntil = time.Now().Add(retryAfter + time.Second)
 	}
 	return err
 }
@@ -1569,7 +1782,15 @@ func (r *Runtime) rateState(chatID int64) *chatRateState {
 	}
 	state := r.telegramRate[chatID]
 	if state == nil {
-		state = &chatRateState{}
+		interval := r.privateRateInterval
+		if r.config.OwnerID != 0 && chatID != r.config.OwnerID {
+			interval = r.groupRateInterval
+		}
+		limit := rate.Inf
+		if interval > 0 {
+			limit = rate.Every(interval)
+		}
+		state = &chatRateState{limiter: rate.NewLimiter(limit, 1)}
 		r.telegramRate[chatID] = state
 	}
 	return state
@@ -1577,41 +1798,23 @@ func (r *Runtime) rateState(chatID int64) *chatRateState {
 
 func (r *Runtime) waitGlobalTelegramSlot(ctx context.Context) error {
 	r.globalRateMu.Lock()
-	now := time.Now()
-	slot := now
-	if r.globalNextSend.After(slot) {
-		slot = r.globalNextSend
-	}
-	if r.globalRateInterval > 0 {
-		r.globalNextSend = slot.Add(r.globalRateInterval)
-	}
-	r.globalRateMu.Unlock()
-	if delay := time.Until(slot); delay > 0 {
-		timer := time.NewTimer(delay)
-		defer timer.Stop()
-		select {
-		case <-timer.C:
-		case <-ctx.Done():
-			return ctx.Err()
+	if r.globalLimiter == nil {
+		limit := rate.Inf
+		if r.globalRateInterval > 0 {
+			limit = rate.Every(r.globalRateInterval)
 		}
+		r.globalLimiter = rate.NewLimiter(limit, 1)
 	}
-	return nil
-}
-
-func laterTime(first, second time.Time) time.Time {
-	if second.After(first) {
-		return second
-	}
-	return first
+	limiter := r.globalLimiter
+	r.globalRateMu.Unlock()
+	return limiter.Wait(ctx)
 }
 
 func (r *Runtime) deliverJobLocked(ctx context.Context, job store.Job) (deliveryErr error) {
 	state := r.rateState(job.ChatID)
 	state.finalWaiting.Add(1)
 	defer func() {
-		if deliveryErr == nil {
-			state.finalWaiting.Store(0)
-		}
+		state.finalWaiting.Add(-1)
 		if deliveryErr == nil {
 			return
 		}
@@ -1621,6 +1824,12 @@ func (r *Runtime) deliverJobLocked(ctx context.Context, job store.Job) (delivery
 			slog.Error("persist Telegram delivery retry", "bot", r.config.ID, "job", job.ID, "error", r.redact(err.Error()))
 		}
 	}()
+	if job.Kind == "reminder_delivery" {
+		if err := r.deliverRichReply(ctx, job, job.Answer, false); err != nil {
+			return err
+		}
+		return r.store.MarkDelivered(ctx, job.ID)
+	}
 	if job.ProgressMessageID > 0 {
 		requestCtx, cancel := context.WithTimeout(ctx, telegramDeliveryTimeout)
 		err := r.telegramRequest(requestCtx, job.ChatID, func(telegramCtx context.Context) error {
@@ -1688,8 +1897,31 @@ func extractFileMarkers(answer string) (string, []string) {
 	return strings.TrimSpace(strings.Join(kept, "\n")), files
 }
 
+func (r *Runtime) receiveAudioFile(ctx context.Context, message *models.Message, updateID int64) (string, error) {
+	var fileID, fileName string
+	var fileSize int64
+	if message.Voice != nil {
+		fileID = message.Voice.FileID
+		fileSize = message.Voice.FileSize
+		ext := ".ogg"
+		if strings.Contains(message.Voice.MimeType, "mp4") || strings.Contains(message.Voice.MimeType, "m4a") {
+			ext = ".m4a"
+		} else if strings.Contains(message.Voice.MimeType, "mpeg") || strings.Contains(message.Voice.MimeType, "mp3") {
+			ext = ".mp3"
+		}
+		fileName = fmt.Sprintf("voice-%d%s", updateID, ext)
+	} else if message.Audio != nil {
+		fileID = message.Audio.FileID
+		fileSize = message.Audio.FileSize
+		fileName = filepath.Base(message.Audio.FileName)
+		if fileName == "" || fileName == "." || fileName == string(filepath.Separator) {
+			fileName = fmt.Sprintf("audio-%d.mp3", updateID)
+		}
+	}
+	return r.downloadTelegramUpload(ctx, fileID, fileName, fileSize, updateID)
+}
+
 func (r *Runtime) receiveFile(ctx context.Context, message *models.Message, updateID int64) (string, error) {
-	const maxInputBytes = 20 << 20
 	fileID := ""
 	fileName := ""
 	fileSize := int64(0)
@@ -1703,6 +1935,11 @@ func (r *Runtime) receiveFile(ctx context.Context, message *models.Message, upda
 		fileName = fmt.Sprintf("photo-%d.jpg", updateID)
 		fileSize = int64(photo.FileSize)
 	}
+	return r.downloadTelegramUpload(ctx, fileID, fileName, fileSize, updateID)
+}
+
+func (r *Runtime) downloadTelegramUpload(ctx context.Context, fileID, fileName string, fileSize, updateID int64) (string, error) {
+	const maxInputBytes = 20 << 20
 	if fileID == "" {
 		return "", errors.New("missing Telegram file identifier")
 	}
@@ -1860,6 +2097,9 @@ func (r *Runtime) resolveLinkedFile(requested string) (string, error) {
 func (r *Runtime) isSensitiveInternalPath(resolvedPath string) bool {
 	resolvedPath = filepath.Clean(resolvedPath)
 	var blocked []string
+	if r.configPath != "" {
+		blocked = append(blocked, r.configPath)
+	}
 	if r.serviceDataDir != "" {
 		blocked = append(blocked,
 			filepath.Join(r.serviceDataDir, "credentials"),
@@ -1867,10 +2107,33 @@ func (r *Runtime) isSensitiveInternalPath(resolvedPath string) bool {
 		)
 	}
 	if r.dataDir != "" {
-		blocked = append(blocked, filepath.Join(r.dataDir, "mcp-servers.json"))
+		blocked = append(blocked,
+			filepath.Join(r.dataDir, "mcp-servers.json"),
+			filepath.Join(r.dataDir, "conversation.sqlite"),
+		)
 	}
 	if configDir, err := os.UserConfigDir(); err == nil && configDir != "" {
 		blocked = append(blocked, filepath.Join(configDir, "tgbot"))
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		for _, rel := range []string{".ssh", ".aws", ".codex", ".claude", ".codebuddy", ".pi"} {
+			blocked = append(blocked, filepath.Join(home, rel))
+		}
+	}
+	// Block other Bots' private directories under serviceDataDir/bots.
+	if r.serviceDataDir != "" {
+		botsRoot := filepath.Join(r.serviceDataDir, "bots")
+		if canonical, err := filepath.EvalSymlinks(botsRoot); err == nil {
+			botsRoot = filepath.Clean(canonical)
+		}
+		ownData := filepath.Clean(r.dataDir)
+		if canonical, err := filepath.EvalSymlinks(ownData); err == nil {
+			ownData = filepath.Clean(canonical)
+		}
+		if strings.HasPrefix(resolvedPath, botsRoot+string(filepath.Separator)) &&
+			resolvedPath != ownData && !strings.HasPrefix(resolvedPath, ownData+string(filepath.Separator)) {
+			return true
+		}
 	}
 	for _, candidate := range blocked {
 		base := filepath.Clean(candidate)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -45,7 +46,10 @@ func TestControlSocketListsIsolatedBotFailure(t *testing.T) {
 	t.Setenv("TGBOT_PROFILE_DIR", "")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	cfg := config.Config{DataDir: filepath.Join(root, "data")}
+	cfg := config.Config{
+		DataDir: filepath.Join(root, "data"),
+		WebApp:  config.WebAppConfig{Listen: "127.0.0.1:0"},
+	}
 	configPath := filepath.Join(root, "bots.json")
 	data, err := json.Marshal(cfg)
 	if err != nil {
@@ -472,6 +476,97 @@ func TestReloadAppliesChangedProviderDefaultsAndStartsAddedBot(t *testing.T) {
 		t.Fatalf("provider sessions survived reload: %v", err)
 	}
 	manager.stopAll()
+}
+
+func TestSupervisorWebAppDefaultEnabledAndOptOut(t *testing.T) {
+	root, err := os.MkdirTemp("/tmp", "tgbot-wa-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	t.Setenv("HOME", root)
+	t.Setenv("XDG_CONFIG_HOME", root)
+	t.Setenv("TGBOT_PROFILE_DIR", "")
+
+	startManager := func(wa config.WebAppConfig, subdir string) (*Manager, context.CancelFunc, <-chan error) {
+		t.Helper()
+		dir := filepath.Join(root, subdir)
+		cfg := config.Config{DataDir: filepath.Join(dir, "data"), WebApp: wa}
+		cfgPath := filepath.Join(dir, "bots.json")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cfgPath, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		m, err := New(ctx, cfgPath, cfg)
+		if err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- m.Run(ctx, cfg) }()
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			if _, err := os.Stat(m.socketPath); err == nil {
+				break
+			}
+			select {
+			case runErr := <-done:
+				t.Fatalf("supervisor stopped early: %v", runErr)
+			default:
+			}
+			if time.Now().After(deadline) {
+				cancel()
+				t.Fatal("control socket did not start")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		return m, cancel, done
+	}
+
+	// Enabled by default without publicUrl.
+	m, cancel, done := startManager(config.WebAppConfig{Listen: "127.0.0.1:0"}, "enabled")
+	addr := m.WebAppAddr()
+	if addr == "" {
+		cancel()
+		t.Fatal("expected WebApp server to listen by default without publicUrl")
+	}
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Get("http://" + addr + "/")
+	if err != nil {
+		cancel()
+		t.Fatalf("GET http://%s/: %v", addr, err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(resp.Header.Get("Content-Type"), "text/html") {
+		cancel()
+		t.Fatalf("unexpected WebApp response: status=%d content-type=%q", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("enabled supervisor shutdown: %v", err)
+	}
+	if m.WebAppAddr() != "" {
+		t.Fatalf("expected WebAppAddr to clear after shutdown, got %q", m.WebAppAddr())
+	}
+
+	// Explicit opt-out via enabled: false.
+	falseVal := false
+	mOff, cancelOff, doneOff := startManager(config.WebAppConfig{Enabled: &falseVal}, "disabled")
+	if got := mOff.WebAppAddr(); got != "" {
+		cancelOff()
+		t.Fatalf("expected no WebApp listener when disabled, got %q", got)
+	}
+	cancelOff()
+	if err := <-doneOff; err != nil {
+		t.Fatalf("disabled supervisor shutdown: %v", err)
+	}
 }
 
 func saveAndLoadTestBots(t *testing.T, root string, projects ...config.Project) []config.BotConfig {

@@ -294,3 +294,77 @@ func TestTestProfileWorkspaceRestrictionChecksExistingComponents(t *testing.T) {
 		t.Fatal("accepted workspace root")
 	}
 }
+
+func TestWebAppConfigValidationAndBotURL(t *testing.T) {
+	t.Setenv("TGBOT_WEBAPP_ENABLED", "")
+	t.Setenv("TGBOT_WEBAPP_LISTEN", "")
+	t.Setenv("TGBOT_WEBAPP_PUBLIC_URL", "")
+	t.Setenv("TGBOT_WEBAPP_MENU_BUTTON", "")
+
+	def := WebAppConfig{}
+	if !def.ServerEnabled() || def.HasPublicURL() || def.ListenAddr() != "127.0.0.1:8765" {
+		t.Fatalf("unexpected default WebAppConfig: enabled=%v hasPub=%v listen=%q", def.ServerEnabled(), def.HasPublicURL(), def.ListenAddr())
+	}
+	if err := def.Validate(); err != nil {
+		t.Fatalf("empty WebAppConfig should be valid: %v", err)
+	}
+	if got := def.BotURL("dev"); got != "" {
+		t.Fatalf("BotURL without publicUrl = %q, want empty", got)
+	}
+
+	falseVal := false
+	for _, disabled := range []WebAppConfig{
+		{Enabled: &falseVal, Listen: "invalid-addr", PublicURL: "http://example.com"},
+		{Listen: "off"},
+		{Listen: "none"},
+	} {
+		if disabled.ServerEnabled() {
+			t.Errorf("expected disabled for %+v", disabled)
+		}
+		if err := disabled.Validate(); err != nil {
+			t.Errorf("disabled config should skip validation for %+v: %v", disabled, err)
+		}
+	}
+
+	for _, bad := range []WebAppConfig{
+		{Listen: "invalid-addr"},
+		{PublicURL: "http://example.com"},
+		{PublicURL: "https://example.com?foo=bar"},
+		{PublicURL: "https://example.com#frag"},
+		{PublicURL: "https://example.com", Listen: "invalid-addr"},
+	} {
+		if err := bad.Validate(); err == nil {
+			t.Errorf("expected validation failure for %+v", bad)
+		}
+	}
+	cfg := WebAppConfig{PublicURL: "https://tg.example.com/", Listen: "127.0.0.1:9999"}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid WebAppConfig rejected: %v", err)
+	}
+	if !cfg.HasPublicURL() {
+		t.Fatal("expected HasPublicURL to be true")
+	}
+	if got := cfg.BotURL("my bot"); got != "https://tg.example.com/?bot=my+bot" {
+		t.Fatalf("BotURL = %q", got)
+	}
+
+	// Verify TGBOT_WEBAPP_ENABLED=0 disables the server in Load().
+	root := t.TempDir()
+	t.Setenv("TGBOT_PROFILE_DIR", "")
+	t.Setenv("TGBOT_WEBAPP_ENABLED", "0")
+	path := filepath.Join(root, "bots.json")
+	if err := os.WriteFile(path, []byte(`{"dataDir":"`+filepath.Join(root, "data")+`","bots":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load with TGBOT_WEBAPP_ENABLED=0 failed: %v", err)
+	}
+	if loaded.WebApp.ServerEnabled() {
+		t.Fatal("expected TGBOT_WEBAPP_ENABLED=0 to disable webApp server")
+	}
+	t.Setenv("TGBOT_WEBAPP_ENABLED", "maybe")
+	if _, err := Load(path); err == nil {
+		t.Fatal("expected invalid TGBOT_WEBAPP_ENABLED to fail Load")
+	}
+}

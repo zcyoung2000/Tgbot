@@ -31,7 +31,7 @@ func TestLiveProviderSwitchRetainsApplicationTranscript(t *testing.T) {
 	conversation := "user: Remember this codeword for the rest of our conversation: " + codeword + "\n"
 	providers := []string{"codex", "pi", "antigravity", "codex"}
 	for turnIndex, providerName := range providers {
-		instance, err := newProvider(providerName, dataDir)
+		instance, err := newProviderForAccount(providerName, dataDir, dataDir, "")
 		if err != nil {
 			t.Fatal(err)
 		}

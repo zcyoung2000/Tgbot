@@ -27,35 +27,32 @@ func OpenFromConfig(ctx context.Context, configPath string) (*Service, func(), e
 	if err != nil {
 		return nil, nil, err
 	}
-	lock, err := vault.Lock()
+	lock, err := vault.RLock()
 	if err != nil {
 		return nil, nil, err
 	}
-	cleanup := func() { _ = lock.Close() }
 	var app account.App
 	if err := vault.Load("application", &app); err != nil {
-		cleanup()
+		_ = lock.Close()
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil, errors.New("Telegram application credentials are missing, run tgbot login first")
 		}
 		return nil, nil, fmt.Errorf("load Telegram application credentials: %w", err)
 	}
 	session, err := account.Open(ctx, vault, app, nil)
+	_ = lock.Close()
 	if err != nil {
-		cleanup()
 		return nil, nil, err
 	}
 	service, err := NewService(session.API())
 	if err != nil {
 		_ = session.Close()
-		cleanup()
 		return nil, nil, err
 	}
 	var once sync.Once
 	closeAll := func() {
 		once.Do(func() {
 			_ = session.Close()
-			cleanup()
 		})
 	}
 	return service, closeAll, nil

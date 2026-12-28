@@ -106,10 +106,17 @@ def install(profile):
             raise SystemExit(f"Expected private profile directory at {directory}")
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     if config.exists():
-        if json.loads(config.read_text()).get("dataDir") != str(data):
+        loaded_cfg = json.loads(config.read_text())
+        if loaded_cfg.get("dataDir") != str(data):
             raise SystemExit(f"Expected dataDir {data} in {config}")
+        if testing and "webApp" not in loaded_cfg:
+            loaded_cfg["webApp"] = {"listen": "127.0.0.1:8766"}
+            publish(config, (json.dumps(loaded_cfg, indent=2) + "\n").encode(), 0o600)
     else:
-        initial = json.dumps({"dataDir": str(data), "bots": []}, indent=2)
+        initial_cfg = {"dataDir": str(data), "bots": []}
+        if testing:
+            initial_cfg["webApp"] = {"listen": "127.0.0.1:8766"}
+        initial = json.dumps(initial_cfg, indent=2)
         publish(config, (initial + "\n").encode(), 0o600)
 
     environment = {

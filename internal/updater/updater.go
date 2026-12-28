@@ -18,7 +18,7 @@ import (
 	"strings"
 	"time"
 
-	"golang.org/x/sys/unix"
+	"tgbot/internal/filelock"
 )
 
 const (
@@ -84,14 +84,14 @@ func Run(ctx context.Context) error {
 type releaseInstaller func(context.Context, string, string, string) error
 
 func downloadAndInstall(ctx context.Context, mode, installedPath, architecture, lockPath, baseURL string, client *http.Client, install releaseInstaller) error {
-	lock, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	lock, err := filelock.TryLock(lockPath)
 	if err != nil {
+		if errors.Is(err, filelock.ErrBusy) {
+			return errors.New("another Tgbot update is already in progress")
+		}
 		return fmt.Errorf("open update lock: %w", err)
 	}
 	defer lock.Close()
-	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		return errors.New("another Tgbot update is already in progress")
-	}
 	if architecture != "amd64" && architecture != "arm64" {
 		return fmt.Errorf("unsupported Linux architecture %q", architecture)
 	}

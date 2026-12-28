@@ -346,16 +346,16 @@ func TestConfigureTelegramMenuHandlesTelegramFailuresAndFalseResponses(t *testin
 	ctx := context.Background()
 	setCommands := func(context.Context, *tg.SetMyCommandsParams) (bool, error) { return true, nil }
 	setMenu := func(context.Context, *tg.SetChatMenuButtonParams) (bool, error) { return true, nil }
-	if err := configureTelegramMenuWithAPI(ctx, setCommands, setMenu, 7); err != nil {
+	if err := configureTelegramMenuWithAPI(ctx, setCommands, setMenu, 7, "", false); err != nil {
 		t.Fatal(err)
 	}
-	if err := configureTelegramMenuWithAPI(ctx, func(context.Context, *tg.SetMyCommandsParams) (bool, error) { return false, nil }, setMenu, 0); err == nil || !strings.Contains(err.Error(), "did not accept bot commands") {
+	if err := configureTelegramMenuWithAPI(ctx, func(context.Context, *tg.SetMyCommandsParams) (bool, error) { return false, nil }, setMenu, 0, "", false); err == nil || !strings.Contains(err.Error(), "did not accept bot commands") {
 		t.Fatalf("false command result = %v", err)
 	}
-	if err := configureTelegramMenuWithAPI(ctx, func(context.Context, *tg.SetMyCommandsParams) (bool, error) { return false, errors.New("network") }, setMenu, 0); err == nil || err.Error() != "network" {
+	if err := configureTelegramMenuWithAPI(ctx, func(context.Context, *tg.SetMyCommandsParams) (bool, error) { return false, errors.New("network") }, setMenu, 0, "", false); err == nil || err.Error() != "network" {
 		t.Fatalf("command API error = %v", err)
 	}
-	if err := configureTelegramMenuWithAPI(ctx, setCommands, func(context.Context, *tg.SetChatMenuButtonParams) (bool, error) { return false, nil }, 0); err == nil || !strings.Contains(err.Error(), "commands menu button") {
+	if err := configureTelegramMenuWithAPI(ctx, setCommands, func(context.Context, *tg.SetChatMenuButtonParams) (bool, error) { return false, nil }, 0, "", false); err == nil || !strings.Contains(err.Error(), "menu button") {
 		t.Fatalf("false menu result = %v", err)
 	}
 	calls := 0
@@ -365,7 +365,7 @@ func TestConfigureTelegramMenuHandlesTelegramFailuresAndFalseResponses(t *testin
 			return false, nil
 		}
 		return true, nil
-	}, 7)
+	}, 7, "", false)
 	if err == nil || !strings.Contains(err.Error(), "owner chat") {
 		t.Fatalf("false owner menu result = %v", err)
 	}
@@ -374,7 +374,7 @@ func TestConfigureTelegramMenuHandlesTelegramFailuresAndFalseResponses(t *testin
 			return false, errors.New("owner denied")
 		}
 		return true, nil
-	}, 7); err == nil || err.Error() != "owner denied" {
+	}, 7, "", false); err == nil || err.Error() != "owner denied" {
 		t.Fatalf("owner API error = %v", err)
 	}
 }
@@ -1016,8 +1016,8 @@ func TestDeliverTelegramTable(t *testing.T) {
 					if err := json.Unmarshal([]byte(req.FormValue("rich_message")), &payload); err != nil {
 						t.Error(err)
 					}
-					if payload.Markdown != test.answer || len(payload.Media) != 0 || req.FormValue("reply_markup") == "" {
-						t.Error("expected the entire original Markdown with the keyboard and no media")
+					if payload.Markdown != test.answer || len(payload.Media) != 0 {
+						t.Error("expected the entire original Markdown and no media")
 					}
 					if test.richError != 0 {
 						w.WriteHeader(test.richError)
@@ -1101,8 +1101,8 @@ func TestRichDeliveryResumesLegacyTextAndRetriesDocuments(t *testing.T) {
 				t.Errorf("expected a complete table followed by the document label, got %q", got)
 			}
 		case 2, 3:
-			if !strings.Contains(req.FormValue("rich_message"), "attach://report.md") || req.FormValue("reply_markup") == "" {
-				t.Error("expected the referenced document and keyboard")
+			if !strings.Contains(req.FormValue("rich_message"), "attach://report.md") {
+				t.Error("expected the referenced document")
 			}
 		default:
 			t.Errorf("unexpected request %d", calls)
@@ -1952,8 +1952,8 @@ func TestOwnerPrivateMessageRunsThroughQueueAndTelegramDelivery(t *testing.T) {
 	if len(sentTexts) < 2 || sentTexts[0] != "Working 0s · 0 steps" || sentTexts[len(sentTexts)-1] != "test reply" {
 		t.Fatalf("sent messages = %#v", sentTexts)
 	}
-	if !strings.Contains(sentMarkups[len(sentMarkups)-1], "keyboard") {
-		t.Fatalf("final reply did not restore the reply keyboard: %#v", sentMarkups)
+	if !strings.Contains(sentMarkups[0], cbStopJob) {
+		t.Fatalf("progress message did not include Stop inline button: %#v", sentMarkups)
 	}
 	if deletedMessages != 1 {
 		t.Fatalf("progress message deletion count = %d", deletedMessages)
@@ -2269,7 +2269,7 @@ func TestHandleUpdateReceivesMediaAndRejectsUnsupportedOrOversizedFiles(t *testi
 	capture.mu.Lock()
 	texts := append([]string(nil), capture.texts...)
 	capture.mu.Unlock()
-	for _, want := range []string{"not supported yet", "20 MiB input limit"} {
+	for _, want := range []string{"not configured", "20 MiB input limit"} {
 		found := false
 		for _, text := range texts {
 			if strings.Contains(text, want) {
@@ -2653,7 +2653,7 @@ func TestRefreshProgressEditsTelegramMessageAndStops(t *testing.T) {
 	defer cancel()
 	stop := make(chan struct{})
 	done := make(chan struct{})
-	go runtime.refreshProgress(ctx, 42, 9, &turnProgress{startedAt: time.Now()}, stop, done)
+	go runtime.refreshProgress(ctx, 1, 42, 9, &turnProgress{startedAt: time.Now()}, stop, done)
 	var message string
 	select {
 	case message = <-edited:
@@ -2702,7 +2702,7 @@ func TestRefreshProgressCoalescesActivitiesAndSkipsUnchangedContent(t *testing.T
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	stop, done := make(chan struct{}), make(chan struct{})
-	go runtime.refreshProgress(ctx, 42, 9, progress, stop, done)
+	go runtime.refreshProgress(ctx, 1, 42, 9, progress, stop, done)
 	deadline := time.After(time.Second)
 	for edits.Load() == 0 {
 		select {
