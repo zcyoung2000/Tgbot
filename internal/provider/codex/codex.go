@@ -46,10 +46,7 @@ func (*Provider) Name() string { return "codex" }
 func (p *Provider) Stop() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.current == nil || p.current.Process == nil {
-		return nil
-	}
-	return p.current.Process.Kill()
+	return provider.KillCommand(p.current)
 }
 
 func (p *Provider) turnExecLegacy(ctx context.Context, in provider.TurnInput, onEvent provider.EventHandler) (provider.TurnResult, error) {
@@ -75,14 +72,16 @@ func (p *Provider) turnExecLegacy(ctx context.Context, in provider.TurnInput, on
 	if in.Model != "" {
 		args = append(args, "--model", in.Model)
 	}
-	args = appendMCPConfig(args, in.MCPServers)
+	env := in.CommandEnv()
+	args, env = appendMCPConfig(args, env, in.MCPServers)
 	if previousCursor != "" {
 		args = append(args, previousCursor)
 	}
 	args = append(args, "-")
 	cmd := exec.CommandContext(ctx, "codex", args...)
+	provider.ConfigureCommand(cmd)
 	cmd.Dir = in.CWD
-	cmd.Env = in.CommandEnv()
+	cmd.Env = env
 	// Use the documented stdin prompt form for both exec and resume. Passing a
 	// prompt argument alongside piped stdin makes Codex wait for extra input.
 	cmd.Stdin = strings.NewReader(prompt)
@@ -108,12 +107,14 @@ func (p *Provider) turnExecLegacy(ctx context.Context, in provider.TurnInput, on
 	var answer strings.Builder
 	cursor := in.Cursor
 	var usage *provider.Usage
+	started := false
 	turns := 0
 	toolOutputs := make(map[string]string)
 	toolInputs := make(map[string]string)
 	startedTools := make(map[string]bool)
 	completedTools := make(map[string]bool)
 	agentText := make(map[string]string)
+	streamedAnswer := make(map[string]string)
 	reasoningText := make(map[string]string)
 	var lastError string
 	scanner := bufio.NewScanner(stdout)
@@ -172,6 +173,7 @@ func (p *Provider) turnExecLegacy(ctx context.Context, in provider.TurnInput, on
 			}
 		}
 		if (strings.Contains(event.Type, "output_delta") || event.Type == "item.output") && !codexNonToolItem(event.Item.Type) {
+			started = true
 			id := event.Item.ID
 			if id == "" {
 				id = event.ItemID
@@ -208,11 +210,14 @@ func (p *Provider) turnExecLegacy(ctx context.Context, in provider.TurnInput, on
 			continue
 		}
 		if strings.Contains(event.Type, "agent_message") && strings.Contains(event.Type, "delta") && event.Delta != "" {
+			started = true
 			id := event.Item.ID
 			if id == "" {
 				id = event.ItemID
 			}
-			delta := codexTextDelta(agentText, id, event.Delta)
+			delta := event.Delta
+			agentText[id] += delta
+			streamedAnswer[id] += delta
 			answer.WriteString(delta)
 			if onEvent != nil {
 				onEvent(provider.Event{Kind: "text", Text: delta})
@@ -220,12 +225,15 @@ func (p *Provider) turnExecLegacy(ctx context.Context, in provider.TurnInput, on
 			continue
 		}
 		if event.Item.Type == "agent_message" {
+			started = true
 			text := event.Item.Text
 			if text == "" {
 				text = codexRawText(event.Item.Content)
 			}
 			if event.Type == "item.output" && event.Delta != "" {
-				delta := codexTextDelta(agentText, event.Item.ID, event.Delta)
+				delta := event.Delta
+				agentText[event.Item.ID] += delta
+				streamedAnswer[event.Item.ID] += delta
 				answer.WriteString(delta)
 				if onEvent != nil && delta != "" {
 					onEvent(provider.Event{Kind: "text", Text: delta})
@@ -234,7 +242,16 @@ func (p *Provider) turnExecLegacy(ctx context.Context, in provider.TurnInput, on
 			}
 			if event.Type == "item.updated" || event.Type == "item.completed" {
 				if event.Type == "item.completed" {
-					answer.WriteString(text)
+					if streamed := streamedAnswer[event.Item.ID]; streamed != "" {
+						if strings.HasPrefix(text, streamed) {
+							answer.WriteString(strings.TrimPrefix(text, streamed))
+						} else if text != streamed {
+							answer.WriteString(text)
+						}
+					} else {
+						answer.WriteString(text)
+					}
+					streamedAnswer[event.Item.ID] = text
 				}
 				if onEvent != nil {
 					if delta := codexTextDelta(agentText, event.Item.ID, text); delta != "" {
@@ -257,6 +274,7 @@ func (p *Provider) turnExecLegacy(ctx context.Context, in provider.TurnInput, on
 		if !codexToolItem(event.Item.Type) {
 			continue
 		}
+		started = true
 		tool := codexItemToolName(event.Item)
 		if !startedTools[event.Item.ID] {
 			startedTools[event.Item.ID] = true
@@ -288,13 +306,13 @@ func (p *Provider) turnExecLegacy(ctx context.Context, in provider.TurnInput, on
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		_ = cmd.Process.Kill()
+		_ = provider.KillCommand(cmd)
 		_ = cmd.Wait()
 		return provider.TurnResult{}, err
 	}
 	if err := cmd.Wait(); err != nil {
 		message := strings.TrimSpace(stderr.String())
-		if previousCursor != "" && cursorUnavailable(message) {
+		if previousCursor != "" && !started && cursorUnavailable(message) {
 			if in.RequireResume {
 				return provider.TurnResult{}, fmt.Errorf("resume Codex session after restart: %s", message)
 			}
@@ -358,7 +376,32 @@ func codexItemInput(item codexItem) string {
 	return ""
 }
 
-func appendMCPConfig(arguments []string, servers []provider.MCPServer) []string {
+func isReservedCodexEnvKey(key string) bool {
+	if key == "PATH" || key == "HOME" || key == "USER" || key == "SHELL" || key == "TMPDIR" || key == "LANG" {
+		return true
+	}
+	return strings.HasPrefix(key, "CODEX_") || strings.HasPrefix(key, "OPENAI_") || strings.HasPrefix(key, "TGBOT_")
+}
+
+func appendMCPConfig(arguments, env []string, servers []provider.MCPServer) ([]string, []string) {
+	existingEnv := make(map[string]string, len(env))
+	for _, entry := range env {
+		if key, value, ok := strings.Cut(entry, "="); ok {
+			existingEnv[key] = value
+		}
+	}
+	mcpValues := make(map[string]string)
+	mcpConflicts := make(map[string]bool)
+	for _, server := range servers {
+		for key, value := range server.Env {
+			if prev, exists := mcpValues[key]; exists && prev != value {
+				mcpConflicts[key] = true
+			} else {
+				mcpValues[key] = value
+			}
+		}
+	}
+	addedEnv := make(map[string]bool)
 	for _, server := range servers {
 		prefix := "mcp_servers." + server.Name + "."
 		arguments = append(arguments, "--config", prefix+"command="+strconv.Quote(server.Command))
@@ -372,11 +415,26 @@ func appendMCPConfig(arguments []string, servers []provider.MCPServer) []string 
 			environment = append(environment, key)
 		}
 		sort.Strings(environment)
+		var envVars []string
 		for _, key := range environment {
-			arguments = append(arguments, "--config", prefix+"env."+key+"="+strconv.Quote(server.Env[key]))
+			value := server.Env[key]
+			existing, hasExisting := existingEnv[key]
+			canForward := !mcpConflicts[key] && (hasExisting && existing == value || (!hasExisting && !isReservedCodexEnvKey(key)))
+			if canForward {
+				if !hasExisting && !addedEnv[key] {
+					env = append(env, key+"="+value)
+					addedEnv[key] = true
+				}
+				envVars = append(envVars, strconv.Quote(key))
+			} else {
+				arguments = append(arguments, "--config", prefix+"env."+key+"="+strconv.Quote(value))
+			}
+		}
+		if len(envVars) > 0 {
+			arguments = append(arguments, "--config", prefix+"env_vars=["+strings.Join(envVars, ",")+"]")
 		}
 	}
-	return arguments
+	return arguments, env
 }
 
 func cursorUnavailable(stderr string) bool {

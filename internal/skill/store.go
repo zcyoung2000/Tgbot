@@ -3,11 +3,14 @@ package skill
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
+
+	"gopkg.in/yaml.v2"
 )
 
 const MaxDocumentBytes = 256 * 1024
@@ -114,7 +117,8 @@ func (s *Store) List() ([]Document, error) {
 			continue
 		}
 		if err != nil {
-			return nil, err
+			slog.Warn("skip invalid skill document", "skill", entry.Name(), "error", err)
+			continue
 		}
 		document.Content = ""
 		documents = append(documents, document)
@@ -222,43 +226,32 @@ func parse(name, content string) (Document, error) {
 	if len(content) > MaxDocumentBytes {
 		return Document{}, fmt.Errorf("skill document exceeds %d bytes", MaxDocumentBytes)
 	}
-	if !strings.HasPrefix(content, "---\n") {
+	normalized := strings.ReplaceAll(content, "\r\n", "\n")
+	if !strings.HasPrefix(normalized, "---\n") {
 		return Document{}, errors.New("skill must start with YAML frontmatter")
 	}
-	end := strings.Index(content[4:], "\n---\n")
+	end := strings.Index(normalized[4:], "\n---\n")
 	if end < 0 {
 		return Document{}, errors.New("skill frontmatter must end with ---")
 	}
-	header := strings.Split(content[4:4+end], "\n")
-	values := map[string]string{}
-	for _, line := range header {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t") {
-			continue
-		}
-		key, value, ok := strings.Cut(line, ":")
-		if !ok {
-			return Document{}, errors.New("invalid skill frontmatter")
-		}
-		key, value = strings.TrimSpace(key), strings.Trim(strings.TrimSpace(value), `"'`)
-		if key != "name" && key != "description" {
-			continue
-		}
-		if _, exists := values[key]; exists {
-			return Document{}, fmt.Errorf("duplicate skill frontmatter field %q", key)
-		}
-		values[key] = value
+	headerText := normalized[4 : 4+end]
+	var raw map[string]any
+	if err := yaml.UnmarshalStrict([]byte(headerText), &raw); err != nil {
+		return Document{}, errors.New("invalid skill frontmatter")
 	}
-	if values["name"] != name {
+	frontmatterName, _ := raw["name"].(string)
+	if strings.TrimSpace(frontmatterName) != name {
 		return Document{}, fmt.Errorf("frontmatter name must be %q", name)
 	}
-	if strings.TrimSpace(values["description"]) == "" {
+	description, _ := raw["description"].(string)
+	description = strings.TrimSpace(description)
+	if description == "" {
 		return Document{}, errors.New("skill description must not be empty")
 	}
-	if strings.TrimSpace(content[4+end+5:]) == "" {
+	if strings.TrimSpace(normalized[4+end+5:]) == "" {
 		return Document{}, errors.New("skill instructions must not be empty")
 	}
-	return Document{Name: name, Description: values["description"], Content: content}, nil
+	return Document{Name: name, Description: description, Content: content}, nil
 }
 
 func validateName(name string) error {

@@ -31,9 +31,9 @@ func (p *Provider) Models(ctx context.Context, workspace string) ([]provider.Mod
 	if err != nil {
 		return nil, err
 	}
-	project, err := readModelConfig(filepath.Join(workspace, ".codebuddy"))
-	if err != nil {
-		return nil, err
+	project, projectErr := readModelConfig(filepath.Join(workspace, ".codebuddy"))
+	if projectErr != nil {
+		project = modelConfig{}
 	}
 
 	// An explicit empty project list clears the user's filter. An omitted

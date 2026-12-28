@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"golang.org/x/sys/unix"
 )
 
 var namePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
@@ -42,6 +44,11 @@ func (s *Store) Add(server Server) error {
 	if err := validate(server); err != nil {
 		return err
 	}
+	lock, err := s.lock()
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	servers, err := s.read()
 	if err != nil {
 		return err
@@ -56,6 +63,11 @@ func (s *Store) Add(server Server) error {
 }
 
 func (s *Store) Delete(name string) error {
+	lock, err := s.lock()
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	servers, err := s.read()
 	if err != nil {
 		return err
@@ -69,6 +81,30 @@ func (s *Store) Delete(name string) error {
 	return fmt.Errorf("MCP server %q not found", name)
 }
 
+func (s *Store) lock() (*os.File, error) {
+	if err := os.MkdirAll(filepath.Dir(s.path), 0o700); err != nil {
+		return nil, err
+	}
+	file, err := os.OpenFile(filepath.Join(filepath.Dir(s.path), ".mcp-servers.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := unix.Flock(int(file.Fd()), unix.LOCK_EX); err != nil {
+		_ = file.Close()
+		return nil, err
+	}
+	return file, nil
+}
+
+func isBlockedEnvReference(name string) bool {
+	switch name {
+	case "TGBOT_API_ID", "TGBOT_API_HASH", "TGBOT_SEND_SOCKET", "TGBOT_SKILL_SOCKET", "TGBOT_MANAGER_SOCKET":
+		return true
+	default:
+		return false
+	}
+}
+
 func Resolve(servers []Server) ([]Server, error) {
 	resolved := make([]Server, len(servers))
 	for index, server := range servers {
@@ -78,13 +114,23 @@ func Resolve(servers []Server) ([]Server, error) {
 		}
 		resolved[index].Env = make(map[string]string, len(server.Env))
 		for key, value := range server.Env {
-			name, reference := strings.CutPrefix(value, "@env:")
-			if !reference {
-				name, reference = strings.CutPrefix(value, "$")
+			if escaped, ok := strings.CutPrefix(value, "$$"); ok {
+				resolved[index].Env[key] = "$" + escaped
+				continue
+			}
+			var name string
+			var reference bool
+			if ref, ok := strings.CutPrefix(value, "@env:"); ok {
+				if !environmentNamePattern.MatchString(ref) {
+					return nil, fmt.Errorf("MCP server %q has an invalid environment variable reference", server.Name)
+				}
+				name, reference = ref, true
+			} else if ref, ok := strings.CutPrefix(value, "$"); ok && environmentNamePattern.MatchString(ref) {
+				name, reference = ref, true
 			}
 			if reference {
-				if !environmentNamePattern.MatchString(name) {
-					return nil, fmt.Errorf("MCP server %q has an invalid environment variable reference", server.Name)
+				if isBlockedEnvReference(name) {
+					return nil, fmt.Errorf("MCP server %q cannot reference internal Tgbot environment variable %s", server.Name, name)
 				}
 				secret, exists := os.LookupEnv(name)
 				if !exists {

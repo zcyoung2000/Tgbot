@@ -11,6 +11,11 @@ import (
 	"github.com/gotd/td/tg"
 )
 
+const (
+	botFatherStepTimeout = 45 * time.Second
+	botFatherMaxPages    = 20
+)
+
 // DeleteBot deletes a bot through BotFather after matching its account-owned
 // username and completing BotFather's explicit confirmation prompt.
 func DeleteBot(ctx context.Context, api botFatherAPI, username string) error {
@@ -36,38 +41,72 @@ func DeleteBot(ctx context.Context, api botFatherAPI, username string) error {
 	if err := sendBotFather(ctx, api, peer, "/deletebot"); err != nil {
 		return errors.New("无法向 BotFather 发起删除")
 	}
-	message, err := waitForButton(ctx, api, peer, botFather.ID, latestID, false, func(text string) bool {
+	matchTarget := func(text string) bool {
 		return strings.EqualFold(strings.TrimPrefix(strings.TrimSpace(text), "@"), username)
-	})
+	}
+	stepCtx, stepCancel := context.WithTimeout(ctx, botFatherStepTimeout)
+	message, button, err := findBotFatherButton(stepCtx, api, peer, botFather.ID, latestID, matchTarget)
+	stepCancel()
 	if err != nil {
 		return errors.New("BotFather 未返回目标 Bot 的选择项")
-	}
-	button, err := matchingButton(message, func(text string) bool {
-		return strings.EqualFold(strings.TrimPrefix(strings.TrimSpace(text), "@"), username)
-	})
-	if err != nil {
-		return errors.New("无法匹配 BotFather 中的目标 Bot")
 	}
 	if err := pressOrSend(ctx, api, peer, message, button); err != nil {
 		return errors.New("无法在 BotFather 中选择目标 Bot")
 	}
-	confirmation, err := waitForText(ctx, api, peer, botFather.ID, message.ID, func(text string) bool {
+	stepCtx, stepCancel = context.WithTimeout(ctx, botFatherStepTimeout)
+	confirmation, err := waitForTextMatching(stepCtx, api, peer, botFather.ID, message.ID, len(button.data) > 0, func(text string) bool {
 		text = strings.ToLower(text)
 		return strings.Contains(text, "are you sure") || strings.Contains(text, "delete this bot")
 	})
+	stepCancel()
 	if err != nil {
 		return errors.New("BotFather 未返回针对目标 Bot 的删除确认")
 	}
 	if err := sendBotFather(ctx, api, peer, "Yes, I am totally sure."); err != nil {
 		return errors.New("无法确认 BotFather 删除请求")
 	}
-	_, err = waitForText(ctx, api, peer, botFather.ID, confirmation.ID, func(text string) bool {
+	stepCtx, stepCancel = context.WithTimeout(ctx, botFatherStepTimeout)
+	_, err = waitForTextMatching(stepCtx, api, peer, botFather.ID, confirmation.ID, false, func(text string) bool {
 		return strings.Contains(strings.ToLower(text), "bot is gone")
 	})
+	stepCancel()
 	if err != nil {
 		return errors.New("BotFather 未确认删除完成，请检查 BotFather 对话")
 	}
 	return nil
+}
+
+func isBotFatherNextPageButton(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	return trimmed == "»" || trimmed == ">" || trimmed == "→" || strings.HasPrefix(trimmed, "»") || strings.EqualFold(trimmed, "next")
+}
+
+func findBotFatherButton(ctx context.Context, api botFatherAPI, peer tg.InputPeerClass, botFatherID int64, afterID int, matchTarget func(string) bool) (*tg.Message, menuButton, error) {
+	inclusive := false
+	for page := 0; page < botFatherMaxPages; page++ {
+		message, err := waitForButton(ctx, api, peer, botFatherID, afterID, inclusive, func(text string) bool {
+			return matchTarget(text) || isBotFatherNextPageButton(text)
+		})
+		if err != nil {
+			return nil, menuButton{}, err
+		}
+		if button, err := matchingButton(message, matchTarget); err == nil {
+			return message, button, nil
+		}
+		nextButton, err := matchingButton(message, isBotFatherNextPageButton)
+		if err != nil {
+			return nil, menuButton{}, err
+		}
+		if err := pressOrSend(ctx, api, peer, message, nextButton); err != nil {
+			return nil, menuButton{}, err
+		}
+		afterID = message.ID
+		inclusive = len(nextButton.data) > 0
+		if err := waitTick(ctx, 500*time.Millisecond); err != nil {
+			return nil, menuButton{}, err
+		}
+	}
+	return nil, menuButton{}, errors.New("target bot button not found across BotFather pages")
 }
 
 type menuButton struct {
@@ -111,6 +150,7 @@ func pressOrSend(ctx context.Context, api botFatherAPI, peer tg.InputPeerClass, 
 }
 
 func waitForButton(ctx context.Context, api botFatherAPI, peer tg.InputPeerClass, botFatherID int64, afterID int, inclusive bool, matches func(string) bool) (*tg.Message, error) {
+	delay := 500 * time.Millisecond
 	for {
 		messages, err := history(ctx, api, peer)
 		if err != nil {
@@ -124,26 +164,36 @@ func waitForButton(ctx context.Context, api botFatherAPI, peer tg.InputPeerClass
 				return message, nil
 			}
 		}
-		if err := waitTick(ctx); err != nil {
+		if err := waitTick(ctx, delay); err != nil {
 			return nil, err
 		}
+		delay = min(delay*2, 2*time.Second)
 	}
 }
 
 func waitForText(ctx context.Context, api botFatherAPI, peer tg.InputPeerClass, botFatherID int64, afterID int, matches func(string) bool) (*tg.Message, error) {
+	return waitForTextMatching(ctx, api, peer, botFatherID, afterID, false, matches)
+}
+
+func waitForTextMatching(ctx context.Context, api botFatherAPI, peer tg.InputPeerClass, botFatherID int64, afterID int, inclusive bool, matches func(string) bool) (*tg.Message, error) {
+	delay := 500 * time.Millisecond
 	for {
 		messages, err := history(ctx, api, peer)
 		if err != nil {
 			return nil, err
 		}
 		for _, message := range messages {
-			if message.ID > afterID && senderID(message) == botFatherID && matches(message.Message) {
+			if message.ID < afterID || (!inclusive && message.ID == afterID) || senderID(message) != botFatherID {
+				continue
+			}
+			if matches(message.Message) {
 				return message, nil
 			}
 		}
-		if err := waitTick(ctx); err != nil {
+		if err := waitTick(ctx, delay); err != nil {
 			return nil, err
 		}
+		delay = min(delay*2, 2*time.Second)
 	}
 }
 
@@ -209,8 +259,8 @@ func sendBotFather(ctx context.Context, api botFatherAPI, peer tg.InputPeerClass
 	return err
 }
 
-func waitTick(ctx context.Context) error {
-	timer := time.NewTimer(400 * time.Millisecond)
+func waitTick(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():

@@ -519,7 +519,7 @@ func (s *Store) ClearConversation(ctx context.Context) error {
 	if _, err := tx.ExecContext(ctx, "UPDATE jobs SET status='cancelled',error='conversation cleared',updated_at=? WHERE status IN ('queued','steering')", time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, "DELETE FROM state WHERE key='conversation_summary' OR key LIKE 'provider_cursor_%'"); err != nil {
+	if _, err := tx.ExecContext(ctx, "DELETE FROM state WHERE key IN ('conversation_summary','conversation_summary_through') OR key LIKE 'provider_cursor_%'"); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -607,7 +607,7 @@ func (s *Store) ContextBeforeUpdate(ctx context.Context, updateID int64, recentL
 				rows.Close()
 				return "", nil, scanErr
 			}
-			content = truncateRunes(strings.TrimSpace(content), 240)
+			content = truncateHeadRunes(strings.TrimSpace(content), 240)
 			fmt.Fprintf(&additions, "%s: %s\n", role, content)
 		}
 		if rowsErr := rows.Err(); rowsErr != nil {
@@ -674,6 +674,14 @@ func truncateRunes(value string, limit int) string {
 		return value
 	}
 	return string(runes[len(runes)-limit:])
+}
+
+func truncateHeadRunes(value string, limit int) string {
+	runes := []rune(value)
+	if len(runes) <= limit {
+		return value
+	}
+	return string(runes[:limit])
 }
 
 func (s *Store) SetState(ctx context.Context, key string, value any) error {

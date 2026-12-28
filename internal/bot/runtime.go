@@ -69,6 +69,7 @@ type Runtime struct {
 	store               *store.Store
 	telegram            *tg.Bot
 	telegramID          int64
+	httpClient          *http.Client
 }
 
 type chatRateState struct {
@@ -177,7 +178,7 @@ func NewRuntime(cfg config.BotConfig, dataRoot, configPath string) (*Runtime, er
 		_ = s.Close()
 		return nil, err
 	}
-	r := &Runtime{config: cfg, dataDir: root, serviceDataDir: serviceDataDir, configPath: configPath, toolPath: toolPath, skillStore: skillStore, globalSkills: globalSkills, queue: make(chan store.Job, 128), provider: providerInstance, providerKey: runtimeProviderKey(selected, agyAccountID), store: s, privateRateInterval: 1100 * time.Millisecond, groupRateInterval: 3100 * time.Millisecond, globalRateInterval: 35 * time.Millisecond}
+	r := &Runtime{config: cfg, dataDir: root, serviceDataDir: serviceDataDir, configPath: configPath, toolPath: toolPath, skillStore: skillStore, globalSkills: globalSkills, queue: make(chan store.Job, 128), provider: providerInstance, providerKey: runtimeProviderKey(selected, agyAccountID), store: s, privateRateInterval: 1100 * time.Millisecond, groupRateInterval: 3100 * time.Millisecond, globalRateInterval: 35 * time.Millisecond, httpClient: &http.Client{Timeout: telegramDeliveryTimeout}}
 	telegram, err := createTelegramBot(cfg.Token(), tg.WithSkipGetMe(), tg.WithHTTPClient(time.Minute, &http.Client{Timeout: telegramDeliveryTimeout}), tg.WithWorkers(1), tg.WithDefaultHandler(r.handleUpdate), tg.WithErrorsHandler(func(err error) {
 		slog.Error("Telegram client error", "bot", cfg.ID, "error", r.redact(err.Error()))
 	}))
@@ -394,6 +395,8 @@ func (r *Runtime) Run(ctx context.Context) {
 	if err != nil {
 		slog.Error("recover queued turns", "bot", r.config.ID, "error", err)
 	}
+	undelivered, _ := r.store.UndeliveredJobs(ctx)
+	r.cleanupOldUploads(queued, undelivered)
 	workerDone := make(chan struct{})
 	go func() { defer close(workerDone); r.processQueue(ctx) }()
 	deliveryDone := make(chan struct{})
@@ -429,7 +432,8 @@ func (r *Runtime) handleUpdate(ctx context.Context, _ *tg.Bot, update *models.Up
 	if text == "" {
 		text = strings.TrimSpace(m.Caption)
 	}
-	if m.Document != nil || len(m.Photo) > 0 {
+	hasMedia := m.Document != nil || len(m.Photo) > 0
+	if hasMedia {
 		path, fileErr := r.receiveFile(ctx, m, update.ID)
 		if fileErr != nil {
 			_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("I could not receive that file: "+r.redact(fileErr.Error())), nil)
@@ -448,12 +452,14 @@ func (r *Runtime) handleUpdate(ctx context.Context, _ *tg.Bot, update *models.Up
 			return
 		}
 	}
-	if r.handleControlText(ctx, m.Chat.ID, text) {
+	if !hasMedia && r.handleControlText(ctx, m.Chat.ID, text) {
 		return
 	}
-	if strings.HasPrefix(text, "/") {
+	if !hasMedia && strings.HasPrefix(text, "/") {
 		r.clearControlState()
-		switch strings.Fields(text)[0] {
+		fields := strings.Fields(text)
+		command := normalizeSlashCommand(fields[0])
+		switch command {
 		case "/start", "/help":
 			selected, model := r.selection(ctx)
 			text := fmt.Sprintf("Ready. Provider: %s\nModel: %s\nSend a task, or use the buttons below to change them.", r.providerDisplayName(ctx, selected), modelLabel(model))
@@ -478,7 +484,6 @@ func (r *Runtime) handleUpdate(ctx context.Context, _ *tg.Bot, update *models.Up
 			_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("Stop requested for the active task."), nil)
 			return
 		case "/provider":
-			fields := strings.Fields(text)
 			if len(fields) == 1 {
 				r.showProviderMenu(ctx, m.Chat.ID)
 				return
@@ -512,7 +517,6 @@ func (r *Runtime) handleUpdate(ctx context.Context, _ *tg.Bot, update *models.Up
 			r.applyMenuProvider(ctx, m.Chat.ID, targetProvider, agyAccountID)
 			return
 		case "/model":
-			fields := strings.Fields(text)
 			if len(fields) < 2 {
 				r.showModelMenu(ctx, m.Chat.ID)
 				return
@@ -530,14 +534,19 @@ func (r *Runtime) handleUpdate(ctx context.Context, _ *tg.Bot, update *models.Up
 				_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("Using the provider's default model."), r.mainKeyboard(ctx))
 				return
 			}
-			if err := r.store.SetState(ctx, modelStateKey(selected, accountID), strings.Join(fields[1:], " ")); err != nil {
+			targetModel := strings.TrimSpace(strings.TrimPrefix(text, fields[0]))
+			if len([]rune(targetModel)) > 128 || strings.ContainsAny(targetModel, "\r\n") {
+				_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("Model ID must be at most 128 characters on one line. Try again."), r.mainKeyboard(ctx))
+				return
+			}
+			if err := r.store.SetState(ctx, modelStateKey(selected, accountID), targetModel); err != nil {
 				_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("Could not save model selection."), nil)
 				return
 			}
 			_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("Model updated for the next turn."), r.mainKeyboard(ctx))
 			return
 		case "/clear", "/reset":
-			reset := strings.Fields(text)[0] == "/reset"
+			reset := command == "/reset"
 			response, err := r.clearConversation(ctx, reset)
 			if err != nil {
 				_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("Could not clear conversation state."), nil)
@@ -546,9 +555,9 @@ func (r *Runtime) handleUpdate(ctx context.Context, _ *tg.Bot, update *models.Up
 			_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage(response), nil)
 			return
 		case "/memory":
-			fields := strings.Fields(text)
 			if len(fields) > 1 && fields[1] == "add" {
-				entry := strings.TrimSpace(strings.TrimPrefix(text, "/memory add"))
+				rest := strings.TrimSpace(strings.TrimPrefix(text, fields[0]))
+				entry := strings.TrimSpace(strings.TrimPrefix(rest, "add"))
 				if entry == "" || len([]rune(entry)) > 4000 {
 					_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("Usage: /memory add <durable fact or preference, up to 4000 characters>"), nil)
 					return
@@ -774,7 +783,7 @@ func (r *Runtime) handleMessage(ctx context.Context, item store.Job, selected, m
 		fmt.Fprintf(&contextText, "Earlier conversation summary:\n%s\n", summary)
 	}
 	for _, message := range history {
-		fmt.Fprintf(&contextText, "%s: %s\n", message.Role, truncateText(message.Content, 3000))
+		fmt.Fprintf(&contextText, "%s: %s\n", message.Role, truncateHead(message.Content, 3000))
 	}
 	memory, err := os.ReadFile(filepath.Join(r.dataDir, "MEMORY.md"))
 	if err != nil {
@@ -940,7 +949,7 @@ func (r *Runtime) skillPrompt(providerName string) (string, error) {
 	return prompt.String(), nil
 }
 
-func preparePiAgentDir(botDataDir string, servers []provider.MCPServer) (string, error) {
+func preparePiAgentProfile(botDataDir string) (string, error) {
 	userAgentDir := os.Getenv("PI_CODING_AGENT_DIR")
 	if userAgentDir == "" {
 		home, err := os.UserHomeDir()
@@ -988,6 +997,14 @@ func preparePiAgentDir(botDataDir string, servers []provider.MCPServer) (string,
 		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return "", err
 		}
+	}
+	return agentDir, nil
+}
+
+func preparePiAgentDir(botDataDir string, servers []provider.MCPServer) (string, error) {
+	agentDir, err := preparePiAgentProfile(botDataDir)
+	if err != nil {
+		return "", err
 	}
 	configuration := struct {
 		Servers map[string]any `json:"mcpServers"`
@@ -1062,6 +1079,39 @@ func truncateText(value string, runeLimit int) string {
 		return value
 	}
 	return string(runes[len(runes)-runeLimit:])
+}
+
+func truncateHead(value string, runeLimit int) string {
+	runes := []rune(value)
+	if len(runes) <= runeLimit {
+		return value
+	}
+	if runeLimit <= 1 {
+		return string(runes[:runeLimit])
+	}
+	return string(runes[:runeLimit-1]) + "…"
+}
+
+func normalizeSlashCommand(token string) string {
+	command, _, _ := strings.Cut(token, "@")
+	return strings.ToLower(command)
+}
+
+func (r *Runtime) isProviderTurnActive(providerName string) bool {
+	r.activeMu.Lock()
+	active := r.activeStop != nil
+	r.activeMu.Unlock()
+	if !active {
+		return false
+	}
+	r.providerMu.Lock()
+	currentKey := r.providerKey
+	currentName := ""
+	if r.provider != nil {
+		currentName = r.provider.Name()
+	}
+	r.providerMu.Unlock()
+	return currentKey == providerName || currentName == providerName
 }
 
 func (r *Runtime) selection(ctx context.Context) (string, string) {
@@ -1686,7 +1736,7 @@ func (r *Runtime) receiveFile(ctx context.Context, message *models.Message, upda
 	if err != nil {
 		return "", err
 	}
-	response, err := (&http.Client{Timeout: 2 * time.Minute}).Do(request)
+	response, err := r.downloadClient().Do(request)
 	if err != nil {
 		return "", fmt.Errorf("download Telegram file: %w", err)
 	}
@@ -1736,6 +1786,53 @@ func (r *Runtime) sendWorkspaceFile(ctx context.Context, chatID int64, requested
 	})
 }
 
+func (r *Runtime) downloadClient() *http.Client {
+	if r.httpClient != nil {
+		return r.httpClient
+	}
+	return &http.Client{Timeout: telegramDeliveryTimeout}
+}
+
+func (r *Runtime) cleanupOldUploads(queued, undelivered []store.Job) {
+	if r.dataDir == "" {
+		return
+	}
+	directory := filepath.Join(r.dataDir, "uploads")
+	entries, err := os.ReadDir(directory)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-30 * 24 * time.Hour)
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || !info.Mode().IsRegular() || info.ModTime().After(cutoff) {
+			continue
+		}
+		fullPath := filepath.Join(directory, entry.Name())
+		referenced := false
+		for _, job := range queued {
+			if strings.Contains(job.Text, fullPath) {
+				referenced = true
+				break
+			}
+		}
+		if !referenced {
+			for _, job := range undelivered {
+				if strings.Contains(job.Answer, fullPath) {
+					referenced = true
+					break
+				}
+			}
+		}
+		if !referenced {
+			_ = os.Remove(fullPath)
+		}
+	}
+}
+
 func (r *Runtime) resolveLinkedFile(requested string) (string, error) {
 	if !filepath.IsAbs(requested) {
 		return r.resolveWorkspaceFile(requested)
@@ -1743,6 +1840,9 @@ func (r *Runtime) resolveLinkedFile(requested string) (string, error) {
 	path, err := filepath.EvalSymlinks(requested)
 	if err != nil {
 		return "", err
+	}
+	if r.isSensitiveInternalPath(path) {
+		return "", errors.New("access to Tgbot internal credentials is not allowed")
 	}
 	info, err := os.Stat(path)
 	if err != nil {
@@ -1755,6 +1855,33 @@ func (r *Runtime) resolveLinkedFile(requested string) (string, error) {
 		return "", errors.New("file exceeds the 49 MiB Telegram limit")
 	}
 	return path, nil
+}
+
+func (r *Runtime) isSensitiveInternalPath(resolvedPath string) bool {
+	resolvedPath = filepath.Clean(resolvedPath)
+	var blocked []string
+	if r.serviceDataDir != "" {
+		blocked = append(blocked,
+			filepath.Join(r.serviceDataDir, "credentials"),
+			filepath.Join(r.serviceDataDir, "providers", "antigravity", "accounts"),
+		)
+	}
+	if r.dataDir != "" {
+		blocked = append(blocked, filepath.Join(r.dataDir, "mcp-servers.json"))
+	}
+	if configDir, err := os.UserConfigDir(); err == nil && configDir != "" {
+		blocked = append(blocked, filepath.Join(configDir, "tgbot"))
+	}
+	for _, candidate := range blocked {
+		base := filepath.Clean(candidate)
+		if canonical, err := filepath.EvalSymlinks(base); err == nil {
+			base = filepath.Clean(canonical)
+		}
+		if resolvedPath == base || strings.HasPrefix(resolvedPath, base+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *Runtime) resolveWorkspaceFile(requested string) (string, error) {

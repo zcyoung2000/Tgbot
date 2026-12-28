@@ -225,7 +225,7 @@ func (r *Runtime) showModelMenu(ctx context.Context, chatID int64) {
 		agyAccountID = selectedAntigravityAccount(ctx, r.store)
 	}
 	if selected == "pi" {
-		if _, err := preparePiAgentDir(r.dataDir, nil); err != nil {
+		if _, err := preparePiAgentProfile(r.dataDir); err != nil {
 			r.showCustomModelInput(ctx, chatID, selected, agyAccountID, "Could not prepare the Pi agent profile. Enter a model ID or choose the provider default.")
 			return
 		}
@@ -353,7 +353,7 @@ func (r *Runtime) applyMenuProvider(ctx context.Context, chatID int64, target, a
 		r.sendProviderError(ctx, chatID, "Provider authentication check failed: "+r.redact(err.Error()))
 		return
 	}
-	if target == "pi" {
+	if target == "pi" && !r.isProviderTurnActive("pi") {
 		if err := removePiSession(r.dataDir); err != nil {
 			r.sendProviderError(ctx, chatID, "Could not start a fresh Pi session: "+err.Error())
 			return

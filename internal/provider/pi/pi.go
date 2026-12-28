@@ -120,15 +120,17 @@ func (t *activeTurn) finish() {
 func (p *Provider) Stop() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.current == nil || p.current.Process == nil {
-		return nil
-	}
-	return p.current.Process.Kill()
+	return provider.KillCommand(p.current)
 }
 
 func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent provider.EventHandler) (provider.TurnResult, error) {
 	if err := os.MkdirAll(filepath.Dir(p.sessionFile), 0o700); err != nil {
 		return provider.TurnResult{}, err
+	}
+	if len(in.Cursor) == 0 {
+		if err := os.Remove(p.sessionFile); err != nil && !os.IsNotExist(err) {
+			return provider.TurnResult{}, err
+		}
 	}
 	_, statErr := os.Stat(p.sessionFile)
 	if statErr != nil && !os.IsNotExist(statErr) {
@@ -149,6 +151,7 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 		args = append(args, "--append-system-prompt", in.System)
 	}
 	cmd := exec.CommandContext(ctx, "pi", args...)
+	provider.ConfigureCommand(cmd)
 	cmd.Dir = in.CWD
 	cmd.Env = in.CommandEnv()
 	stdin, err := cmd.StdinPipe()
@@ -184,7 +187,7 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 	}
 	request, err := json.Marshal(map[string]any{"id": "turn-1", "type": "prompt", "message": prompt})
 	if err != nil {
-		_ = cmd.Process.Kill()
+		_ = provider.KillCommand(cmd)
 		_ = cmd.Wait()
 		return provider.TurnResult{}, err
 	}
@@ -192,7 +195,7 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 	_, err = stdin.Write(append(request, '\n'))
 	active.writeMu.Unlock()
 	if err != nil {
-		_ = cmd.Process.Kill()
+		_ = provider.KillCommand(cmd)
 		_ = cmd.Wait()
 		return provider.TurnResult{}, fmt.Errorf("send Pi prompt: %w", err)
 	}
@@ -211,6 +214,7 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 	var currentMessage strings.Builder
 	assistantMessageStart := 0
 	assistantMessageOpen := false
+	assistantUsageConsumed := false
 	var thinking strings.Builder
 	var lastError string
 	reportError := func(message string) {
@@ -244,7 +248,12 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 			currentMessage.WriteString(finalText)
 		}
 		assistantMessageOpen = false
-		usage = addMessageUsage(usage, message)
+		if !assistantUsageConsumed {
+			if _, hasUsage := message["usage"].(map[string]any); hasUsage {
+				usage = addMessageUsage(usage, message)
+				assistantUsageConsumed = true
+			}
+		}
 	}
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 32*1024), 8*1024*1024)
@@ -264,7 +273,7 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 			}
 			if success, _ := frame["success"].(bool); !success {
 				reportError(piResponseError(frame))
-				_ = cmd.Process.Kill()
+				_ = provider.KillCommand(cmd)
 				_ = cmd.Wait()
 				return provider.TurnResult{}, fmt.Errorf("Pi rejected prompt: %s", lastError)
 			}
@@ -290,6 +299,7 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 		}
 		if kind == "turn_start" {
 			turns++
+			assistantUsageConsumed = false
 			if onEvent != nil {
 				onEvent(provider.Event{Kind: "turn", Turn: turns})
 			}
@@ -301,6 +311,7 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 				assistantMessageStart = answer.Len()
 				currentMessage.Reset()
 				assistantMessageOpen = true
+				assistantUsageConsumed = false
 				thinking.Reset()
 			}
 			continue
@@ -514,7 +525,7 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		_ = cmd.Process.Kill()
+		_ = provider.KillCommand(cmd)
 		_ = cmd.Wait()
 		return provider.TurnResult{}, err
 	}

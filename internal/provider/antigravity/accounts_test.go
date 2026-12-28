@@ -59,6 +59,9 @@ func TestAccountsHavePrivateIndependentProfiles(t *testing.T) {
 	if found, err := FindAccount(dataDir, "Work"); err != nil || found.ID != work.ID {
 		t.Fatalf("find account = %#v, %v", found, err)
 	}
+	if found, err := FindAccount(dataDir, "default"); err != nil || found.ID != "" || found.Name != "CLI default" {
+		t.Fatalf("find default account alias = %#v, %v", found, err)
+	}
 }
 
 func TestWithGeminiHomeReplacesInheritedAccount(t *testing.T) {

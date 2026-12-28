@@ -9,9 +9,9 @@ import (
 	"io"
 	"net"
 	"os"
-	"path/filepath"
-	"sync"
 	"time"
+
+	"tgbot/internal/toolserver"
 )
 
 const socketEnvironment = "TGBOT_SKILL_SOCKET"
@@ -33,54 +33,9 @@ func Start(ctx context.Context, store *Store) (string, func(), error) {
 }
 
 func StartLibrary(ctx context.Context, library *Library) (string, func(), error) {
-	directory, err := os.MkdirTemp("", "tgbot-skill-")
-	if err != nil {
-		return "", nil, err
-	}
-	if err := os.Chmod(directory, 0o700); err != nil {
-		_ = os.RemoveAll(directory)
-		return "", nil, err
-	}
-	socket := filepath.Join(directory, "skill.sock")
-	listener, err := net.Listen("unix", socket)
-	if err != nil {
-		_ = os.RemoveAll(directory)
-		return "", nil, err
-	}
-	if err := os.Chmod(socket, 0o600); err != nil {
-		_ = listener.Close()
-		_ = os.RemoveAll(directory)
-		return "", nil, err
-	}
-	done := make(chan struct{})
-	stopWatch := make(chan struct{})
-	go func() {
-		defer close(done)
-		go func() {
-			select {
-			case <-ctx.Done():
-				_ = listener.Close()
-			case <-stopWatch:
-			}
-		}()
-		for {
-			connection, err := listener.Accept()
-			if err != nil {
-				return
-			}
-			serve(ctx, connection, library)
-		}
-	}()
-	var stopOnce sync.Once
-	stop := func() {
-		stopOnce.Do(func() {
-			close(stopWatch)
-			_ = listener.Close()
-			<-done
-			_ = os.RemoveAll(directory)
-		})
-	}
-	return socket, stop, nil
+	return toolserver.Start(ctx, "tgbot-skill-", "skill.sock", func(serveCtx context.Context, connection net.Conn) {
+		serve(serveCtx, connection, library)
+	})
 }
 
 func serve(ctx context.Context, connection net.Conn, library *Library) {

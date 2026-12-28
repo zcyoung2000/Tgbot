@@ -82,7 +82,11 @@ func Load(path string) (Config, error) {
 		cfg.DataDir = "./data"
 	}
 	if profile := os.Getenv("TGBOT_PROFILE_DIR"); profile != "" {
-		if path != filepath.Join(profile, "bots.json") || cfg.DataDir != filepath.Join(profile, "data") {
+		absProfile, profileErr := filepath.Abs(profile)
+		absPath, pathErr := filepath.Abs(path)
+		absDataDir, dataErr := filepath.Abs(cfg.DataDir)
+		if profileErr != nil || pathErr != nil || dataErr != nil ||
+			absPath != filepath.Join(absProfile, "bots.json") || absDataDir != filepath.Join(absProfile, "data") {
 			return Config{}, errors.New("configuration or dataDir belongs to a different Tgbot profile")
 		}
 	}

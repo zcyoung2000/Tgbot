@@ -12,13 +12,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 
 	"tgbot/internal/config"
 	"tgbot/internal/credentials"
 	"tgbot/internal/mcpserver"
 	"tgbot/internal/skill"
+	"tgbot/internal/toolserver"
 )
 
 const socketEnvironment = "TGBOT_MANAGER_SOCKET"
@@ -59,61 +59,14 @@ func Start(ctx context.Context, configPath, dataRoot, managerID string) (string,
 	if configPath == "" {
 		return "", nil, errors.New("manager Bot requires the active Tgbot config path")
 	}
-	directory, err := os.MkdirTemp("", "tgbot-manager-")
-	if err != nil {
-		return "", nil, err
-	}
-	if err := os.Chmod(directory, 0o700); err != nil {
-		_ = os.RemoveAll(directory)
-		return "", nil, err
-	}
-	socket := filepath.Join(directory, "manager.sock")
-	listener, err := net.Listen("unix", socket)
-	if err != nil {
-		_ = os.RemoveAll(directory)
-		return "", nil, err
-	}
-	if err := os.Chmod(socket, 0o600); err != nil {
-		_ = listener.Close()
-		_ = os.RemoveAll(directory)
-		return "", nil, err
-	}
 	selfPath, err := os.Executable()
 	if err != nil {
-		_ = listener.Close()
-		_ = os.RemoveAll(directory)
 		return "", nil, err
 	}
 	service := &server{ctx: ctx, configPath: configPath, dataRoot: dataRoot, managerID: managerID, selfPath: selfPath}
-	done := make(chan struct{})
-	stopWatch := make(chan struct{})
-	go func() {
-		defer close(done)
-		go func() {
-			select {
-			case <-ctx.Done():
-				_ = listener.Close()
-			case <-stopWatch:
-			}
-		}()
-		for {
-			connection, err := listener.Accept()
-			if err != nil {
-				return
-			}
-			service.handle(connection)
-		}
-	}()
-	var once sync.Once
-	stop := func() {
-		once.Do(func() {
-			close(stopWatch)
-			_ = listener.Close()
-			<-done
-			_ = os.RemoveAll(directory)
-		})
-	}
-	return socket, stop, nil
+	return toolserver.Start(ctx, "tgbot-manager-", "manager.sock", func(_ context.Context, connection net.Conn) {
+		service.handle(connection)
+	})
 }
 
 func (s *server) handle(connection net.Conn) {

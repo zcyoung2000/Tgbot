@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"os"
@@ -152,8 +153,9 @@ func (m *Manager) listen() (net.Listener, error) {
 
 func (m *Manager) handleConnection(connection net.Conn) {
 	defer connection.Close()
+	_ = connection.SetDeadline(time.Now().Add(2 * time.Minute))
 	var input request
-	if err := json.NewDecoder(bufio.NewReader(connection)).Decode(&input); err != nil {
+	if err := json.NewDecoder(bufio.NewReader(io.LimitReader(connection, 64*1024))).Decode(&input); err != nil {
 		_ = json.NewEncoder(connection).Encode(response{Message: "invalid request"})
 		return
 	}
@@ -161,11 +163,13 @@ func (m *Manager) handleConnection(connection net.Conn) {
 }
 
 func (m *Manager) handle(input request) response {
-	m.operationMu.Lock()
-	defer m.operationMu.Unlock()
 	switch input.Command {
 	case "list", "status":
 		return response{OK: true, Bots: m.statuses()}
+	}
+	m.operationMu.Lock()
+	defer m.operationMu.Unlock()
+	switch input.Command {
 	case "stop":
 		if err := m.stop(input.BotID); err != nil {
 			return response{Message: err.Error()}
@@ -316,6 +320,7 @@ func (m *Manager) reload() error {
 		old[id] = item
 	}
 	m.mu.Unlock()
+	var reloadErrors []error
 	for id, prior := range old {
 		item, exists := updated[id]
 		if !exists {
@@ -333,22 +338,29 @@ func (m *Manager) reload() error {
 		workspaceChanged := item.Workspace != prior.config.Workspace
 		_ = m.stop(id)
 		if providerDefaultsChanged || workspaceChanged {
+			var prepErr error
 			persistence, openErr := store.Open(item.DataPath(m.dataDir))
 			if openErr != nil {
-				return fmt.Errorf("open bot %s to apply provider defaults: %w", id, openErr)
-			}
-			var clearErr error
-			if providerDefaultsChanged {
-				clearErr = persistence.ClearProviderSelection(context.Background())
+				prepErr = fmt.Errorf("open bot %s to apply provider defaults: %w", id, openErr)
 			} else {
-				clearErr = persistence.ClearProviderSessions(context.Background())
+				var clearErr error
+				if providerDefaultsChanged {
+					clearErr = persistence.ClearProviderSelection(context.Background())
+				} else {
+					clearErr = persistence.ClearProviderSessions(context.Background())
+				}
+				_ = persistence.Close()
+				if clearErr != nil {
+					prepErr = fmt.Errorf("apply provider defaults for bot %s: %w", id, clearErr)
+				} else if err := os.RemoveAll(filepath.Join(item.DataPath(m.dataDir), "sessions")); err != nil {
+					prepErr = fmt.Errorf("clear provider sessions for bot %s: %w", id, err)
+				}
 			}
-			_ = persistence.Close()
-			if clearErr != nil {
-				return fmt.Errorf("apply provider defaults for bot %s: %w", id, clearErr)
-			}
-			if err := os.RemoveAll(filepath.Join(item.DataPath(m.dataDir), "sessions")); err != nil {
-				return fmt.Errorf("clear provider sessions for bot %s: %w", id, err)
+			if prepErr != nil {
+				m.setFailure(item, prepErr)
+				reloadErrors = append(reloadErrors, prepErr)
+				delete(updated, id)
+				continue
 			}
 		}
 		m.mu.Lock()
@@ -360,7 +372,7 @@ func (m *Manager) reload() error {
 	for _, item := range updated {
 		m.start(item)
 	}
-	return nil
+	return errors.Join(reloadErrors...)
 }
 
 func (m *Manager) statuses() []Status {
@@ -398,11 +410,12 @@ func Control(dataDir, command, botID string) (response, error) {
 	if err != nil {
 		return response{}, err
 	}
-	connection, err := net.Dial("unix", socketPath)
+	connection, err := net.DialTimeout("unix", socketPath, 5*time.Second)
 	if err != nil {
 		return response{}, fmt.Errorf("connect to Tgbot control socket: %w", err)
 	}
 	defer connection.Close()
+	_ = connection.SetDeadline(time.Now().Add(2 * time.Minute))
 	if err := json.NewEncoder(connection).Encode(request{Command: command, BotID: botID}); err != nil {
 		return response{}, err
 	}

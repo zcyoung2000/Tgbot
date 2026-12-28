@@ -99,7 +99,7 @@ func antigravityLogin(dataDir, accountID string) error {
 	command.Stdin = os.Stdin
 	command.Stdout = os.Stdout
 	command.Stderr = os.Stderr
-	command.Env = antigravityEnvironment(os.Environ(), home)
+	command.Env = antigravity.WithGeminiHome(os.Environ(), home)
 	if err := command.Run(); err != nil {
 		return fmt.Errorf("Antigravity sign-in failed for account %q. Its private profile remains available for another login attempt: %w", accountID, err)
 	}
@@ -118,7 +118,7 @@ func antigravitySignedIn(home string) (bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	command := exec.CommandContext(ctx, "agy", "login", "--status")
-	command.Env = antigravityEnvironment(os.Environ(), home)
+	command.Env = antigravity.WithGeminiHome(os.Environ(), home)
 	if err := command.Run(); err != nil {
 		if ctx.Err() != nil {
 			return false, ctx.Err()
@@ -126,17 +126,4 @@ func antigravitySignedIn(home string) (bool, error) {
 		return false, nil
 	}
 	return true, nil
-}
-
-func antigravityEnvironment(environment []string, home string) []string {
-	if home == "" {
-		return environment
-	}
-	result := make([]string, 0, len(environment)+1)
-	for _, value := range environment {
-		if !strings.HasPrefix(value, "GEMINI_HOME=") {
-			result = append(result, value)
-		}
-	}
-	return append(result, "GEMINI_HOME="+home)
 }

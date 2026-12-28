@@ -221,6 +221,12 @@ func admin(command string, args []string) error {
 			return err
 		}
 	}
+	if command == "update" && !o.hasRemoteUpdateFields() {
+		return o.update(context.Background(), vault, cfg, nil, nil, projects, index)
+	}
+	if command == "delete" && !o.telegram {
+		return o.remove(context.Background(), vault, cfg, nil, nil, projects, index)
+	}
 	var app account.App
 	var auth user.Authenticator
 	if o.appFile != "" || (command == "login" && os.Getenv("TGBOT_API_ID") != "") {
@@ -342,6 +348,10 @@ func (o options) hasUpdateFields() bool {
 	return false
 }
 
+func (o options) hasRemoteUpdateFields() bool {
+	return o.changed["telegram-name"] || o.changed["about"] || o.changed["description"]
+}
+
 func (o options) update(ctx context.Context, v *credentials.Vault, cfg config.Config, bots []*tg.User, api *tg.Client, projects []config.Project, index int) error {
 	project := &projects[index]
 	if o.changed["name"] {
@@ -455,11 +465,11 @@ func (o options) remove(ctx context.Context, v *credentials.Vault, cfg config.Co
 		return fmt.Errorf("project removed from registry, service reload failed: %w", err)
 	}
 	if o.telegram && target != nil {
-		fmt.Printf("@%s 已从 Telegram 删除，项目 %s 已从 Tgbot 移除。", target.Username, o.profile.ID)
+		fmt.Printf("@%s 已从 Telegram 删除，项目 %s 已从 Tgbot 移除。\n", target.Username, o.profile.ID)
 	} else if o.telegram {
-		fmt.Printf("Telegram 中已找不到 @%s，项目 %s 的本地注册已清理。", project.Username, o.profile.ID)
+		fmt.Printf("Telegram 中已找不到 @%s，项目 %s 的本地注册已清理。\n", project.Username, o.profile.ID)
 	} else {
-		fmt.Printf("项目 %s 已从 Tgbot 移除，Telegram Bot 和本地项目数据均已保留。", o.profile.ID)
+		fmt.Printf("项目 %s 已从 Tgbot 移除，Telegram Bot 和本地项目数据均已保留。\n", o.profile.ID)
 	}
 	if err == nil {
 		for _, bot := range result.Bots {

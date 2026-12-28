@@ -126,3 +126,22 @@ func TestResolveSupportsAtEnvAndDollarReferencesAndRejectsInvalidReferences(t *t
 		t.Fatalf("nil env changed: %#v, %v", withoutEnv, err)
 	}
 }
+
+func TestResolveAllowsLiteralDollarSecretsAndBlocksInternalTgbotEnvVars(t *testing.T) {
+	t.Setenv("TGBOT_API_HASH", "top-secret-hash")
+	resolved, err := Resolve([]Server{{Name: "service", Command: "server", Env: map[string]string{
+		"HASH":    "$2a$10$abcdefghijklmnopqrstuv",
+		"ESCAPED": "$$LITERAL_VAR",
+	}}})
+	if err != nil {
+		t.Fatalf("literal $ values failed: %v", err)
+	}
+	if resolved[0].Env["HASH"] != "$2a$10$abcdefghijklmnopqrstuv" || resolved[0].Env["ESCAPED"] != "$LITERAL_VAR" {
+		t.Fatalf("resolved = %#v", resolved[0].Env)
+	}
+	for _, ref := range []string{"@env:TGBOT_API_HASH", "$TGBOT_API_HASH"} {
+		if _, err := Resolve([]Server{{Name: "service", Command: "server", Env: map[string]string{"LEAK": ref}}}); err == nil {
+			t.Errorf("allowed blocked internal env var reference %q", ref)
+		}
+	}
+}

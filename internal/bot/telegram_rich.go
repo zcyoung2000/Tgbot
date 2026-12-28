@@ -182,7 +182,23 @@ func splitTelegramRichText(text string, limit int) (string, string) {
 	}
 	for end := range text {
 		if limit == 0 {
-			// Prefer a paragraph boundary to keep tables and code blocks intact.
+			// Prefer a paragraph or line boundary outside fenced code blocks.
+			codeRanges := markdownCodeRanges(text)
+			minSplit := end / 2
+			for _, needle := range []string{"\n\n", "\n"} {
+				searchEnd := end
+				for searchEnd > minSplit {
+					idx := strings.LastIndex(text[:searchEnd], needle)
+					if idx < minSplit {
+						break
+					}
+					candidate := idx + len(needle)
+					if !inRanges(candidate, codeRanges) {
+						return text[:candidate], text[candidate:]
+					}
+					searchEnd = idx
+				}
+			}
 			if i := strings.LastIndex(text[:end], "\n\n"); i >= 0 {
 				end = i + 2
 			} else if i := strings.LastIndexByte(text[:end], '\n'); i >= 0 {

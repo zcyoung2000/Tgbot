@@ -114,16 +114,24 @@ func TestResumeOmitsNewSessionOnlyOptions(t *testing.T) {
 }
 
 func TestAppendMCPConfig(t *testing.T) {
-	arguments := appendMCPConfig([]string{"exec"}, []provider.MCPServer{{Name: "filesystem", Command: "npx", Args: []string{"-y", "server-filesystem", "/tmp"}, Env: map[string]string{"Z_KEY": "z", "A_KEY": "a"}}})
+	arguments, env := appendMCPConfig([]string{"exec"}, []string{"PATH=/usr/bin"}, []provider.MCPServer{{Name: "filesystem", Command: "npx", Args: []string{"-y", "server-filesystem", "/tmp"}, Env: map[string]string{"Z_KEY": "z", "A_KEY": "a"}}})
 	joined := strings.Join(arguments, " ")
 	for _, expected := range []string{
 		"mcp_servers.filesystem.command=\"npx\"",
 		"mcp_servers.filesystem.args=[\"-y\",\"server-filesystem\",\"/tmp\"]",
-		"mcp_servers.filesystem.env.A_KEY=\"a\"",
-		"mcp_servers.filesystem.env.Z_KEY=\"z\"",
+		"mcp_servers.filesystem.env_vars=[\"A_KEY\",\"Z_KEY\"]",
 	} {
 		if !strings.Contains(joined, expected) {
 			t.Errorf("MCP config args %q do not contain %q", joined, expected)
+		}
+	}
+	if strings.Contains(joined, "env.A_KEY=") || strings.Contains(joined, "env.Z_KEY=") {
+		t.Errorf("MCP config args leaked secrets on CLI: %q", joined)
+	}
+	envJoined := strings.Join(env, "\n")
+	for _, expected := range []string{"A_KEY=a", "Z_KEY=z"} {
+		if !strings.Contains(envJoined, expected) {
+			t.Errorf("MCP env %q missing %q", envJoined, expected)
 		}
 	}
 }
@@ -386,5 +394,59 @@ func TestProviderNameAndStopRunningProcess(t *testing.T) {
 	}
 	if err := command.Wait(); err == nil {
 		t.Fatal("stopped Codex process exited successfully")
+	}
+}
+
+func TestTurnDoesNotDuplicateStreamedAgentMessageOnCompletion(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test installs a shell script as the fake CLI")
+	}
+	binDir := t.TempDir()
+	cli := filepath.Join(binDir, "codex")
+	script := "#!/bin/sh\nprintf '%s\\n' " +
+		`'{"type":"agent_message.delta","item_id":"m1","delta":"Hello "}' ` +
+		`'{"type":"agent_message.delta","item_id":"m1","delta":"world"}' ` +
+		`'{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"Hello world"}}'` + "\n"
+	if err := os.WriteFile(cli, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	var emitted strings.Builder
+	result, err := New().Turn(context.Background(), provider.TurnInput{Prompt: "hi", CWD: t.TempDir()}, func(event provider.Event) {
+		if event.Kind == "text" {
+			emitted.WriteString(event.Text)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Text != "Hello world" {
+		t.Fatalf("text = %q, want %q", result.Text, "Hello world")
+	}
+	if emitted.String() != "Hello world" {
+		t.Fatalf("emitted text = %q, want %q", emitted.String(), "Hello world")
+	}
+}
+
+func TestAppendMCPConfigFallsBackOnConflictingOrReservedEnvKeys(t *testing.T) {
+	arguments, env := appendMCPConfig([]string{"exec"}, []string{"PATH=/usr/bin", "SHARED=existing"}, []provider.MCPServer{
+		{Name: "one", Command: "srv1", Env: map[string]string{"CONFLICT": "a", "OPENAI_API_KEY": "custom", "SHARED": "existing"}},
+		{Name: "two", Command: "srv2", Env: map[string]string{"CONFLICT": "b"}},
+	})
+	joined := strings.Join(arguments, " ")
+	for _, expected := range []string{
+		`mcp_servers.one.env.CONFLICT="a"`,
+		`mcp_servers.two.env.CONFLICT="b"`,
+		`mcp_servers.one.env.OPENAI_API_KEY="custom"`,
+		`mcp_servers.one.env_vars=["SHARED"]`,
+	} {
+		if !strings.Contains(joined, expected) {
+			t.Errorf("args %q missing %q", joined, expected)
+		}
+	}
+	for _, entry := range env {
+		if strings.HasPrefix(entry, "OPENAI_API_KEY=") || strings.HasPrefix(entry, "CONFLICT=") {
+			t.Errorf("unexpected env override %q", entry)
+		}
 	}
 }

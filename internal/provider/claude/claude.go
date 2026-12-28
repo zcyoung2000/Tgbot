@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"time"
 
 	"tgbot/internal/provider"
 )
@@ -149,13 +148,13 @@ func (p *StreamCLI) run(ctx context.Context, in provider.TurnInput, session stri
 		args = append(args, "--model", in.Model)
 	}
 	cmd := exec.CommandContext(ctx, p.Command, args...)
+	provider.ConfigureCommand(cmd)
 	cmd.Dir = in.CWD
 	cmd.Env = in.CommandEnv()
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return provider.TurnResult{}, err
 	}
-	cmd.WaitDelay = 2 * time.Second
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return provider.TurnResult{}, err
@@ -360,7 +359,7 @@ func (p *StreamCLI) run(ctx context.Context, in provider.TurnInput, session stri
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		_ = cmd.Process.Kill()
+		_ = provider.KillCommand(cmd)
 		_ = cmd.Wait()
 		return provider.TurnResult{}, err
 	}
@@ -568,10 +567,11 @@ func addUsage(total *provider.Usage, u *tokenUsage) *provider.Usage {
 	total.InputTokens += u.Input
 	total.OutputTokens += u.Output
 	total.CachedInputTokens += u.Read
-	if u.Write == 0 {
-		u.Write = u.Cache.Short + u.Cache.Long
+	writeTokens := u.Write
+	if writeTokens == 0 {
+		writeTokens = u.Cache.Short + u.Cache.Long
 	}
-	total.CacheWriteTokens += u.Write
+	total.CacheWriteTokens += writeTokens
 	return total
 }
 

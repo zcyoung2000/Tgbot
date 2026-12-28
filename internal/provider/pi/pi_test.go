@@ -406,3 +406,33 @@ func TestLiveAuthenticatedTurn(t *testing.T) {
 		t.Fatal("Pi returned an empty reply")
 	}
 }
+
+func TestPiTurnDoesNotDoubleCountUsageAcrossMessageEndAndTurnEnd(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test installs a shell script as the fake CLI")
+	}
+	binDir := t.TempDir()
+	cli := filepath.Join(binDir, "pi")
+	script := `#!/bin/sh
+IFS= read -r request
+printf '%s\n' \
+  '{"id":"turn-1","type":"response","success":true}' \
+  '{"type":"turn_start"}' \
+  '{"type":"message_start","message":{"role":"assistant","content":[]}}' \
+  '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"ok"}}' \
+  '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"ok"}],"usage":{"input":100,"output":20,"cost":{"total":0.05}}}}' \
+  '{"type":"turn_end","message":{"role":"assistant","stopReason":"stop","usage":{"input":100,"output":20,"cost":{"total":0.05}}}}' \
+  '{"type":"agent_settled","aborted":false}'
+`
+	if err := os.WriteFile(cli, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	result, err := New(t.TempDir()).Turn(context.Background(), provider.TurnInput{Prompt: "hi", CWD: t.TempDir()}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Usage == nil || result.Usage.InputTokens != 100 || result.Usage.OutputTokens != 20 || result.Usage.Cost > 0.051 {
+		t.Fatalf("usage was double-counted: %+v", result.Usage)
+	}
+}

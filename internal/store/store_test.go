@@ -670,3 +670,25 @@ func TestGetStateReportsMalformedStoredJSON(t *testing.T) {
 		t.Fatalf("malformed state = found %v, error %v", found, err)
 	}
 }
+
+func TestClearConversationRemovesSummaryThroughMarker(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	if err := s.SetState(ctx, "conversation_summary", "old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetState(ctx, "conversation_summary_through", int64(42)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ClearConversation(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var through int64
+	if found, err := s.GetState(ctx, "conversation_summary_through", &through); err != nil || found {
+		t.Fatalf("conversation_summary_through remained after clear: %d, found=%v, err=%v", through, found, err)
+	}
+}

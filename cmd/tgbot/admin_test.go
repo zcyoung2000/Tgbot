@@ -253,7 +253,7 @@ func TestAdminCreateUpdateAndDeleteWithMockedTelegramBoundaries(t *testing.T) {
 	ownedCalls := 0
 	ownedTelegramBots = func(context.Context, managedbot.API) ([]*tg.User, error) {
 		ownedCalls++
-		if ownedCalls == 3 || ownedCalls == 4 {
+		if ownedCalls == 2 || ownedCalls == 3 {
 			return []*tg.User{target}, nil
 		}
 		return nil, nil
@@ -628,5 +628,53 @@ func TestRegisterCanRefreshCreatedBotAfterInitialTokenLookupFailure(t *testing.T
 	var saved managedbot.Manager
 	if err := vault.Load("manager", &saved); err != nil || len(saved.CreateAttempts) != 1 {
 		t.Fatalf("creation followed by token refresh used %d slots, error = %v", len(saved.CreateAttempts), err)
+	}
+}
+
+func TestAdminLocalUpdateAndDeleteWorkWithoutTelegramConnection(t *testing.T) {
+	previousOpen, previousControl := openTelegramAccount, controlBotSupervisor
+	t.Cleanup(func() {
+		openTelegramAccount = previousOpen
+		controlBotSupervisor = previousControl
+	})
+	openTelegramAccount = func(context.Context, *credentials.Vault, account.App, user.Authenticator) (account.Session, error) {
+		return nil, errors.New("telegram offline")
+	}
+	controlBotSupervisor = func(string, string, string) (controlResult, error) {
+		return controlResult{}, os.ErrNotExist
+	}
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "config"))
+	t.Setenv("TGBOT_PROFILE_DIR", "")
+	dataDir := filepath.Join(root, "data")
+	configPath := filepath.Join(root, "bots.json")
+	raw, _ := json.Marshal(config.Config{DataDir: dataDir})
+	if err := os.WriteFile(configPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	vault, err := credentials.Open(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := vault.Save("account-owner", int64(7)); err != nil {
+		t.Fatal(err)
+	}
+	project := config.Project{
+		Profile:  config.BotConfig{ID: "offline", Name: "Offline", TelegramID: 101, OwnerID: 7, Provider: "codex", Workspace: filepath.Join(root, "ws")},
+		Username: "offline_bot", ManagerID: 99, Token: "101:token",
+	}
+	if err := config.SaveProjects(vault, []config.Project{project}); err != nil {
+		t.Fatal(err)
+	}
+	if err := admin("update", []string{"--config", configPath, "--bot", "offline", "--model", "gpt-5", "--manager"}); err != nil {
+		t.Fatalf("local-only update failed offline: %v", err)
+	}
+	if err := admin("delete", []string{"--config", configPath, "--bot", "offline"}); err != nil {
+		t.Fatalf("local-only delete failed offline: %v", err)
+	}
+	projects, err := config.Projects(vault)
+	if err != nil || len(projects) != 0 {
+		t.Fatalf("projects after local offline delete = %#v, %v", projects, err)
 	}
 }

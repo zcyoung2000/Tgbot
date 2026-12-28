@@ -19,6 +19,7 @@ import (
 
 type client struct {
 	acp.Client
+	mu          sync.Mutex
 	events      provider.EventHandler
 	text        strings.Builder
 	usage       *provider.Usage
@@ -43,21 +44,23 @@ func (c *client) RequestPermission(_ context.Context, request acp.RequestPermiss
 }
 
 func (c *client) SessionUpdate(_ context.Context, n acp.SessionNotification) error {
+	var emit []provider.Event
+	c.mu.Lock()
 	if update := n.Update.AgentThoughtChunk; update != nil && update.Content.Text != nil && update.Content.Text.Text != "" && c.events != nil {
-		c.events(provider.Event{Kind: "thinking", Text: update.Content.Text.Text})
+		emit = append(emit, provider.Event{Kind: "thinking", Text: update.Content.Text.Text})
 	}
 	if update := n.Update.AgentMessageChunk; update != nil && update.Content.Text != nil {
 		if c.toolPending {
 			c.turns++
 			c.toolPending = false
 			if c.events != nil {
-				c.events(provider.Event{Kind: "turn", Turn: c.turns})
+				emit = append(emit, provider.Event{Kind: "turn", Turn: c.turns})
 			}
 		}
 		text := update.Content.Text.Text
 		c.text.WriteString(text)
 		if c.events != nil && text != "" {
-			c.events(provider.Event{Kind: "text", Text: text})
+			emit = append(emit, provider.Event{Kind: "text", Text: text})
 		}
 	}
 	if update := n.Update.ToolCall; update != nil && c.events != nil {
@@ -72,24 +75,24 @@ func (c *client) SessionUpdate(_ context.Context, n acp.SessionNotification) err
 		if c.toolNames != nil {
 			c.toolNames[update.ToolCallId] = tool
 		}
-		c.events(provider.Event{Kind: "tool", Tool: tool, Input: acpRawJSON(update.RawInput)})
+		emit = append(emit, provider.Event{Kind: "tool", Tool: tool, Input: acpRawJSON(update.RawInput)})
 	}
 	if update := n.Update.ToolCallUpdate; update != nil {
 		tool := c.toolName(update.ToolCallId, update.Title, update.Name)
 		if c.events != nil && c.toolNames != nil && c.toolNames[update.ToolCallId] == "" {
 			c.toolNames[update.ToolCallId] = tool
-			c.events(provider.Event{Kind: "tool", Tool: tool})
+			emit = append(emit, provider.Event{Kind: "tool", Tool: tool})
 		}
 		if raw, ok := update.RawInput.Value(); ok && len(raw) > 0 && c.events != nil {
-			c.events(provider.Event{Kind: "tool_input", Tool: tool, Input: string(raw), Replace: true})
+			emit = append(emit, provider.Event{Kind: "tool_input", Tool: tool, Input: string(raw), Replace: true})
 		}
 		if output := acpToolUpdateText(*update); output != "" && c.events != nil {
-			c.events(provider.Event{Kind: "tool_output", Tool: tool, Text: output, Replace: true})
+			emit = append(emit, provider.Event{Kind: "tool_output", Tool: tool, Text: output, Replace: true})
 		}
 		if status, ok := update.Status.Value(); ok && c.events != nil {
 			if status == acp.ToolCallStatusCompleted || status == acp.ToolCallStatusFailed {
 				if c.toolDone == nil || !c.toolDone[update.ToolCallId] {
-					c.events(provider.Event{Kind: "tool_done", Tool: tool, Failed: status == acp.ToolCallStatusFailed})
+					emit = append(emit, provider.Event{Kind: "tool_done", Tool: tool, Failed: status == acp.ToolCallStatusFailed})
 					if c.toolDone != nil {
 						c.toolDone[update.ToolCallId] = true
 					}
@@ -100,7 +103,25 @@ func (c *client) SessionUpdate(_ context.Context, n acp.SessionNotification) err
 	if update := n.Update.UsageUpdate; update != nil && update.Cost != nil {
 		c.usage = &provider.Usage{Cost: update.Cost.Amount, Currency: update.Cost.Currency, CostIsCumulative: true}
 	}
+	handler := c.events
+	c.mu.Unlock()
+	if handler != nil {
+		for _, event := range emit {
+			handler(event)
+		}
+	}
 	return nil
+}
+
+func (c *client) snapshot() (string, *provider.Usage) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var usage *provider.Usage
+	if c.usage != nil {
+		copied := *c.usage
+		usage = &copied
+	}
+	return c.text.String(), usage
 }
 
 func (c *client) toolName(id acp.ToolCallId, title, name acp.Patch[string]) string {
@@ -204,15 +225,13 @@ func (*Provider) Name() string        { return "antigravity" }
 func (p *Provider) Stop() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.current == nil || p.current.Process == nil {
-		return nil
-	}
-	return p.current.Process.Kill()
+	return provider.KillCommand(p.current)
 }
 
 func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent provider.EventHandler) (provider.TurnResult, error) {
 	args := []string{"acp", "--stdio", "--dangerously-skip-permissions"}
 	cmd := exec.CommandContext(ctx, "agy", args...)
+	provider.ConfigureCommand(cmd)
 	cmd.Dir = in.CWD
 	cmd.Env = WithGeminiHome(in.CommandEnv(), p.geminiHome)
 	stdin, err := cmd.StdinPipe()
@@ -313,7 +332,9 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 	if waitErr != nil {
 		return provider.TurnResult{}, fmt.Errorf("Antigravity exited: %w: %s", waitErr, strings.TrimSpace(stderr.String()))
 	}
-	if strings.TrimSpace(acpClient.text.String()) == "" {
+	<-connection.Done()
+	answerText, clientUsage := acpClient.snapshot()
+	if strings.TrimSpace(answerText) == "" {
 		return provider.TurnResult{}, errors.New("Antigravity returned no assistant text")
 	}
 	var usage *provider.Usage
@@ -326,15 +347,15 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 			usage.CacheWriteTokens = *turn.Usage.CachedWriteTokens
 		}
 	}
-	if acpClient.usage != nil {
+	if clientUsage != nil {
 		if usage == nil {
 			usage = &provider.Usage{}
 		}
-		usage.Cost = acpClient.usage.Cost
-		usage.Currency = acpClient.usage.Currency
+		usage.Cost = clientUsage.Cost
+		usage.Currency = clientUsage.Currency
 		usage.CostIsCumulative = true
 	}
-	return provider.TurnResult{Text: acpClient.text.String(), Cursor: cursor, Usage: usage}, nil
+	return provider.TurnResult{Text: answerText, Cursor: cursor, Usage: usage}, nil
 }
 
 func acpMCPServers(servers []provider.MCPServer) ([]acp.McpServer, error) {
@@ -360,6 +381,7 @@ func acpMCPServers(servers []provider.MCPServer) ([]acp.McpServer, error) {
 
 func (p *Provider) Models(ctx context.Context, cwd string) ([]provider.Model, error) {
 	cmd := exec.CommandContext(ctx, "agy", "acp", "--stdio", "--dangerously-skip-permissions")
+	provider.ConfigureCommand(cmd)
 	cmd.Dir = cwd
 	cmd.Env = WithGeminiHome(os.Environ(), p.geminiHome)
 	stdin, err := cmd.StdinPipe()
@@ -372,16 +394,6 @@ func (p *Provider) Models(ctx context.Context, cwd string) ([]provider.Model, er
 	}
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
-	p.mu.Lock()
-	p.current = cmd
-	p.mu.Unlock()
-	defer func() {
-		p.mu.Lock()
-		if p.current == cmd {
-			p.current = nil
-		}
-		p.mu.Unlock()
-	}()
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start Antigravity ACP for model discovery: %w", err)
 	}
@@ -453,8 +465,8 @@ func isModelOption(option *acp.SessionConfigOptionSelect) bool {
 }
 
 func stopAndWait(cmd *exec.Cmd, err error) error {
-	if cmd.Process != nil {
-		_ = cmd.Process.Kill()
+	if cmd != nil && cmd.Process != nil {
+		_ = provider.KillCommand(cmd)
 		_ = cmd.Wait()
 	}
 	return err

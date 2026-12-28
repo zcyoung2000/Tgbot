@@ -454,3 +454,28 @@ func TestDeleteBotReportsBotFatherAndContextFailures(t *testing.T) {
 		t.Fatal("waitForText ignored cancellation")
 	}
 }
+
+func TestDeleteBotHandlesInPlaceEditedConfirmationAndPagination(t *testing.T) {
+	page1 := &tg.Message{
+		ID: 11, Message: "Choose a bot (page 1)", PeerID: &tg.PeerUser{UserID: 99},
+		ReplyMarkup: &tg.ReplyInlineMarkup{Rows: []tg.KeyboardInlineButtonRow{{Buttons: []tg.KeyboardInlineButton{{
+			Text: "»", Type: &tg.InlineButtonTypeCallback{Data: []byte("next-page")},
+		}}}}},
+	}
+	page2 := &tg.Message{
+		ID: 11, Message: "Choose a bot (page 2)", PeerID: &tg.PeerUser{UserID: 99},
+		ReplyMarkup: &tg.ReplyInlineMarkup{Rows: []tg.KeyboardInlineButtonRow{{Buttons: []tg.KeyboardInlineButton{{
+			Text: "@child_bot", Type: &tg.InlineButtonTypeCallback{Data: []byte("select-child")},
+		}}}}},
+	}
+	// BotFather edits message ID 11 in place with the confirmation prompt.
+	editedConfirmation := &tg.Message{ID: 11, Message: "Are you sure you want to delete this bot?", PeerID: &tg.PeerUser{UserID: 99}}
+	gone := &tg.Message{ID: 12, Message: "Bot is gone", PeerID: &tg.PeerUser{UserID: 99}}
+	fake := &botFatherFake{history: [][]*tg.Message{{{ID: 10}}, {page1}, {page2}, {editedConfirmation}, {gone}}}
+	if err := DeleteBot(context.Background(), fake, "child_bot"); err != nil {
+		t.Fatalf("DeleteBot with pagination + in-place edit failed: %v", err)
+	}
+	if string(fake.callback) != "select-child" {
+		t.Fatalf("last callback = %q, want select-child", fake.callback)
+	}
+}

@@ -3,6 +3,7 @@ package account
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"regexp"
 	"strconv"
@@ -98,7 +99,7 @@ func open(ctx context.Context, v *credentials.Vault, app App, login user.Authent
 		return nil, errors.New("Telegram account does not match the local owner")
 	}
 	if err != nil {
-		return nil, errors.New("Telegram authorization failed, check the application credentials, connection and login confirmation")
+		return nil, fmt.Errorf("Telegram authorization failed, check the application credentials, connection and login confirmation: %w", err)
 	}
 	if login != nil {
 		if err := v.Save("application", app); err != nil {

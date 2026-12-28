@@ -79,8 +79,16 @@ func FindAccount(dataDir, nameOrID string) (Account, error) {
 	if err != nil {
 		return Account{}, err
 	}
+	trimmed := strings.TrimSpace(nameOrID)
+	if strings.EqualFold(trimmed, "default") {
+		for _, account := range accounts {
+			if account.ID == defaultAccountID {
+				return account, nil
+			}
+		}
+	}
 	for _, account := range accounts {
-		if strings.EqualFold(account.Name, nameOrID) || account.ID == nameOrID {
+		if strings.EqualFold(account.Name, trimmed) || account.ID == trimmed {
 			return account, nil
 		}
 	}

@@ -438,3 +438,29 @@ func TestSkillExecuteHandlesUnavailableSocketInputAndOutputFailures(t *testing.T
 type failingWriter struct{}
 
 func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("writer failed") }
+
+func TestStoreListSkipsCorruptSkillAndParsesCRLFAndMultilineYAML(t *testing.T) {
+	root := t.TempDir()
+	store, err := NewStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	crlfMultiline := "---\r\nname: multiline\r\ndescription: |\r\n  First line\r\n  Second line\r\n---\r\n\r\n# Body\r\nDo work.\r\n"
+	if err := store.Create("multiline", crlfMultiline); err != nil {
+		t.Fatalf("create CRLF multiline skill: %v", err)
+	}
+	brokenDir := filepath.Join(root, "broken-skill")
+	if err := os.MkdirAll(brokenDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(brokenDir, "SKILL.md"), []byte("corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	docs, err := store.List()
+	if err != nil {
+		t.Fatalf("List failed because of one corrupt skill: %v", err)
+	}
+	if len(docs) != 1 || docs[0].Name != "multiline" || !strings.Contains(docs[0].Description, "First line") {
+		t.Fatalf("docs = %#v", docs)
+	}
+}

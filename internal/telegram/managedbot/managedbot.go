@@ -122,7 +122,7 @@ func Validate(name, username string) error {
 func Owned(ctx context.Context, api API) ([]*tg.User, error) {
 	users, err := api.BotsGetAdminedBots(ctx)
 	if err != nil {
-		return nil, errors.New("无法读取 Telegram 账号名下的 Bot")
+		return nil, fmt.Errorf("无法读取 Telegram 账号名下的 Bot: %w", err)
 	}
 	var bots []*tg.User
 	for _, item := range users {
@@ -200,7 +200,7 @@ func UpdateBotInfo(ctx context.Context, api interface {
 	}
 	updated, err := api.BotsSetBotInfo(ctx, request)
 	if err != nil {
-		return errors.New("Telegram Bot 信息更新失败")
+		return fmt.Errorf("Telegram Bot 信息更新失败: %w", err)
 	}
 	if !updated {
 		return errors.New("Telegram 未接受 Bot 信息更新")

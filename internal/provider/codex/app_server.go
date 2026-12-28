@@ -150,6 +150,7 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 
 func (p *Provider) appServerTurn(ctx context.Context, in provider.TurnInput, onEvent provider.EventHandler) (provider.TurnResult, error) {
 	cmd := exec.CommandContext(ctx, "codex", "app-server", "--stdio")
+	provider.ConfigureCommand(cmd)
 	cmd.Dir = in.CWD
 	cmd.Env = in.CommandEnv()
 	stdin, err := cmd.StdinPipe()
@@ -184,13 +185,13 @@ func (p *Provider) appServerTurn(ctx context.Context, in provider.TurnInput, onE
 
 	initialized, err := server.call(ctx, "initialize", map[string]any{"clientInfo": map[string]string{"name": "tgbot", "title": "Tgbot", "version": "0.2.7"}, "capabilities": map[string]bool{"experimentalApi": true}})
 	if err != nil {
-		_ = cmd.Process.Kill()
+		_ = provider.KillCommand(cmd)
 		_ = cmd.Wait()
 		return provider.TurnResult{}, fmt.Errorf("initialize Codex app-server: %w", err)
 	}
 	_ = initialized
 	if _, err := stdin.Write([]byte(`{"jsonrpc":"2.0","method":"initialized","params":{}}` + "\n")); err != nil {
-		_ = cmd.Process.Kill()
+		_ = provider.KillCommand(cmd)
 		_ = cmd.Wait()
 		return provider.TurnResult{}, err
 	}
@@ -225,7 +226,7 @@ func (p *Provider) appServerTurn(ctx context.Context, in provider.TurnInput, onE
 		}
 	}
 	if threadID == "" && previous != "" && in.RequireResume {
-		_ = cmd.Process.Kill()
+		_ = provider.KillCommand(cmd)
 		_ = cmd.Wait()
 		return provider.TurnResult{}, errors.New("resume Codex app-server thread after restart failed")
 	}
