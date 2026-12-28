@@ -489,9 +489,40 @@ func acpImageBlocks(images []provider.ImageAttachment) []acp.ContentBlock {
 	return blocks
 }
 
+func sortedACPHeaders(headers map[string]string) []acp.HttpHeader {
+	out := make([]acp.HttpHeader, 0, len(headers))
+	keys := make([]string, 0, len(headers))
+	for k := range headers {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		out = append(out, acp.HttpHeader{Name: k, Value: headers[k]})
+	}
+	return out
+}
+
 func acpMCPServers(servers []provider.MCPServer) ([]acp.McpServer, error) {
 	result := make([]acp.McpServer, 0, len(servers))
 	for _, server := range servers {
+		switch server.Transport {
+		case "http":
+			result = append(result, acp.McpServer{Http: &acp.McpServerHttpInline{
+				Type:    "http",
+				Name:    server.Name,
+				Url:     server.URL,
+				Headers: sortedACPHeaders(server.Headers),
+			}})
+			continue
+		case "sse":
+			result = append(result, acp.McpServer{Sse: &acp.McpServerSseInline{
+				Type:    "sse",
+				Name:    server.Name,
+				Url:     server.URL,
+				Headers: sortedACPHeaders(server.Headers),
+			}})
+			continue
+		}
 		command, err := exec.LookPath(server.Command)
 		if err != nil {
 			return nil, fmt.Errorf("MCP server %q command %q is unavailable: %w", server.Name, server.Command, err)

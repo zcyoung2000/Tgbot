@@ -14,6 +14,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -89,10 +91,35 @@ type Runtime struct {
 	privateRateInterval time.Duration
 	groupRateInterval   time.Duration
 	globalRateInterval  time.Duration
+	langMu              sync.Mutex
+	detectedLang        string
+	mediaGroupMu        sync.Mutex
+	mediaGroups         map[string]*mediaGroupBatch
+	mediaGroupWindow    time.Duration
+	queueReceiptsMu     sync.Mutex
+	queueReceipts       map[int64]int
+	jobDurMu            sync.Mutex
+	jobDurationMs       map[int64]int64
 	store               *store.Store
 	telegram            *tg.Bot
 	telegramID          int64
 	httpClient          *http.Client
+}
+
+type mediaGroupItem struct {
+	updateID    int64
+	messageID   int
+	chatID      int64
+	caption     string
+	filePath    string
+	imgMime     string
+	replyPrefix string
+	replyImages []store.ImageAttachment
+}
+
+type mediaGroupBatch struct {
+	timer *time.Timer
+	items []mediaGroupItem
 }
 
 type chatRateState struct {
@@ -314,6 +341,14 @@ func removeTool(dataDir, name string) error {
 }
 
 func (r *Runtime) Close() {
+	r.mediaGroupMu.Lock()
+	for k, batch := range r.mediaGroups {
+		if batch.timer != nil {
+			batch.timer.Stop()
+		}
+		delete(r.mediaGroups, k)
+	}
+	r.mediaGroupMu.Unlock()
 	r.eventsMu.Lock()
 	r.eventsClosed = true
 	for ch := range r.eventSubs {
@@ -497,18 +532,22 @@ func (r *Runtime) handleUpdate(ctx context.Context, _ *tg.Bot, update *models.Up
 	if m.Chat.Type != "private" {
 		return
 	}
+	r.observeUserLang(ctx, m.From.LanguageCode)
+	lang := r.chatLang(ctx)
 	text := strings.TrimSpace(m.Text)
 	if text == "" {
 		text = strings.TrimSpace(m.Caption)
 	}
 	hasMedia := m.Document != nil || len(m.Photo) > 0
 	var images []store.ImageAttachment
+	var singleFilePath, singleImgMime string
 	if hasMedia {
 		path, imgMime, fileErr := r.receiveFileWithMime(ctx, m, update.ID)
 		if fileErr != nil {
 			_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("I could not receive that file: "+r.redact(fileErr.Error())), nil)
 			return
 		}
+		singleFilePath, singleImgMime = path, imgMime
 		if imgMime != "" {
 			images = append(images, store.ImageAttachment{Path: path, MimeType: imgMime})
 		}
@@ -539,12 +578,26 @@ func (r *Runtime) handleUpdate(ctx context.Context, _ *tg.Bot, update *models.Up
 			_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("The audio transcript was empty."), nil)
 			return
 		}
-		_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("Transcribed voice message: "+shortLabel(transcript, 400)), nil)
+		_, _ = r.sendRichMessageWithReply(ctx, m.Chat.ID, m.ID, true, plainRichMessage(chatText(lang, "voice.transcript", shortLabel(transcript, 400))), nil)
 		if text != "" {
 			text += "\n\n"
 		}
 		text += "[Voice transcript]: " + transcript
 		hasMedia = true
+	}
+	if hasMedia && m.MediaGroupID != "" && singleFilePath != "" {
+		replyPrefix, replyImages := r.extractQuotedContext(ctx, m)
+		r.bufferMediaGroupItem(m.Chat.ID, m.MediaGroupID, mediaGroupItem{
+			updateID:    update.ID,
+			messageID:   m.ID,
+			chatID:      m.Chat.ID,
+			caption:     strings.TrimSpace(m.Caption),
+			filePath:    singleFilePath,
+			imgMime:     singleImgMime,
+			replyPrefix: replyPrefix,
+			replyImages: replyImages,
+		})
+		return
 	}
 	if text == "" {
 		if m.Video != nil || m.Animation != nil || m.Sticker != nil || m.VideoNote != nil || m.PaidMedia != nil {
@@ -564,12 +617,12 @@ func (r *Runtime) handleUpdate(ctx context.Context, _ *tg.Bot, update *models.Up
 		case "/start", "/help":
 			r.clearLegacyReplyKeyboardOnce(ctx, m.Chat.ID)
 			selected, model := r.selection(ctx)
-			text := fmt.Sprintf("Ready. Provider: %s\nModel: %s\nSend a task, or use the buttons below to manage this Bot.", r.providerDisplayName(ctx, selected), modelLabel(model))
-			_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage(text), r.mainKeyboard(ctx))
+			reply := chatText(lang, "menu.ready", r.providerDisplayName(ctx, selected), modelLabel(model))
+			_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage(reply), r.mainKeyboard(ctx))
 			return
 		case "/menu":
 			r.clearLegacyReplyKeyboardOnce(ctx, m.Chat.ID)
-			_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("Provider, model, queue, and usage controls."), r.mainKeyboard(ctx))
+			_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage(chatText(lang, "menu.controls")), r.mainKeyboard(ctx))
 			return
 		case "/panel":
 			if r.webAppURL == "" {
@@ -620,10 +673,10 @@ func (r *Runtime) handleUpdate(ctx context.Context, _ *tg.Bot, update *models.Up
 			return
 		case "/stop":
 			if !r.requestStopJob(0) {
-				_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("No task is currently running."), nil)
+				_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage(chatText(lang, "task.stop_none")), nil)
 				return
 			}
-			_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("Stop requested for the active task."), nil)
+			_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage(chatText(lang, "task.stop_req")), nil)
 			return
 		case "/provider":
 			if len(fields) == 1 {
@@ -689,12 +742,104 @@ func (r *Runtime) handleUpdate(ctx context.Context, _ *tg.Bot, update *models.Up
 			return
 		case "/clear", "/reset":
 			reset := command == "/reset"
-			response, err := r.clearConversation(ctx, reset)
-			if err != nil {
-				_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("Could not clear conversation state."), nil)
+			if len(fields) > 1 && strings.EqualFold(fields[1], "confirm") {
+				response, err := r.clearConversation(ctx, reset)
+				if err != nil {
+					_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("Could not clear conversation state."), nil)
+					return
+				}
+				_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage(response), nil)
 				return
 			}
-			_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage(response), nil)
+			promptKey := "clear.confirm"
+			btnKey := "btn.confirm_clear"
+			cbData := cbClearConfirm
+			if reset {
+				promptKey = "reset.confirm"
+				btnKey = "btn.confirm_reset"
+				cbData = cbResetConfirm
+			}
+			markup := models.InlineKeyboardMarkup{
+				InlineKeyboard: [][]models.InlineKeyboardButton{
+					{
+						{Text: chatText(lang, btnKey), CallbackData: cbData},
+						{Text: chatText(lang, "btn.cancel"), CallbackData: cbCancelConfirm},
+					},
+				},
+			}
+			_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage(chatText(lang, promptKey)), markup)
+			return
+		case "/skills":
+			r.showSkillsMenu(ctx, m.Chat.ID)
+			return
+		case "/skill":
+			if len(fields) < 2 {
+				r.showSkillsMenu(ctx, m.Chat.ID)
+				return
+			}
+			skillName := fields[1]
+			lib, libErr := r.skillLibrary(ctx)
+			if libErr != nil {
+				_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("Could not load skills: "+libErr.Error()), nil)
+				return
+			}
+			doc, getErr := lib.Get(skillName)
+			if getErr != nil {
+				_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage(chatText(lang, "skills.not_found", skillName)), nil)
+				return
+			}
+			if lib.Disabled[skillName] {
+				markup := models.InlineKeyboardMarkup{
+					InlineKeyboard: [][]models.InlineKeyboardButton{
+						{{Text: chatText(lang, "btn.enable_skill", skillName), CallbackData: cbSkillEnable + skillName}},
+					},
+				}
+				_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage(chatText(lang, "skills.disabled", skillName)), markup)
+				return
+			}
+			rest := strings.TrimSpace(strings.TrimPrefix(text, fields[0]))
+			skillPrompt := strings.TrimSpace(strings.TrimPrefix(rest, skillName))
+			if skillPrompt == "" {
+				_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage(chatText(lang, "skills.hint", doc.Name, doc.Source, doc.Description, doc.Name)), nil)
+				return
+			}
+			skillDir := r.serviceDataDir
+			if doc.Source == "bot" {
+				skillDir = r.dataDir
+			}
+			skillPath := filepath.Join(skillDir, "skills", doc.Name, "SKILL.md")
+			replyPrefix, replyImages := r.extractQuotedContext(ctx, m)
+			combined := fmt.Sprintf("[Explicit Skill Request: Prioritize and follow skill %q (%s).]\n\n%s%s", doc.Name, skillPath, replyPrefix, skillPrompt)
+			r.enqueueOrSteerTurn(ctx, update.ID, m.Chat.ID, m.ID, combined, replyImages)
+			return
+		case "/summary":
+			if len(fields) == 1 || strings.EqualFold(fields[1], "status") {
+				_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage(chatText(lang, "summary.status", r.turnSummaryEnabled(ctx))), nil)
+				return
+			}
+			switch strings.ToLower(fields[1]) {
+			case "on", "true", "1":
+				_ = r.SetTurnSummary(ctx, true)
+				_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage(chatText(lang, "summary.on")), nil)
+			case "off", "false", "0":
+				_ = r.SetTurnSummary(ctx, false)
+				_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage(chatText(lang, "summary.off")), nil)
+			default:
+				_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage(chatText(lang, "summary.status", r.turnSummaryEnabled(ctx))), nil)
+			}
+			return
+		case "/lang":
+			if len(fields) == 1 {
+				_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage(chatText(lang, "lang.status", r.ChatLangMode(ctx), lang)), nil)
+				return
+			}
+			targetLang := strings.ToLower(strings.TrimSpace(fields[1]))
+			if err := r.SetChatLang(ctx, targetLang); err != nil {
+				_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("Usage: /lang auto|zh|en"), nil)
+				return
+			}
+			newLang := r.chatLang(ctx)
+			_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage(chatText(newLang, "lang.updated", targetLang)), nil)
 			return
 		case "/memory":
 			if len(fields) >= 3 && strings.EqualFold(fields[1], "auto") {
@@ -761,26 +906,182 @@ func (r *Runtime) handleUpdate(ctx context.Context, _ *tg.Bot, update *models.Up
 			return
 		}
 	}
-	job, inserted, err := r.store.EnqueueWithImages(ctx, update.ID, m.Chat.ID, m.ID, text, images)
+	replyPrefix, replyImages := r.extractQuotedContext(ctx, m)
+	if replyPrefix != "" {
+		text = replyPrefix + text
+	}
+	if len(replyImages) > 0 {
+		images = append(replyImages, images...)
+	}
+	r.enqueueOrSteerTurn(ctx, update.ID, m.Chat.ID, m.ID, text, images)
+}
+
+func (r *Runtime) isTurnActive() bool {
+	r.activeMu.Lock()
+	active := r.activeJob != 0
+	r.activeMu.Unlock()
+	return active
+}
+
+func (r *Runtime) extractQuotedContext(ctx context.Context, m *models.Message) (string, []store.ImageAttachment) {
+	if m == nil || m.ReplyToMessage == nil {
+		return "", nil
+	}
+	rm := m.ReplyToMessage
+	role := "user"
+	if rm.From != nil && ((r.telegramID > 0 && rm.From.ID == r.telegramID) || rm.From.IsBot) {
+		role = "assistant"
+	}
+	quoted := strings.TrimSpace(rm.Text)
+	if quoted == "" {
+		quoted = strings.TrimSpace(rm.Caption)
+	}
+	var quotedImages []store.ImageAttachment
+	var fileNote string
+	if rm.Document != nil || len(rm.Photo) > 0 {
+		if path, imgMime, err := r.receiveFileWithMime(ctx, rm, -int64(rm.ID)); err == nil {
+			if imgMime != "" {
+				quotedImages = append(quotedImages, store.ImageAttachment{Path: path, MimeType: imgMime})
+			}
+			fileNote = "Attached file: " + path
+		}
+	}
+	if quoted == "" && fileNote == "" {
+		return "", nil
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "[Quoted %s message]:\n", role)
+	if quoted != "" {
+		b.WriteString(truncateHead(quoted, 2000))
+		b.WriteByte('\n')
+	}
+	if fileNote != "" {
+		b.WriteString(fileNote)
+		b.WriteByte('\n')
+	}
+	b.WriteByte('\n')
+	return b.String(), quotedImages
+}
+
+func (r *Runtime) bufferMediaGroupItem(chatID int64, groupID string, item mediaGroupItem) {
+	key := fmt.Sprintf("%d:%s", chatID, groupID)
+	window := r.mediaGroupWindow
+	if window <= 0 {
+		window = 700 * time.Millisecond
+	}
+	r.mediaGroupMu.Lock()
+	if r.mediaGroups == nil {
+		r.mediaGroups = make(map[string]*mediaGroupBatch)
+	}
+	batch := r.mediaGroups[key]
+	if batch == nil {
+		batch = &mediaGroupBatch{}
+		r.mediaGroups[key] = batch
+	}
+	batch.items = append(batch.items, item)
+	if batch.timer != nil {
+		batch.timer.Stop()
+	}
+	batch.timer = time.AfterFunc(window, func() {
+		r.bgWg.Add(1)
+		defer r.bgWg.Done()
+		r.flushMediaGroup(key)
+	})
+	r.mediaGroupMu.Unlock()
+}
+
+func (r *Runtime) flushMediaGroup(key string) {
+	r.mediaGroupMu.Lock()
+	batch := r.mediaGroups[key]
+	delete(r.mediaGroups, key)
+	r.mediaGroupMu.Unlock()
+	if batch == nil || len(batch.items) == 0 {
+		return
+	}
+	sort.Slice(batch.items, func(i, j int) bool {
+		return batch.items[i].messageID < batch.items[j].messageID
+	})
+	first := batch.items[0]
+	var captions []string
+	var paths []string
+	var images []store.ImageAttachment
+	var replyPrefix string
+	for _, it := range batch.items {
+		if replyPrefix == "" && it.replyPrefix != "" {
+			replyPrefix = it.replyPrefix
+			images = append(images, it.replyImages...)
+		}
+		if it.caption != "" {
+			captions = append(captions, it.caption)
+		}
+		if it.filePath != "" {
+			paths = append(paths, it.filePath)
+		}
+		if it.imgMime != "" {
+			images = append(images, store.ImageAttachment{Path: it.filePath, MimeType: it.imgMime})
+		}
+	}
+	var text strings.Builder
+	if replyPrefix != "" {
+		text.WriteString(replyPrefix)
+	}
+	if len(captions) > 0 {
+		text.WriteString(strings.Join(captions, "\n"))
+		text.WriteString("\n\n")
+	}
+	if len(paths) == 1 {
+		text.WriteString("Please inspect this file and use it as context: " + paths[0])
+	} else {
+		fmt.Fprintf(&text, "Please inspect these %d attached files and use them as context:\n", len(paths))
+		for _, p := range paths {
+			text.WriteString("- " + p + "\n")
+		}
+	}
+	r.enqueueOrSteerTurn(context.Background(), first.updateID, first.chatID, first.messageID, strings.TrimSpace(text.String()), images)
+}
+
+func (r *Runtime) enqueueOrSteerTurn(ctx context.Context, updateID int64, chatID int64, messageID int, text string, images []store.ImageAttachment) {
+	lang := r.chatLang(ctx)
+	job, inserted, err := r.store.EnqueueWithImages(ctx, updateID, chatID, messageID, text, images)
 	if err != nil {
 		slog.Error("persist incoming message", "bot", r.config.ID, "error", err)
-		_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("I could not save this message. Please try again."), nil)
+		_, _ = r.sendRichMessage(ctx, chatID, plainRichMessage("I could not save this message. Please try again."), nil)
 		return
 	}
 	if !inserted {
 		return
 	}
 	if steered, outcome := r.trySteer(ctx, job); steered {
-		message := "Added to the active task."
+		message := chatText(lang, "steer.accepted")
 		if outcome == provider.SteerIndeterminate {
-			message = "The active task may have received this message, but delivery could not be confirmed. It will not be replayed automatically."
+			message = chatText(lang, "steer.indeterminate")
 		}
-		_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage(message), nil)
+		_, _ = r.sendRichMessage(ctx, chatID, plainRichMessage(message), nil)
 		return
 	}
+	busy := r.isTurnActive() || len(r.queue) > 0
 	select {
 	case r.queue <- job:
 		r.publishEvent(LiveEvent{Type: "queue_update", JobID: job.ID, Message: "Task queued"})
+		if busy && r.telegram != nil {
+			pos := 1
+			if metrics, mErr := r.store.Metrics(ctx); mErr == nil && metrics.QueuedCount > 0 {
+				pos = metrics.QueuedCount
+			}
+			markup := models.InlineKeyboardMarkup{
+				InlineKeyboard: [][]models.InlineKeyboardButton{
+					{{Text: chatText(lang, "btn.cancel"), CallbackData: cbQueueCancel + strconv.FormatInt(job.ID, 10)}},
+				},
+			}
+			if sent, sErr := r.sendRichMessage(ctx, chatID, plainRichMessage(chatText(lang, "queue.receipt", pos)), markup); sErr == nil && sent != nil && sent.ID > 0 {
+				r.queueReceiptsMu.Lock()
+				if r.queueReceipts == nil {
+					r.queueReceipts = make(map[int64]int)
+				}
+				r.queueReceipts[job.ID] = sent.ID
+				r.queueReceiptsMu.Unlock()
+			}
+		}
 	case <-ctx.Done():
 	}
 }
@@ -891,6 +1192,14 @@ func (r *Runtime) processQueue(ctx context.Context) {
 			r.activeMu.Unlock()
 			r.laneMu.Unlock()
 			r.publishEvent(LiveEvent{Type: "turn_start", JobID: job.ID, Status: "running", Message: shortLabel(job.Text, 80)})
+			if receiptID := r.popQueueReceipt(job.ID); receiptID > 0 && r.telegram != nil {
+				_ = r.telegramRequest(ctx, job.ChatID, func(requestCtx context.Context) error {
+					_, delErr := r.telegram.DeleteMessage(requestCtx, &tg.DeleteMessageParams{ChatID: job.ChatID, MessageID: receiptID})
+					return delErr
+				})
+			}
+			turnStartedAt := time.Now()
+			r.sendTypingAction(turnCtx, job.ChatID)
 			job.RecoveryProvider, job.RecoveryModel, job.RecoveryAccountID, job.RecoveryCursor = selected, model, agyAccountID, recoveryCursor
 			slog.Info("turn started", "bot", r.config.ID, "job", job.ID, "update", job.UpdateID, "provider", selected)
 			if err := r.ensureProvider(selected, agyAccountID); err != nil {
@@ -909,9 +1218,11 @@ func (r *Runtime) processQueue(ctx context.Context) {
 				r.activeSteerer = steerer
 			}
 			r.activeMu.Unlock()
-			progressState := &turnProgress{startedAt: time.Now()}
-			progressMessage := plainRichMessage(r.progressText(progressState.message(0)))
-			progressMarkup := stopProgressMarkup(job.ID)
+			lang := r.chatLang(ctx)
+			progressState := &turnProgress{startedAt: turnStartedAt, lang: lang, modelLabel: model}
+			initialText := r.progressText(progressState.message(0))
+			progressMessage := progressRichMessage(initialText)
+			progressMarkup := stopProgressMarkup(job.ID, chatText(lang, "btn.stop"))
 			progressMessageID := job.ProgressMessageID
 			var progressErr error
 			if job.RecoveryCount > 0 && progressMessageID > 0 {
@@ -919,9 +1230,19 @@ func (r *Runtime) processQueue(ctx context.Context) {
 					_, editErr := r.telegram.EditMessageText(requestCtx, &tg.EditMessageTextParams{ChatID: job.ChatID, MessageID: progressMessageID, RichMessage: &progressMessage, ReplyMarkup: progressMarkup})
 					return editErr
 				})
+				if progressErr != nil && errors.Is(progressErr, tg.ErrorBadRequest) {
+					plainMsg := plainRichMessage(initialText)
+					progressErr = r.telegramProgressRequest(ctx, job.ChatID, func(requestCtx context.Context) error {
+						_, editErr := r.telegram.EditMessageText(requestCtx, &tg.EditMessageTextParams{ChatID: job.ChatID, MessageID: progressMessageID, RichMessage: &plainMsg, ReplyMarkup: progressMarkup})
+						return editErr
+					})
+				}
 			}
 			if progressMessageID == 0 || progressErr != nil {
 				progress, sendErr := r.sendProgressMessage(ctx, job.ChatID, progressMessage, progressMarkup)
+				if sendErr != nil && errors.Is(sendErr, tg.ErrorBadRequest) {
+					progress, sendErr = r.sendProgressMessage(ctx, job.ChatID, plainRichMessage(initialText), progressMarkup)
+				}
 				progressErr = sendErr
 				if sendErr == nil {
 					progressMessageID = progress.ID
@@ -1001,6 +1322,12 @@ func (r *Runtime) processQueue(ctx context.Context) {
 				r.clearActive(job.ID)
 				return
 			}
+			r.jobDurMu.Lock()
+			if r.jobDurationMs == nil {
+				r.jobDurationMs = make(map[int64]int64)
+			}
+			r.jobDurationMs[job.ID] = time.Since(turnStartedAt).Milliseconds()
+			r.jobDurMu.Unlock()
 			status, failure := "completed", ""
 			files := []string(nil)
 			if guard.wasStopped() {
@@ -1010,12 +1337,12 @@ func (r *Runtime) processQueue(ctx context.Context) {
 				}
 				status, failure, answer = "failed", reason, "Error: "+reason
 			} else if stopReq.Load() {
-				status, failure, answer = "cancelled", "stopped by owner", "Task stopped by owner."
+				status, failure, answer = "cancelled", "stopped by owner", chatText(lang, "task.stopped")
 			} else if errors.Is(turnCtx.Err(), context.DeadlineExceeded) {
 				failure = fmt.Sprintf("task timed out after %s", turnTimeout)
-				status, answer = "failed", "Error: "+failure
+				status, answer = "failed", chatText(lang, "task.timed_out", turnTimeout)
 			} else if turnCtx.Err() != nil {
-				status, failure, answer = "cancelled", "stopped by owner", "Task stopped by owner."
+				status, failure, answer = "cancelled", "stopped by owner", chatText(lang, "task.stopped")
 			} else if turnErr != nil {
 				var pe *provider.ProviderError
 				if errors.As(turnErr, &pe) {
@@ -1154,7 +1481,13 @@ func (r *Runtime) handleMessage(ctx context.Context, item store.Job, selected, m
 		defer stopManagerTool()
 		system += "\n\nThis Bot is a Tgbot Manager. Use tgbot-manager list to inspect other Bots, create --id ID --name NAME --username USERNAME --provider PROVIDER to create one, and delete <bot-id> to delete it from Tgbot and Telegram through BotFather. Use tgbot-manager mcp list <bot-id>, mcp add <bot-id> --name NAME --command COMMAND [--arg ARG ...] [--env KEY=VALUE ...], and mcp delete <bot-id> <name> to manage that Bot's private MCP servers. Use tgbot-manager skill global list|add|update|delete to manage shared Skills, and skill list|add|update|delete <bot-id> to manage a Bot's private Skills. Skill add and update read a complete SKILL.md document from stdin. Use tgbot-manager schedule list|create|pause|resume|delete|runs <bot-id> to manage another Bot's scheduled reminders and agent tasks. Use @env:VARIABLE_NAME for MCP environment values that should come from the Tgbot service environment. Only create, delete, or modify Bots, Skills, or schedules when the owner explicitly asks. MCP server and Skill changes take effect on the next turn.\n"
 	}
-	configuredMCPServers, err := mcpserver.NewStore(r.dataDir).List()
+	disabledMCP, _ := mcpserver.NewDisabledStore(r.dataDir).Load()
+	var globalMCPStore *mcpserver.Store
+	if r.serviceDataDir != "" {
+		globalMCPStore = mcpserver.NewStore(r.serviceDataDir)
+	}
+	mcpLib := mcpserver.NewLibrary(globalMCPStore, mcpserver.NewStore(r.dataDir), disabledMCP)
+	configuredMCPServers, err := mcpLib.ListEnabled()
 	if err != nil {
 		return "", nil, nil, fmt.Errorf("read Bot MCP configuration: %w", err)
 	}
@@ -1178,7 +1511,15 @@ func (r *Runtime) handleMessage(ctx context.Context, item store.Job, selected, m
 	}
 	mcpServers := make([]provider.MCPServer, 0, len(activeMCPServers))
 	for _, srv := range activeMCPServers {
-		mcpServers = append(mcpServers, provider.MCPServer{Name: srv.Name, Command: srv.Command, Args: srv.Args, Env: srv.Env})
+		mcpServers = append(mcpServers, provider.MCPServer{
+			Name:      srv.Name,
+			Transport: srv.NormalizedTransport(),
+			Command:   srv.Command,
+			Args:      srv.Args,
+			Env:       srv.Env,
+			URL:       srv.URL,
+			Headers:   srv.Headers,
+		})
 	}
 	if selected == "antigravity" && !item.Isolated {
 		mcpStateKey := antigravityMCPConfigKey(agyAccountID)
@@ -1201,7 +1542,7 @@ func (r *Runtime) handleMessage(ctx context.Context, item store.Job, selected, m
 			return "", nil, nil, fmt.Errorf("prepare Pi MCP configuration: %w", err)
 		}
 	}
-	system += "\n\nWhen referring to a local file in your reply, use a Markdown link with the file path as its destination, such as [report.pdf](reports/report.pdf). Relative paths are resolved inside the configured workspace. Absolute local paths are allowed for files elsewhere on this machine. Wrap destinations containing spaces in angle brackets. Tgbot replaces valid local-file links with their labels and attaches the files as Telegram rich-message document blocks after the reply. Only link files that you verified are readable and present. Do not show raw local paths or put linked file paths in code spans. Use tgbot-send only when the owner asks you to send a file as a separate Telegram attachment."
+	system += "\n\nWhen referring to a local file in your reply, use a Markdown link with the file path as its destination, such as [report.pdf](reports/report.pdf). Relative paths are resolved inside the configured workspace. Absolute local paths are allowed for files elsewhere on this machine. Wrap destinations containing spaces in angle brackets. Tgbot replaces valid local-file links with their labels and sends the files as Telegram document attachments right after the reply. Only link files that you verified are readable and present. Do not show raw local paths or put linked file paths in code spans. Use tgbot-send only when the owner asks you to send a file as a separate Telegram attachment."
 	if item.SilentIfEmpty {
 		system += "\n\nIf there is nothing new or actionable to report, reply with exactly [SILENT] and nothing else."
 	}
@@ -1377,6 +1718,14 @@ func preparePiAgentDir(botDataDir string, servers []provider.MCPServer) (string,
 		Servers map[string]any `json:"mcpServers"`
 	}{Servers: make(map[string]any, len(servers))}
 	for _, server := range servers {
+		if server.Transport == "http" || server.Transport == "sse" {
+			entry := map[string]any{"type": server.Transport, "url": server.URL}
+			if len(server.Headers) > 0 {
+				entry["headers"] = server.Headers
+			}
+			configuration.Servers[server.Name] = entry
+			continue
+		}
 		configuration.Servers[server.Name] = map[string]any{"command": server.Command, "args": server.Args, "env": server.Env}
 	}
 	data, err := json.Marshal(configuration)
@@ -1683,12 +2032,68 @@ func (r *Runtime) finishJob(ctx context.Context, job store.Job, answer string, f
 	}
 }
 
+type progressStep struct {
+	verb   string
+	detail string
+	state  string // "running" | "done" | "failed"
+}
+
+const (
+	maxProgressTrail = 4
+	maxProgressDraft = 2000
+	draftPreviewCap  = 360
+)
+
 type turnProgress struct {
-	startedAt time.Time
-	steps     atomic.Int64
-	mu        sync.RWMutex
-	action    string
-	state     string
+	startedAt  time.Time
+	lang       string
+	modelLabel string
+	steps      atomic.Int64
+	mu         sync.RWMutex
+	action     string
+	state      string
+	trail      []progressStep
+	draft      strings.Builder
+}
+
+func summarizeToolInput(rawInput string) string {
+	trimmed := strings.TrimSpace(rawInput)
+	if trimmed == "" || trimmed == "{}" || trimmed == "null" {
+		return ""
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		var obj map[string]any
+		if json.Unmarshal([]byte(trimmed), &obj) == nil && len(obj) > 0 {
+			for _, key := range []string{"command", "cmd", "file_path", "path", "filepath", "pattern", "query", "url", "target", "name"} {
+				if val, ok := obj[key].(string); ok {
+					val = strings.Join(strings.Fields(val), " ")
+					if val != "" {
+						return truncateHeadRunes(val, 64)
+					}
+				}
+			}
+			return ""
+		}
+	}
+	clean := strings.Join(strings.Fields(trimmed), " ")
+	if clean == "" {
+		return ""
+	}
+	return truncateHeadRunes(clean, 64)
+}
+
+func truncateHeadRunes(s string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= limit {
+		return s
+	}
+	if limit == 1 {
+		return "…"
+	}
+	return string(runes[:limit-1]) + "…"
 }
 
 func (p *turnProgress) observe(event provider.Event) {
@@ -1697,24 +2102,61 @@ func (p *turnProgress) observe(event provider.Event) {
 	switch event.Kind {
 	case "tool":
 		p.steps.Add(1)
-		p.action = progressAction(event.Tool)
+		p.draft.Reset()
+		verb := progressActionLang(p.lang, event.Tool)
+		detail := summarizeToolInput(event.Input)
+		p.action = verb
 		p.state = "running"
+		p.trail = append(p.trail, progressStep{verb: verb, detail: detail, state: "running"})
+		if len(p.trail) > maxProgressTrail {
+			p.trail = p.trail[len(p.trail)-maxProgressTrail:]
+		}
+	case "tool_input":
+		if len(p.trail) == 0 {
+			return
+		}
+		last := &p.trail[len(p.trail)-1]
+		if last.state == "running" && (event.Replace || last.detail == "") {
+			if detail := summarizeToolInput(event.Input); detail != "" {
+				last.detail = detail
+			}
+		}
 	case "tool_done":
+		if len(p.trail) > 0 {
+			last := &p.trail[len(p.trail)-1]
+			if event.Failed {
+				last.state = "failed"
+			} else {
+				last.state = "done"
+			}
+		}
 		if event.Tool != "" {
-			p.action = progressAction(event.Tool)
+			p.action = progressActionLang(p.lang, event.Tool)
 		}
 		if event.Failed {
 			p.state = "failed"
 		} else {
 			p.state = "completed"
 		}
+	case "text":
+		if event.Replace {
+			p.draft.Reset()
+		}
+		if event.Text != "" {
+			p.draft.WriteString(event.Text)
+			if p.draft.Len() > maxProgressDraft*4 {
+				tail := truncateProgressTail(p.draft.String(), maxProgressDraft)
+				p.draft.Reset()
+				p.draft.WriteString(tail)
+			}
+		}
 	case "status":
-		if action := progressStatus(event.Text); action != "" {
+		if action := progressStatusLang(p.lang, event.Text); action != "" {
 			p.action = action
 			p.state = "running"
 		}
 	case "error":
-		p.action = "Provider error"
+		p.action = chatText(p.lang, "progress.error")
 		p.state = "failed"
 	}
 }
@@ -1722,16 +2164,62 @@ func (p *turnProgress) observe(event provider.Event) {
 func (p *turnProgress) message(elapsed time.Duration) string {
 	p.mu.RLock()
 	action, state := p.action, p.state
+	trail := append([]progressStep(nil), p.trail...)
+	draftRaw := p.draft.String()
+	lang, model := p.lang, p.modelLabel
 	p.mu.RUnlock()
 
-	message := progressText(elapsed, p.steps.Load())
-	if action != "" {
-		message += "\n\n" + action
+	var b strings.Builder
+	b.WriteString(progressTextLang(lang, int64(elapsed.Seconds()), p.steps.Load()))
+	if model != "" {
+		b.WriteString(" · ")
+		b.WriteString(shortLabel(model, 32))
+	}
+	failedWord := chatText(lang, "progress.failed")
+	if len(trail) > 0 {
+		for _, step := range trail {
+			b.WriteByte('\n')
+			switch step.state {
+			case "done":
+				b.WriteString("✓ ")
+			case "failed":
+				b.WriteString("✗ ")
+			default:
+				b.WriteString("• ")
+			}
+			b.WriteString(step.verb)
+			if step.detail != "" {
+				b.WriteString(": ")
+				b.WriteString(step.detail)
+			}
+			if step.state == "failed" {
+				b.WriteByte(' ')
+				b.WriteString(failedWord)
+			}
+		}
+	} else if action != "" {
+		b.WriteByte('\n')
+		b.WriteString(action)
 		if state == "failed" {
-			message += " failed"
+			b.WriteByte(' ')
+			b.WriteString(failedWord)
 		}
 	}
-	return message
+	if draft := strings.TrimSpace(draftRaw); draft != "" {
+		lines := strings.Split(draft, "\n")
+		var compact []string
+		for _, ln := range lines {
+			if t := strings.TrimSpace(ln); t != "" {
+				compact = append(compact, t)
+			}
+		}
+		if len(compact) > 0 {
+			joined := truncateProgressTail(strings.Join(compact, "\n"), draftPreviewCap)
+			b.WriteByte('\n')
+			b.WriteString(joined)
+		}
+	}
+	return strings.TrimRight(b.String(), "\n\r\t ")
 }
 
 func progressAction(tool string) string {
@@ -1825,15 +2313,21 @@ func (r *Runtime) refreshProgress(ctx context.Context, jobID int64, chatID int64
 	interval := progressRefreshInterval(r.progressInterval, 0)
 	timer := time.NewTimer(interval)
 	defer timer.Stop()
+	typingTicker := time.NewTicker(4500 * time.Millisecond)
+	defer typingTicker.Stop()
 	var blockedUntil time.Time
 	lastMessage := ""
-	markup := stopProgressMarkup(jobID)
+	markup := stopProgressMarkup(jobID, chatText(progress.lang, "btn.stop"))
 	for {
 		select {
 		case <-stop:
 			return
 		case <-ctx.Done():
 			return
+		case <-typingTicker.C:
+			if !time.Now().Before(blockedUntil) && r.rateState(chatID).finalWaiting.Load() == 0 {
+				r.sendTypingAction(ctx, chatID)
+			}
 		case <-timer.C:
 			elapsed := time.Since(progress.startedAt)
 			interval = progressRefreshInterval(r.progressInterval, elapsed)
@@ -1847,13 +2341,22 @@ func (r *Runtime) refreshProgress(ctx context.Context, jobID int64, chatID int64
 				cancel()
 				continue
 			}
-			message := plainRichMessage(text)
+			message := progressRichMessage(text)
 			err := r.telegramProgressRequest(editCtx, chatID, func(requestCtx context.Context) error {
 				_, editErr := r.telegram.EditMessageText(requestCtx, &tg.EditMessageTextParams{
 					ChatID: chatID, MessageID: messageID, RichMessage: &message, ReplyMarkup: markup,
 				})
 				return editErr
 			})
+			if err != nil && errors.Is(err, tg.ErrorBadRequest) {
+				plainMsg := plainRichMessage(text)
+				err = r.telegramProgressRequest(editCtx, chatID, func(requestCtx context.Context) error {
+					_, editErr := r.telegram.EditMessageText(requestCtx, &tg.EditMessageTextParams{
+						ChatID: chatID, MessageID: messageID, RichMessage: &plainMsg, ReplyMarkup: markup,
+					})
+					return editErr
+				})
+			}
 			cancel()
 			if err == nil {
 				lastMessage = text
@@ -2073,7 +2576,13 @@ func (r *Runtime) deliverJobLocked(ctx context.Context, job store.Job) (delivery
 			return fmt.Errorf("persist generated file delivery: %w", err)
 		}
 	}
-	return r.store.MarkDelivered(ctx, job.ID)
+	if err := r.store.MarkDelivered(ctx, job.ID); err != nil {
+		return err
+	}
+	r.jobDurMu.Lock()
+	delete(r.jobDurationMs, job.ID)
+	r.jobDurMu.Unlock()
+	return nil
 }
 
 func extractFileMarkers(answer string) (string, []string) {
@@ -2319,6 +2828,7 @@ func (r *Runtime) isSensitiveInternalPath(resolvedPath string) bool {
 	if r.serviceDataDir != "" {
 		blocked = append(blocked,
 			filepath.Join(r.serviceDataDir, "credentials"),
+			filepath.Join(r.serviceDataDir, "mcp-servers.json"),
 			filepath.Join(r.serviceDataDir, "providers", "antigravity", "accounts"),
 		)
 	}

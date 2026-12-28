@@ -116,6 +116,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/bots/{id}/prompt-preview", s.handlePromptPreview)
 	s.mux.HandleFunc("PUT /api/bots/{id}/settings/auto-memory", s.handleSetAutoMemory)
 	s.mux.HandleFunc("PUT /api/bots/{id}/settings/voice", s.handleSetVoiceReply)
+	s.mux.HandleFunc("PUT /api/bots/{id}/settings/turn-summary", s.handleSetTurnSummary)
+	s.mux.HandleFunc("PUT /api/bots/{id}/settings/chat-lang", s.handleSetChatLang)
 
 	s.mux.HandleFunc("GET /api/bots/{id}/memory", s.handleGetMemory)
 	s.mux.HandleFunc("PUT /api/bots/{id}/memory", s.handlePutMemory)
@@ -131,11 +133,18 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PUT /api/bots/{id}/skills/{name}", s.handlePutSkill)
 	s.mux.HandleFunc("PUT /api/bots/{id}/skills/{name}/enabled", s.handleSetSkillEnabled)
 	s.mux.HandleFunc("DELETE /api/bots/{id}/skills/{name}", s.handleDeleteSkill)
+	s.mux.HandleFunc("GET /api/bots/{id}/skills/{name}/files", s.handleListSkillFiles)
+	s.mux.HandleFunc("GET /api/bots/{id}/skills/{name}/file", s.handleGetSkillFile)
+	s.mux.HandleFunc("PUT /api/bots/{id}/skills/{name}/file", s.handlePutSkillFile)
+	s.mux.HandleFunc("DELETE /api/bots/{id}/skills/{name}/file", s.handleDeleteSkillFile)
 
 	s.mux.HandleFunc("GET /api/bots/{id}/mcp", s.handleListMCP)
 	s.mux.HandleFunc("POST /api/bots/{id}/mcp", s.handleAddMCP)
+	s.mux.HandleFunc("PUT /api/bots/{id}/mcp/{name}", s.handleUpdateMCP)
+	s.mux.HandleFunc("PUT /api/bots/{id}/mcp/{name}/enabled", s.handleSetMCPEnabled)
 	s.mux.HandleFunc("POST /api/bots/{id}/mcp/{name}/test", s.handleTestMCP)
 	s.mux.HandleFunc("DELETE /api/bots/{id}/mcp/{name}", s.handleDeleteMCP)
+	s.mux.HandleFunc("POST /api/bots/{id}/mcp/import", s.handleImportMCP)
 
 	s.mux.HandleFunc("GET /api/bots/{id}/webhooks", s.handleListWebhooks)
 	s.mux.HandleFunc("POST /api/bots/{id}/webhooks", s.handleCreateWebhook)
@@ -158,6 +167,19 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/manager/skills/global/{name}", s.handleManagerGetGlobalSkill)
 	s.mux.HandleFunc("PUT /api/manager/skills/global/{name}", s.handleManagerPutGlobalSkill)
 	s.mux.HandleFunc("DELETE /api/manager/skills/global/{name}", s.handleManagerDeleteGlobalSkill)
+	s.mux.HandleFunc("GET /api/manager/skills/global/{name}/files", s.handleManagerListGlobalSkillFiles)
+	s.mux.HandleFunc("GET /api/manager/skills/global/{name}/file", s.handleManagerGetGlobalSkillFile)
+	s.mux.HandleFunc("PUT /api/manager/skills/global/{name}/file", s.handleManagerPutGlobalSkillFile)
+	s.mux.HandleFunc("DELETE /api/manager/skills/global/{name}/file", s.handleManagerDeleteGlobalSkillFile)
+	s.mux.HandleFunc("POST /api/manager/skills/promote", s.handleManagerPromoteSkill)
+	s.mux.HandleFunc("POST /api/manager/skills/copy", s.handleManagerCopySkill)
+
+	s.mux.HandleFunc("GET /api/manager/mcp/global", s.handleManagerListGlobalMCP)
+	s.mux.HandleFunc("POST /api/manager/mcp/global", s.handleManagerAddGlobalMCP)
+	s.mux.HandleFunc("PUT /api/manager/mcp/global/{name}", s.handleManagerUpdateGlobalMCP)
+	s.mux.HandleFunc("DELETE /api/manager/mcp/global/{name}", s.handleManagerDeleteGlobalMCP)
+	s.mux.HandleFunc("POST /api/manager/mcp/global/{name}/test", s.handleManagerTestGlobalMCP)
+	s.mux.HandleFunc("POST /api/manager/mcp/global/import", s.handleManagerImportGlobalMCP)
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
@@ -816,6 +838,46 @@ func (s *Server) handleSetVoiceReply(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "overview": handle.Snapshot(r.Context())})
 }
 
+func (s *Server) handleSetTurnSummary(w http.ResponseWriter, r *http.Request) {
+	sess, handle, ok := s.requireBotAccess(w, r, false)
+	if !ok {
+		return
+	}
+	var input struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := decodeJSON(w, r, &input); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := handle.SetTurnSummary(r.Context(), input.Enabled); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	slog.Info("webapp mutation", "action", "set_turn_summary", "bot", r.PathValue("id"), "by", sess.User.ID, "enabled", input.Enabled)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "overview": handle.Snapshot(r.Context())})
+}
+
+func (s *Server) handleSetChatLang(w http.ResponseWriter, r *http.Request) {
+	sess, handle, ok := s.requireBotAccess(w, r, false)
+	if !ok {
+		return
+	}
+	var input struct {
+		Lang string `json:"lang"`
+	}
+	if err := decodeJSON(w, r, &input); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := handle.SetChatLang(r.Context(), input.Lang); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	slog.Info("webapp mutation", "action", "set_chat_lang", "bot", r.PathValue("id"), "by", sess.User.ID, "lang", input.Lang)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "overview": handle.Snapshot(r.Context())})
+}
+
 func (s *Server) handlePutMemory(w http.ResponseWriter, r *http.Request) {
 	sess, handle, ok := s.requireBotAccess(w, r, false)
 	if !ok {
@@ -1021,7 +1083,8 @@ func (s *Server) handleGetSkill(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	doc, err := lib.Get(r.PathValue("name"))
+	name := r.PathValue("name")
+	doc, err := lib.Get(name)
 	if errors.Is(err, os.ErrNotExist) {
 		writeError(w, http.StatusNotFound, "skill not found")
 		return
@@ -1032,7 +1095,121 @@ func (s *Server) handleGetSkill(w http.ResponseWriter, r *http.Request) {
 	}
 	doc.Disabled = lib.Disabled[doc.Name]
 	doc.Warnings = skill.ScanRisk(doc.Content)
-	writeJSON(w, http.StatusOK, doc)
+	files, _ := lib.ListFiles(name)
+	if files == nil {
+		files = []skill.CompanionFile{}
+	}
+	type skillDetail struct {
+		skill.Document
+		GlobalContent string                `json:"globalContent,omitempty"`
+		Files         []skill.CompanionFile `json:"files"`
+	}
+	out := skillDetail{Document: doc, Files: files}
+	if doc.OverridesGlobal && lib.Global != nil {
+		if gDoc, gErr := lib.Global.Get(name); gErr == nil {
+			out.GlobalContent = gDoc.Content
+		}
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleListSkillFiles(w http.ResponseWriter, r *http.Request) {
+	_, handle, ok := s.requireBotAccess(w, r, false)
+	if !ok {
+		return
+	}
+	lib, err := s.botSkillLibrary(handle)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	files, err := lib.ListFiles(r.PathValue("name"))
+	if errors.Is(err, os.ErrNotExist) {
+		writeError(w, http.StatusNotFound, "skill not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if files == nil {
+		files = []skill.CompanionFile{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"files": files})
+}
+
+func (s *Server) handleGetSkillFile(w http.ResponseWriter, r *http.Request) {
+	_, handle, ok := s.requireBotAccess(w, r, false)
+	if !ok {
+		return
+	}
+	lib, err := s.botSkillLibrary(handle)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	rel := r.URL.Query().Get("path")
+	data, binary, err := lib.ReadFile(r.PathValue("name"), rel)
+	if errors.Is(err, os.ErrNotExist) {
+		writeError(w, http.StatusNotFound, "file not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	out := map[string]any{"path": rel, "binary": binary, "size": len(data)}
+	if !binary {
+		out["content"] = string(data)
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handlePutSkillFile(w http.ResponseWriter, r *http.Request) {
+	sess, handle, ok := s.requireBotAccess(w, r, false)
+	if !ok {
+		return
+	}
+	var input struct {
+		Path    string `json:"path"`
+		Content string `json:"content"`
+	}
+	if err := decodeJSON(w, r, &input); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	local, err := skill.NewStore(filepath.Join(handle.DataDir(), "skills"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	name := r.PathValue("name")
+	if err := local.WriteFile(name, input.Path, []byte(input.Content)); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	slog.Info("webapp mutation", "action", "put_skill_file", "bot", r.PathValue("id"), "by", sess.User.ID, "skill", name, "file", input.Path)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleDeleteSkillFile(w http.ResponseWriter, r *http.Request) {
+	sess, handle, ok := s.requireBotAccess(w, r, false)
+	if !ok {
+		return
+	}
+	local, err := skill.NewStore(filepath.Join(handle.DataDir(), "skills"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	name := r.PathValue("name")
+	rel := r.URL.Query().Get("path")
+	if err := local.DeleteFile(name, rel); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	slog.Info("webapp mutation", "action", "delete_skill_file", "bot", r.PathValue("id"), "by", sess.User.ID, "skill", name, "file", rel)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) handleSetSkillEnabled(w http.ResponseWriter, r *http.Request) {
@@ -1081,6 +1258,9 @@ func (s *Server) handlePutSkill(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if lib, lErr := s.botSkillLibrary(handle); lErr == nil {
+		_ = lib.SyncWorkspaceLinks(handle.Workspace())
+	}
 	slog.Info("webapp mutation", "action", "put_skill", "bot", r.PathValue("id"), "by", sess.User.ID, "skill", name)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -1100,6 +1280,9 @@ func (s *Server) handleDeleteSkill(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if lib, lErr := s.botSkillLibrary(handle); lErr == nil {
+		_ = lib.SyncWorkspaceLinks(handle.Workspace())
+	}
 	slog.Info("webapp mutation", "action", "delete_skill", "bot", r.PathValue("id"), "by", sess.User.ID, "skill", name)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -1115,34 +1298,43 @@ func upsertSkill(st *skill.Store, name, content string) error {
 	return st.Update(name, content)
 }
 
+func (s *Server) botMCPLibrary(handle BotHandle) *mcpserver.Library {
+	global := mcpserver.NewStore(handle.ServiceDataDir())
+	local := mcpserver.NewStore(handle.DataDir())
+	disabled, _ := mcpserver.NewDisabledStore(handle.DataDir()).Load()
+	return mcpserver.NewLibrary(global, local, disabled)
+}
+
 func (s *Server) handleListMCP(w http.ResponseWriter, r *http.Request) {
 	_, handle, ok := s.requireBotAccess(w, r, false)
 	if !ok {
 		return
 	}
-	servers, err := mcpserver.NewStore(handle.DataDir()).List()
+	entries, err := s.botMCPLibrary(handle).List()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	healthMap, _ := mcpserver.NewHealthStore(handle.DataDir()).List()
+	botHealth, _ := mcpserver.NewHealthStore(handle.DataDir()).List()
+	globalHealth, _ := mcpserver.NewHealthStore(handle.ServiceDataDir()).List()
 	type mcpView struct {
-		mcpserver.Server
-		Health *mcpserver.HealthEntry `json:"health,omitempty"`
+		mcpserver.ServerEntry
+		Health    *mcpserver.HealthEntry `json:"health,omitempty"`
+		EnvChecks []mcpserver.EnvCheck   `json:"envChecks,omitempty"`
 	}
-	views := make([]mcpView, 0, len(servers))
-	for _, srv := range servers {
-		if len(srv.Env) > 0 {
-			masked := make(map[string]string, len(srv.Env))
-			for k := range srv.Env {
-				masked[k] = "[configured]"
-			}
-			srv.Env = masked
-		}
-		v := mcpView{Server: srv}
-		if entry, ok := healthMap[srv.Name]; ok {
-			copyEntry := entry
+	views := make([]mcpView, 0, len(entries))
+	for _, entry := range entries {
+		envChecks := mcpserver.CheckEnvRefs(entry.Server)
+		entry.Server = mcpserver.MaskSecrets(entry.Server)
+		v := mcpView{ServerEntry: entry, EnvChecks: envChecks}
+		if h, ok := botHealth[entry.Name]; ok {
+			copyEntry := h
 			v.Health = &copyEntry
+		} else if entry.Source == "global" {
+			if h, ok := globalHealth[entry.Name]; ok {
+				copyEntry := h
+				v.Health = &copyEntry
+			}
 		}
 		views = append(views, v)
 	}
@@ -1155,30 +1347,130 @@ func (s *Server) handleTestMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := r.PathValue("name")
-	servers, err := mcpserver.NewStore(handle.DataDir()).List()
+	entry, err := s.botMCPLibrary(handle).Get(name)
+	if errors.Is(err, os.ErrNotExist) {
+		writeError(w, http.StatusNotFound, "MCP server not found")
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	var target *mcpserver.Server
-	for i := range servers {
-		if servers[i].Name == name {
-			target = &servers[i]
-			break
-		}
-	}
-	if target == nil {
-		writeError(w, http.StatusNotFound, "MCP server not found")
-		return
-	}
-	resolved, err := mcpserver.Resolve([]mcpserver.Server{*target})
+	resolved, err := mcpserver.Resolve([]mcpserver.Server{entry.Server})
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	entry := mcpserver.NewHealthStore(handle.DataDir()).ProbeOne(r.Context(), resolved[0])
-	slog.Info("webapp mutation", "action", "test_mcp", "bot", r.PathValue("id"), "by", sess.User.ID, "server", name, "status", entry.Status)
-	writeJSON(w, http.StatusOK, entry)
+	healthEntry := mcpserver.NewHealthStore(handle.DataDir()).ProbeOne(r.Context(), resolved[0])
+	slog.Info("webapp mutation", "action", "test_mcp", "bot", r.PathValue("id"), "by", sess.User.ID, "server", name, "status", healthEntry.Status)
+	writeJSON(w, http.StatusOK, healthEntry)
+}
+
+func (s *Server) handleUpdateMCP(w http.ResponseWriter, r *http.Request) {
+	sess, handle, ok := s.requireBotAccess(w, r, false)
+	if !ok {
+		return
+	}
+	name := r.PathValue("name")
+	var incoming mcpserver.Server
+	if err := decodeJSON(w, r, &incoming); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if strings.TrimSpace(incoming.Name) == "" {
+		incoming.Name = name
+	}
+	local := mcpserver.NewStore(handle.DataDir())
+	prev, localErr := local.Get(name)
+	if localErr == nil {
+		incoming = mcpserver.MergePreservedSecrets(prev, incoming)
+		if err := local.Update(name, incoming); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	} else if errors.Is(localErr, os.ErrNotExist) {
+		// Editing an inherited global server creates a bot-local override.
+		if gSrv, gErr := mcpserver.NewStore(handle.ServiceDataDir()).Get(name); gErr == nil {
+			incoming = mcpserver.MergePreservedSecrets(gSrv, incoming)
+		}
+		if err := local.Add(incoming); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	} else {
+		writeError(w, http.StatusInternalServerError, localErr.Error())
+		return
+	}
+	slog.Info("webapp mutation", "action", "update_mcp", "bot", r.PathValue("id"), "by", sess.User.ID, "server", incoming.Name)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleSetMCPEnabled(w http.ResponseWriter, r *http.Request) {
+	sess, handle, ok := s.requireBotAccess(w, r, false)
+	if !ok {
+		return
+	}
+	name := r.PathValue("name")
+	var input struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := decodeJSON(w, r, &input); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := mcpserver.NewDisabledStore(handle.DataDir()).SetEnabled(name, input.Enabled); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	slog.Info("webapp mutation", "action", "toggle_mcp", "bot", r.PathValue("id"), "by", sess.User.ID, "server", name, "enabled", input.Enabled)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "enabled": input.Enabled})
+}
+
+func (s *Server) handleImportMCP(w http.ResponseWriter, r *http.Request) {
+	sess, handle, ok := s.requireBotAccess(w, r, false)
+	if !ok {
+		return
+	}
+	var input struct {
+		Raw       string `json:"raw"`
+		Overwrite bool   `json:"overwrite"`
+	}
+	if err := decodeJSON(w, r, &input); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	servers, err := mcpserver.ParseImportJSON(input.Raw)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	imported, skipped, errs := importMCPIntoStore(mcpserver.NewStore(handle.DataDir()), servers, input.Overwrite)
+	slog.Info("webapp mutation", "action", "import_mcp", "bot", r.PathValue("id"), "by", sess.User.ID, "imported", len(imported), "skipped", len(skipped))
+	writeJSON(w, http.StatusOK, map[string]any{"imported": imported, "skipped": skipped, "errors": errs})
+}
+
+func importMCPIntoStore(st *mcpserver.Store, servers []mcpserver.Server, overwrite bool) (imported, skipped, errs []string) {
+	imported, skipped, errs = []string{}, []string{}, []string{}
+	for _, srv := range servers {
+		if overwrite {
+			if _, err := st.Upsert(srv); err != nil {
+				errs = append(errs, srv.Name+": "+err.Error())
+			} else {
+				imported = append(imported, srv.Name)
+			}
+			continue
+		}
+		if _, err := st.Get(srv.Name); err == nil {
+			skipped = append(skipped, srv.Name)
+			continue
+		}
+		if err := st.Add(srv); err != nil {
+			errs = append(errs, srv.Name+": "+err.Error())
+		} else {
+			imported = append(imported, srv.Name)
+		}
+	}
+	return imported, skipped, errs
 }
 
 func (s *Server) handleListWebhooks(w http.ResponseWriter, r *http.Request) {
@@ -1626,7 +1918,8 @@ func (s *Server) handleManagerDoctor(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleManagerListGlobalSkills(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireManager(w, r); !ok {
+	sess, ok := s.requireManager(w, r)
+	if !ok {
 		return
 	}
 	global, err := skill.NewStore(filepath.Join(s.backend.DataDir(), "skills"))
@@ -1639,10 +1932,45 @@ func (s *Server) handleManagerListGlobalSkills(w http.ResponseWriter, r *http.Re
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if docs == nil {
-		docs = []skill.Document{}
+	ownedBots := s.ownedBotIDs(sess.OwnerID)
+	type globalSkillView struct {
+		skill.Document
+		DisabledBy   []string `json:"disabledBy,omitempty"`
+		OverriddenBy []string `json:"overriddenBy,omitempty"`
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"skills": docs})
+	views := make([]globalSkillView, 0, len(docs))
+	for _, doc := range docs {
+		v := globalSkillView{Document: doc}
+		for _, botID := range ownedBots {
+			botDir := filepath.Join(s.backend.DataDir(), "bots", botID)
+			if disabled, dErr := skill.NewDisabledStore(botDir).Load(); dErr == nil && disabled[doc.Name] {
+				v.DisabledBy = append(v.DisabledBy, botID)
+			}
+			if local, lErr := skill.NewStore(filepath.Join(botDir, "skills")); lErr == nil {
+				if _, gErr := local.Get(doc.Name); gErr == nil {
+					v.OverriddenBy = append(v.OverriddenBy, botID)
+				}
+			}
+		}
+		views = append(views, v)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"skills": views})
+}
+
+func (s *Server) ownedBotIDs(ownerID int64) []string {
+	var ids []string
+	for _, b := range s.backend.ListBots() {
+		if b.OwnerID == ownerID {
+			ids = append(ids, b.ID)
+		}
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+func (s *Server) isOwnedBot(ownerID int64, botID string) bool {
+	_, botOwner, _, exists := s.backend.BotAuthInfo(botID)
+	return exists && botOwner == ownerID
 }
 
 func (s *Server) handleManagerGetGlobalSkill(w http.ResponseWriter, r *http.Request) {
@@ -1654,7 +1982,8 @@ func (s *Server) handleManagerGetGlobalSkill(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	doc, err := global.Get(r.PathValue("name"))
+	name := r.PathValue("name")
+	doc, err := global.Get(name)
 	if errors.Is(err, os.ErrNotExist) {
 		writeError(w, http.StatusNotFound, "skill not found")
 		return
@@ -1663,7 +1992,358 @@ func (s *Server) handleManagerGetGlobalSkill(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, doc)
+	files, _ := global.ListFiles(name)
+	if files == nil {
+		files = []skill.CompanionFile{}
+	}
+	writeJSON(w, http.StatusOK, struct {
+		skill.Document
+		Files []skill.CompanionFile `json:"files"`
+	}{Document: doc, Files: files})
+}
+
+func (s *Server) handleManagerListGlobalSkillFiles(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireManager(w, r); !ok {
+		return
+	}
+	global, err := skill.NewStore(filepath.Join(s.backend.DataDir(), "skills"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	files, err := global.ListFiles(r.PathValue("name"))
+	if errors.Is(err, os.ErrNotExist) {
+		writeError(w, http.StatusNotFound, "skill not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if files == nil {
+		files = []skill.CompanionFile{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"files": files})
+}
+
+func (s *Server) handleManagerGetGlobalSkillFile(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireManager(w, r); !ok {
+		return
+	}
+	global, err := skill.NewStore(filepath.Join(s.backend.DataDir(), "skills"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	rel := r.URL.Query().Get("path")
+	data, binary, err := global.ReadFile(r.PathValue("name"), rel)
+	if errors.Is(err, os.ErrNotExist) {
+		writeError(w, http.StatusNotFound, "file not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	out := map[string]any{"path": rel, "binary": binary, "size": len(data)}
+	if !binary {
+		out["content"] = string(data)
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleManagerPutGlobalSkillFile(w http.ResponseWriter, r *http.Request) {
+	sess, ok := s.requireManager(w, r)
+	if !ok {
+		return
+	}
+	var input struct {
+		Path    string `json:"path"`
+		Content string `json:"content"`
+	}
+	if err := decodeJSON(w, r, &input); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	global, err := skill.NewStore(filepath.Join(s.backend.DataDir(), "skills"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	name := r.PathValue("name")
+	if err := global.WriteFile(name, input.Path, []byte(input.Content)); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	slog.Info("webapp mutation", "action", "put_global_skill_file", "by", sess.User.ID, "skill", name, "file", input.Path)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleManagerDeleteGlobalSkillFile(w http.ResponseWriter, r *http.Request) {
+	sess, ok := s.requireManager(w, r)
+	if !ok {
+		return
+	}
+	global, err := skill.NewStore(filepath.Join(s.backend.DataDir(), "skills"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	name := r.PathValue("name")
+	rel := r.URL.Query().Get("path")
+	if err := global.DeleteFile(name, rel); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	slog.Info("webapp mutation", "action", "delete_global_skill_file", "by", sess.User.ID, "skill", name, "file", rel)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleManagerPromoteSkill(w http.ResponseWriter, r *http.Request) {
+	sess, ok := s.requireManager(w, r)
+	if !ok {
+		return
+	}
+	var input struct {
+		SourceBotID string `json:"sourceBotId"`
+		Name        string `json:"name"`
+		Overwrite   bool   `json:"overwrite"`
+	}
+	if err := decodeJSON(w, r, &input); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !s.isOwnedBot(sess.OwnerID, input.SourceBotID) {
+		writeError(w, http.StatusForbidden, "source bot not accessible")
+		return
+	}
+	src, err := skill.NewStore(filepath.Join(s.backend.DataDir(), "bots", input.SourceBotID, "skills"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	dst, err := skill.NewStore(filepath.Join(s.backend.DataDir(), "skills"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := src.CopyTo(dst, input.Name, input.Overwrite); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	slog.Info("webapp mutation", "action", "promote_skill", "source", input.SourceBotID, "skill", input.Name, "by", sess.User.ID)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleManagerCopySkill(w http.ResponseWriter, r *http.Request) {
+	sess, ok := s.requireManager(w, r)
+	if !ok {
+		return
+	}
+	var input struct {
+		SourceBotID string `json:"sourceBotId"`
+		TargetBotID string `json:"targetBotId"`
+		Name        string `json:"name"`
+		Overwrite   bool   `json:"overwrite"`
+	}
+	if err := decodeJSON(w, r, &input); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !s.isOwnedBot(sess.OwnerID, input.TargetBotID) {
+		writeError(w, http.StatusForbidden, "target bot not accessible")
+		return
+	}
+	var srcDir string
+	if input.SourceBotID == "global" || input.SourceBotID == "" {
+		srcDir = filepath.Join(s.backend.DataDir(), "skills")
+	} else {
+		if !s.isOwnedBot(sess.OwnerID, input.SourceBotID) {
+			writeError(w, http.StatusForbidden, "source bot not accessible")
+			return
+		}
+		srcDir = filepath.Join(s.backend.DataDir(), "bots", input.SourceBotID, "skills")
+	}
+	src, err := skill.NewStore(srcDir)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	dst, err := skill.NewStore(filepath.Join(s.backend.DataDir(), "bots", input.TargetBotID, "skills"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := src.CopyTo(dst, input.Name, input.Overwrite); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if targetHandle, ok := s.backend.BotHandle(input.TargetBotID); ok {
+		if lib, lErr := s.botSkillLibrary(targetHandle); lErr == nil {
+			_ = lib.SyncWorkspaceLinks(targetHandle.Workspace())
+		}
+	}
+	slog.Info("webapp mutation", "action", "copy_skill", "source", input.SourceBotID, "target", input.TargetBotID, "skill", input.Name, "by", sess.User.ID)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleManagerListGlobalMCP(w http.ResponseWriter, r *http.Request) {
+	sess, ok := s.requireManager(w, r)
+	if !ok {
+		return
+	}
+	servers, err := mcpserver.NewStore(s.backend.DataDir()).List()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	healthMap, _ := mcpserver.NewHealthStore(s.backend.DataDir()).List()
+	ownedBots := s.ownedBotIDs(sess.OwnerID)
+	type globalMCPView struct {
+		mcpserver.Server
+		Source       string                 `json:"source"`
+		Health       *mcpserver.HealthEntry `json:"health,omitempty"`
+		EnvChecks    []mcpserver.EnvCheck   `json:"envChecks,omitempty"`
+		DisabledBy   []string               `json:"disabledBy,omitempty"`
+		OverriddenBy []string               `json:"overriddenBy,omitempty"`
+	}
+	views := make([]globalMCPView, 0, len(servers))
+	for _, srv := range servers {
+		envChecks := mcpserver.CheckEnvRefs(srv)
+		v := globalMCPView{
+			Server:    mcpserver.MaskSecrets(srv),
+			Source:    "global",
+			EnvChecks: envChecks,
+		}
+		if h, ok := healthMap[srv.Name]; ok {
+			copyEntry := h
+			v.Health = &copyEntry
+		}
+		for _, botID := range ownedBots {
+			botDir := filepath.Join(s.backend.DataDir(), "bots", botID)
+			if disabled, dErr := mcpserver.NewDisabledStore(botDir).Load(); dErr == nil && disabled[srv.Name] {
+				v.DisabledBy = append(v.DisabledBy, botID)
+			}
+			if _, gErr := mcpserver.NewStore(botDir).Get(srv.Name); gErr == nil {
+				v.OverriddenBy = append(v.OverriddenBy, botID)
+			}
+		}
+		views = append(views, v)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"servers": views})
+}
+
+func (s *Server) handleManagerAddGlobalMCP(w http.ResponseWriter, r *http.Request) {
+	sess, ok := s.requireManager(w, r)
+	if !ok {
+		return
+	}
+	var srv mcpserver.Server
+	if err := decodeJSON(w, r, &srv); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := mcpserver.NewStore(s.backend.DataDir()).Add(srv); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	slog.Info("webapp mutation", "action", "add_global_mcp", "by", sess.User.ID, "server", srv.Name)
+	writeJSON(w, http.StatusCreated, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleManagerUpdateGlobalMCP(w http.ResponseWriter, r *http.Request) {
+	sess, ok := s.requireManager(w, r)
+	if !ok {
+		return
+	}
+	name := r.PathValue("name")
+	var incoming mcpserver.Server
+	if err := decodeJSON(w, r, &incoming); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if strings.TrimSpace(incoming.Name) == "" {
+		incoming.Name = name
+	}
+	st := mcpserver.NewStore(s.backend.DataDir())
+	prev, err := st.Get(name)
+	if errors.Is(err, os.ErrNotExist) {
+		writeError(w, http.StatusNotFound, "global MCP server not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	incoming = mcpserver.MergePreservedSecrets(prev, incoming)
+	if err := st.Update(name, incoming); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	slog.Info("webapp mutation", "action", "update_global_mcp", "by", sess.User.ID, "server", incoming.Name)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleManagerDeleteGlobalMCP(w http.ResponseWriter, r *http.Request) {
+	sess, ok := s.requireManager(w, r)
+	if !ok {
+		return
+	}
+	name := r.PathValue("name")
+	if err := mcpserver.NewStore(s.backend.DataDir()).Delete(name); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	slog.Info("webapp mutation", "action", "delete_global_mcp", "by", sess.User.ID, "server", name)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleManagerTestGlobalMCP(w http.ResponseWriter, r *http.Request) {
+	sess, ok := s.requireManager(w, r)
+	if !ok {
+		return
+	}
+	name := r.PathValue("name")
+	srv, err := mcpserver.NewStore(s.backend.DataDir()).Get(name)
+	if errors.Is(err, os.ErrNotExist) {
+		writeError(w, http.StatusNotFound, "global MCP server not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	resolved, err := mcpserver.Resolve([]mcpserver.Server{srv})
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	entry := mcpserver.NewHealthStore(s.backend.DataDir()).ProbeOne(r.Context(), resolved[0])
+	slog.Info("webapp mutation", "action", "test_global_mcp", "by", sess.User.ID, "server", name, "status", entry.Status)
+	writeJSON(w, http.StatusOK, entry)
+}
+
+func (s *Server) handleManagerImportGlobalMCP(w http.ResponseWriter, r *http.Request) {
+	sess, ok := s.requireManager(w, r)
+	if !ok {
+		return
+	}
+	var input struct {
+		Raw       string `json:"raw"`
+		Overwrite bool   `json:"overwrite"`
+	}
+	if err := decodeJSON(w, r, &input); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	servers, err := mcpserver.ParseImportJSON(input.Raw)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	imported, skipped, errs := importMCPIntoStore(mcpserver.NewStore(s.backend.DataDir()), servers, input.Overwrite)
+	slog.Info("webapp mutation", "action", "import_global_mcp", "by", sess.User.ID, "imported", len(imported), "skipped", len(skipped))
+	writeJSON(w, http.StatusOK, map[string]any{"imported": imported, "skipped": skipped, "errors": errs})
 }
 
 func (s *Server) handleManagerPutGlobalSkill(w http.ResponseWriter, r *http.Request) {

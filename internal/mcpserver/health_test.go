@@ -2,9 +2,14 @@ package mcpserver
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 )
@@ -74,5 +79,80 @@ for line in sys.stdin:
 				t.Fatalf("timeout 3 should isolate: act=%d iso=%d entry=%+v", len(act), len(iso), mapAll["hang"])
 			}
 		}
+	}
+}
+
+func TestProbeHTTPAndSSEAndToolsExtraction(t *testing.T) {
+	// HTTP streamable MCP server returning JSON + session id.
+	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		method, _ := req["method"].(string)
+		switch method {
+		case "initialize":
+			w.Header().Set("Mcp-Session-Id", "sess-1")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05"}}`))
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			if r.Header.Get("Mcp-Session-Id") != "sess-1" {
+				http.Error(w, "missing session id", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"search","description":"Search docs"},{"name":"fetch","description":"Fetch a page"}]}}`))
+		}
+	}))
+	defer httpSrv.Close()
+
+	hs := NewHealthStore(t.TempDir())
+	entry := hs.ProbeOne(context.Background(), Server{Name: "remote-http", Transport: TransportHTTP, URL: httpSrv.URL})
+	if entry.Status != HealthHealthy || entry.ToolCount != 2 || len(entry.Tools) != 2 || entry.Tools[0].Name != "search" {
+		t.Fatalf("HTTP probe = %+v", entry)
+	}
+
+	// SSE MCP server streaming responses over GET while receiving POSTs.
+	var mu sync.Mutex
+	var sseCh chan string
+	var sseSrv *httptest.Server
+	sseSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			ch := make(chan string, 4)
+			mu.Lock()
+			sseCh = ch
+			mu.Unlock()
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher := w.(http.Flusher)
+			fmt.Fprintf(w, "event: endpoint\ndata: %s/messages\n\n", sseSrv.URL)
+			flusher.Flush()
+			for {
+				select {
+				case msg := <-ch:
+					fmt.Fprintf(w, "event: message\ndata: %s\n\n", msg)
+					flusher.Flush()
+				case <-r.Context().Done():
+					return
+				}
+			}
+		}
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		method, _ := req["method"].(string)
+		mu.Lock()
+		ch := sseCh
+		mu.Unlock()
+		if method == "initialize" {
+			ch <- `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05"}}`
+		} else if method == "tools/list" {
+			ch <- `{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"sse_tool","description":"Runs over SSE"}]}}`
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer sseSrv.Close()
+
+	sseEntry := hs.ProbeOne(context.Background(), Server{Name: "remote-sse", Transport: TransportSSE, URL: sseSrv.URL})
+	if sseEntry.Status != HealthHealthy || sseEntry.ToolCount != 1 || len(sseEntry.Tools) != 1 || sseEntry.Tools[0].Name != "sse_tool" {
+		t.Fatalf("SSE probe = %+v", sseEntry)
 	}
 }

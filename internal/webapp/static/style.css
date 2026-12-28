@@ -953,3 +953,35 @@ html[lang^="zh"] .stat-label {
   word-break: break-word;
 }
 .mb-sm { margin-bottom: 8px; }
+.px-0 { padding-left: 0; padding-right: 0; }
+.compact-select {
+  width: auto;
+  min-width: 88px;
+  padding: 6px 10px;
+  font-size: 0.8125rem;
+}
+.mcp-tools-panel {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--fill);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.mcp-tool-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-bottom: 6px;
+  border-bottom: 0.5px solid var(--separator);
+}
+.mcp-tool-item:last-child {
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+.badge-info {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+}
+.wrap { flex-wrap: wrap; }

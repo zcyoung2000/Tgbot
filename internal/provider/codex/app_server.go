@@ -255,6 +255,14 @@ func (p *Provider) appServerTurn(ctx context.Context, in provider.TurnInput, onE
 	if len(in.MCPServers) > 0 {
 		servers := make(map[string]any, len(in.MCPServers))
 		for _, item := range in.MCPServers {
+			if item.Transport == "http" || item.Transport == "sse" {
+				entry := map[string]any{"url": item.URL}
+				if len(item.Headers) > 0 {
+					entry["http_headers"] = item.Headers
+				}
+				servers[item.Name] = entry
+				continue
+			}
 			servers[item.Name] = map[string]any{"command": item.Command, "args": item.Args, "env": item.Env}
 		}
 		mcpConfig = map[string]any{"mcp_servers": servers}

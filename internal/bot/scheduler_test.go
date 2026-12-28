@@ -148,4 +148,7 @@ func TestHandleUpdateTranscribesVoiceMessageWhenConfigured(t *testing.T) {
 	if !strings.Contains(strings.Join(capture.texts, "\n"), "Transcribed voice message: check the build") {
 		t.Fatalf("missing transcript echo: %#v", capture.texts)
 	}
+	if !strings.Contains(strings.Join(capture.replyParams, "\n"), `"message_id":88`) {
+		t.Fatalf("expected voice transcript reply anchored to message 88, got %#v", capture.replyParams)
+	}
 }

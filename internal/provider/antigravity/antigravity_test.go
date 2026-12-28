@@ -89,6 +89,16 @@ func TestACPMCPServersUseRequiredStdioShape(t *testing.T) {
 	if servers[0].Stdio.Name != "filesystem" || servers[0].Stdio.Args[0] != "--serve" || servers[0].Stdio.Env[0].Name != "MODE" {
 		t.Fatalf("ACP stdio config = %#v", servers[0].Stdio)
 	}
+	remote, err := acpMCPServers([]provider.MCPServer{
+		{Name: "h", Transport: "http", URL: "https://example.com/mcp", Headers: map[string]string{"X-Key": "val"}},
+		{Name: "s", Transport: "sse", URL: "https://example.com/sse"},
+	})
+	if err != nil || len(remote) != 2 || remote[0].Http == nil || remote[1].Sse == nil {
+		t.Fatalf("ACP remote MCP servers = %#v, err = %v", remote, err)
+	}
+	if remote[0].Http.Url != "https://example.com/mcp" || len(remote[0].Http.Headers) != 1 || remote[0].Http.Headers[0].Name != "X-Key" {
+		t.Fatalf("unexpected HTTP ACP config: %#v", remote[0].Http)
+	}
 }
 
 func TestTurnSetsRequestedModelThroughACP(t *testing.T) {

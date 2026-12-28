@@ -289,7 +289,7 @@ func (r *Runtime) extractWorkspaceFileReferences(answer string) (string, []linke
 			seen[path] = id
 			files = append(files, linkedWorkspaceFile{ID: id, Path: path})
 		}
-		output.WriteString("![" + label + "](tg://document?id=" + id + ")")
+		output.WriteString(label)
 		last = match.end
 	}
 	if last == 0 {

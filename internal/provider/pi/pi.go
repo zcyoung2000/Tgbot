@@ -794,6 +794,17 @@ func writeFallbackPiMCPDir(servers []provider.MCPServer) (string, func(), error)
 		Servers map[string]any `json:"mcpServers"`
 	}{Servers: make(map[string]any, len(servers))}
 	for _, srv := range servers {
+		if srv.Transport == "http" || srv.Transport == "sse" {
+			entry := map[string]any{
+				"type": srv.Transport,
+				"url":  srv.URL,
+			}
+			if len(srv.Headers) > 0 {
+				entry["headers"] = srv.Headers
+			}
+			config.Servers[srv.Name] = entry
+			continue
+		}
 		config.Servers[srv.Name] = map[string]any{
 			"command": srv.Command,
 			"args":    srv.Args,

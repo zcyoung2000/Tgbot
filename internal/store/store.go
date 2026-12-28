@@ -642,6 +642,79 @@ func (s *Store) EnqueueWithImages(ctx context.Context, updateID int64, chatID in
 	return job, true, nil
 }
 
+func (s *Store) GetJob(ctx context.Context, id int64) (Job, bool, error) {
+	var job Job
+	var uid sql.NullInt64
+	var rawImages string
+	var rawUsage string
+	err := s.db.QueryRowContext(ctx, "SELECT id,update_id,chat_id,message_id,text,kind,source,source_key,schedule_run_id,isolated,task_id,task_name,model_override,silent_if_empty,remember_last_run,images,status,answer,recovery_provider,recovery_model,usage,created_at FROM jobs WHERE id=?", id).
+		Scan(&job.ID, &uid, &job.ChatID, &job.MessageID, &job.Text, &job.Kind, &job.Source, &job.SourceKey, &job.ScheduleRunID, &job.Isolated, &job.TaskID, &job.TaskName, &job.ModelOverride, &job.SilentIfEmpty, &job.RememberLastRun, &rawImages, &job.Status, &job.Answer, &job.RecoveryProvider, &job.RecoveryModel, &rawUsage, &job.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Job{}, false, nil
+	}
+	if err != nil {
+		return Job{}, false, err
+	}
+	job.UpdateID = uid.Int64
+	_ = json.Unmarshal([]byte(rawImages), &job.Images)
+	if rawUsage != "" {
+		job.Usage = json.RawMessage(rawUsage)
+	}
+	return job, true, nil
+}
+
+// EnqueueRetryJob creates a new queued turn copying the original job's prompt and images
+// without duplicating the user message row in the conversation transcript.
+func (s *Store) EnqueueRetryJob(ctx context.Context, originalJobID int64) (Job, error) {
+	orig, found, err := s.GetJob(ctx, originalJobID)
+	if err != nil {
+		return Job{}, err
+	}
+	if !found {
+		return Job{}, os.ErrNotExist
+	}
+	if orig.Kind != "provider_turn" {
+		return Job{}, errors.New("only provider turn jobs can be retried")
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	sourceKey := fmt.Sprintf("retry:%d:%d", originalJobID, time.Now().UTC().UnixNano())
+	imagesJSON := "[]"
+	if len(orig.Images) > 0 {
+		encoded, marshalErr := json.Marshal(orig.Images)
+		if marshalErr != nil {
+			return Job{}, marshalErr
+		}
+		imagesJSON = string(encoded)
+	}
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO jobs(update_id,chat_id,message_id,text,kind,source,source_key,schedule_run_id,isolated,task_id,task_name,model_override,silent_if_empty,remember_last_run,images,status,created_at,updated_at) VALUES(NULL,?,?,?,'provider_turn','telegram',?,0,?,?,?,?,0,0,?,'queued',?,?)`,
+		orig.ChatID, orig.MessageID, orig.Text, sourceKey, orig.Isolated, orig.TaskID, orig.TaskName, orig.ModelOverride, imagesJSON, now, now,
+	)
+	if err != nil {
+		return Job{}, fmt.Errorf("enqueue retry job: %w", err)
+	}
+	jobID, err := res.LastInsertId()
+	if err != nil {
+		return Job{}, err
+	}
+	return Job{
+		ID:            jobID,
+		ChatID:        orig.ChatID,
+		MessageID:     orig.MessageID,
+		Text:          orig.Text,
+		Kind:          "provider_turn",
+		Source:        "telegram",
+		SourceKey:     sourceKey,
+		Isolated:      orig.Isolated,
+		TaskID:        orig.TaskID,
+		TaskName:      orig.TaskName,
+		ModelOverride: orig.ModelOverride,
+		Images:        orig.Images,
+		Status:        "queued",
+		CreatedAt:     now,
+	}, nil
+}
+
 func (s *Store) QueuedJobs(ctx context.Context) ([]Job, error) {
 	rows, err := s.db.QueryContext(ctx, "SELECT id,update_id,chat_id,message_id,text,kind,source,source_key,schedule_run_id,isolated,task_id,task_name,model_override,silent_if_empty,remember_last_run,images,status,answer,files,usage,progress_message_id,delivered,delivery_text_parts,delivery_rich_parts,delivery_rich_documents_sent,delivery_files_sent,recovery_provider,recovery_model,recovery_account_id,recovery_cursor,recovery_count,created_at FROM jobs WHERE status='queued' AND kind='provider_turn' ORDER BY id")
 	if err != nil {

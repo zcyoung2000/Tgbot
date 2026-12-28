@@ -145,3 +145,106 @@ func TestResolveAllowsLiteralDollarSecretsAndBlocksInternalTgbotEnvVars(t *testi
 		}
 	}
 }
+
+func TestStoreUpdateUpsertLibraryAndHelpers(t *testing.T) {
+	globalDir := t.TempDir()
+	localDir := t.TempDir()
+	globalStore := NewStore(globalDir)
+	localStore := NewStore(localDir)
+	disabledStore := NewDisabledStore(localDir)
+
+	if err := globalStore.Add(Server{Name: "shared", Command: "npx", Args: []string{"-y", "shared"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := globalStore.Add(Server{Name: "remote", Transport: TransportHTTP, URL: "https://example.com/mcp", Headers: map[string]string{"Authorization": "Bearer @env:MCP_REMOTE_TOK"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := localStore.Add(Server{Name: "shared", Command: "node", Args: []string{"local.js"}, Env: map[string]string{"SECRET": "raw-literal", "REF": "@env:MCP_OPT_KEY"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := localStore.Update("shared", Server{Name: "shared", Command: "node", Args: []string{"local-v2.js"}, Env: map[string]string{"SECRET": "raw-literal", "REF": "@env:MCP_OPT_KEY"}}); err != nil {
+		t.Fatal(err)
+	}
+	if created, err := localStore.Upsert(Server{Name: "shared", Command: "node", Args: []string{"local-v3.js"}, Env: map[string]string{"SECRET": "raw-literal", "REF": "@env:MCP_OPT_KEY"}}); err != nil || created {
+		t.Fatalf("expected update on upsert: created=%v err=%v", created, err)
+	}
+	if err := disabledStore.SetEnabled("remote", false); err != nil {
+		t.Fatal(err)
+	}
+	disabled, _ := disabledStore.Load()
+	lib := NewLibrary(globalStore, localStore, disabled)
+	entries, err := lib.List()
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("entries = %+v, err = %v", entries, err)
+	}
+	var sawRemote, sawShared bool
+	for _, e := range entries {
+		if e.Name == "remote" {
+			sawRemote = true
+			if e.Source != "global" || !e.Disabled {
+				t.Fatalf("unexpected remote entry: %+v", e)
+			}
+		}
+		if e.Name == "shared" {
+			sawShared = true
+			if e.Source != "bot" || !e.OverridesGlobal || e.Args[0] != "local-v3.js" {
+				t.Fatalf("unexpected shared entry: %+v", e)
+			}
+		}
+	}
+	if !sawRemote || !sawShared {
+		t.Fatalf("missing expected entries: %+v", entries)
+	}
+	enabled, err := lib.ListEnabled()
+	if err != nil || len(enabled) != 1 || enabled[0].Name != "shared" {
+		t.Fatalf("enabled = %+v, err = %v", enabled, err)
+	}
+
+	// MaskSecrets and MergePreservedSecrets.
+	masked := MaskSecrets(Server{Name: "shared", Command: "node", Env: map[string]string{"SECRET": "raw-literal", "REF": "@env:MCP_OPT_KEY"}})
+	if masked.Env["SECRET"] != MaskedValue || masked.Env["REF"] != "@env:MCP_OPT_KEY" {
+		t.Fatalf("masked env = %+v", masked.Env)
+	}
+	prev := Server{Name: "shared", Command: "node", Env: map[string]string{"SECRET": "raw-literal"}}
+	merged := MergePreservedSecrets(prev, Server{Name: "shared", Command: "node", Env: map[string]string{"SECRET": MaskedValue}})
+	if merged.Env["SECRET"] != "raw-literal" {
+		t.Fatalf("expected preserved secret, got %+v", merged.Env)
+	}
+
+	// CheckEnvRefs & Resolve inline header @env.
+	t.Setenv("MCP_REMOTE_TOK", "tok-123")
+	checks := CheckEnvRefs(Server{Name: "remote", Transport: TransportHTTP, URL: "https://example.com/mcp", Headers: map[string]string{"Authorization": "Bearer @env:MCP_REMOTE_TOK", "X-Miss": "@env:MISSING_XYZ", "X-Blk": "@env:TGBOT_API_HASH"}})
+	if len(checks) != 3 {
+		t.Fatalf("expected 3 env checks, got %+v", checks)
+	}
+	resolved, err := Resolve([]Server{{Name: "remote", Transport: TransportHTTP, URL: "https://example.com/mcp", Headers: map[string]string{"Authorization": "Bearer @env:MCP_REMOTE_TOK"}}})
+	if err != nil || resolved[0].Headers["Authorization"] != "Bearer tok-123" {
+		t.Fatalf("resolved header = %+v, err = %v", resolved, err)
+	}
+}
+
+func TestParseImportJSONFormats(t *testing.T) {
+	claudeJSON := `{"mcpServers":{"fs":{"command":"npx","args":["-y","@modelcontextprotocol/server-filesystem","/tmp"]},"ctx":{"type":"streamable-http","url":"https://mcp.example.com/mcp","headers":{"Authorization":"Bearer @env:CTX_TOK"}}}}`
+	servers, err := ParseImportJSON(claudeJSON)
+	if err != nil || len(servers) != 2 {
+		t.Fatalf("claude import = %+v, err = %v", servers, err)
+	}
+	if servers[0].Name != "ctx" || servers[0].Transport != TransportHTTP {
+		t.Fatalf("unexpected remote server: %+v", servers[0])
+	}
+	vscodeJSON := `{"servers":{"events":{"url":"https://mcp.example.com/sse"}}}`
+	servers, err = ParseImportJSON(vscodeJSON)
+	if err != nil || len(servers) != 1 || servers[0].Transport != TransportSSE {
+		t.Fatalf("vscode import = %+v, err = %v", servers, err)
+	}
+	arrayJSON := `[{"name":"one","command":"echo"}]`
+	servers, err = ParseImportJSON(arrayJSON)
+	if err != nil || len(servers) != 1 || servers[0].Name != "one" {
+		t.Fatalf("array import = %+v, err = %v", servers, err)
+	}
+	singleJSON := `{"name":"solo","url":"https://example.com/api","http_headers":{"X-Key":"v"}}`
+	servers, err = ParseImportJSON(singleJSON)
+	if err != nil || len(servers) != 1 || servers[0].Headers["X-Key"] != "v" {
+		t.Fatalf("single import = %+v, err = %v", servers, err)
+	}
+}

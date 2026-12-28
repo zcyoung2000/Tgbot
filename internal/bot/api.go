@@ -79,6 +79,8 @@ type BotSnapshot struct {
 	AntigravityAccounts []antigravity.Account `json:"antigravityAccounts"`
 	AutoMemory          bool                  `json:"autoMemory"`
 	VoiceReply          bool                  `json:"voiceReply"`
+	TurnSummary         bool                  `json:"turnSummary"`
+	ChatLang            string                `json:"chatLang"`
 	TTSAvailable        bool                  `json:"ttsAvailable"`
 	TTSProvider         string                `json:"ttsProvider,omitempty"`
 }
@@ -200,6 +202,8 @@ func (r *Runtime) Snapshot(ctx context.Context) BotSnapshot {
 		AntigravityAccounts: agyAccounts,
 		AutoMemory:          r.autoMemoryEnabled(ctx),
 		VoiceReply:          r.voiceReplyEnabled(ctx),
+		TurnSummary:         r.turnSummaryEnabled(ctx),
+		ChatLang:            r.ChatLangMode(ctx),
 		TTSAvailable:        r.synthesizer != nil,
 		TTSProvider:         ttsProvider,
 	}

@@ -1018,3 +1018,32 @@ func TestScheduledTaskBackoffIsolatedRunNowAndWebhooks(t *testing.T) {
 		t.Fatalf("DeleteWebhook = %v %v", ok, err)
 	}
 }
+
+func TestGetJobAndEnqueueRetryJob(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	imgs := []ImageAttachment{{Path: "/tmp/a.jpg", MimeType: "image/jpeg"}}
+	orig, inserted, err := s.EnqueueWithImages(ctx, 100, 42, 7, "hello world", imgs)
+	if err != nil || !inserted {
+		t.Fatalf("enqueue = %+v %v %v", orig, inserted, err)
+	}
+	got, found, err := s.GetJob(ctx, orig.ID)
+	if err != nil || !found || got.Text != "hello world" || len(got.Images) != 1 {
+		t.Fatalf("GetJob = %+v found=%v err=%v", got, found, err)
+	}
+	retry, err := s.EnqueueRetryJob(ctx, orig.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if retry.ID == orig.ID || retry.Text != orig.Text || len(retry.Images) != 1 || retry.Status != "queued" {
+		t.Fatalf("EnqueueRetryJob = %+v", retry)
+	}
+	msgs, err := s.RecentMessages(ctx, 10)
+	if err != nil || len(msgs) != 1 {
+		t.Fatalf("retry should not duplicate user message, got %+v err=%v", msgs, err)
+	}
+}

@@ -413,6 +413,18 @@ func appendMCPConfig(arguments, env []string, servers []provider.MCPServer) ([]s
 	addedEnv := make(map[string]bool)
 	for _, server := range servers {
 		prefix := "mcp_servers." + server.Name + "."
+		if server.Transport == "http" || server.Transport == "sse" {
+			arguments = append(arguments, "--config", prefix+"url="+strconv.Quote(server.URL))
+			headerKeys := make([]string, 0, len(server.Headers))
+			for key := range server.Headers {
+				headerKeys = append(headerKeys, key)
+			}
+			sort.Strings(headerKeys)
+			for _, key := range headerKeys {
+				arguments = append(arguments, "--config", prefix+"http_headers."+key+"="+strconv.Quote(server.Headers[key]))
+			}
+			continue
+		}
 		arguments = append(arguments, "--config", prefix+"command="+strconv.Quote(server.Command))
 		args := make([]string, len(server.Args))
 		for index, arg := range server.Args {

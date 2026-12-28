@@ -215,6 +215,24 @@
             </div>
             <button id="toggle-voice-reply-btn" class="btn btn-ghost btn-sm" type="button">Off</button>
           </div>
+          <div class="toggle-row mt-sm">
+            <div class="toggle-info">
+              <div class="list-item-title" data-i18n="setting.turnSummary">Turn Summary Footer</div>
+              <div class="list-item-sub" data-i18n="setting.turnSummarySub">Append provider, duration, tokens and cost to replies</div>
+            </div>
+            <button id="toggle-turn-summary-btn" class="btn btn-ghost btn-sm" type="button">Off</button>
+          </div>
+          <div class="toggle-row mt-sm">
+            <div class="toggle-info">
+              <div class="list-item-title" data-i18n="setting.chatLang">Chat Language</div>
+              <div class="list-item-sub" data-i18n="setting.chatLangSub">Language for Telegram status messages and menus</div>
+            </div>
+            <select id="chat-lang-select" class="input compact-select" aria-label="Chat Language">
+              <option value="auto" data-i18n="lang.auto">Auto</option>
+              <option value="zh">中文</option>
+              <option value="en">EN</option>
+            </select>
+          </div>
         </section>
 
         <section id="cfg-soul" class="cfg-pane card hidden">
@@ -234,6 +252,11 @@
               <input id="skill-name-input" class="input mono" type="text" placeholder="skill-name">
               <button id="new-skill-btn" class="btn btn-primary btn-sm" type="button" data-i18n="btn.new">New</button>
             </div>
+            <div class="row gap-sm mt-sm">
+              <input id="skill-search" class="input flex-1" type="search" placeholder="Search skills" data-i18n-placeholder="ph.skillSearch">
+            </div>
+            <div id="skill-filters" class="pill-group mt-sm"></div>
+            <div class="muted small mt-sm" data-i18n="hint.nextTurn">Changes take effect on the next turn.</div>
           </div>
           <div class="card card-flush mt-sm">
             <div id="skills-list" class="list grouped-list"></div>
@@ -241,19 +264,15 @@
         </section>
 
         <section id="cfg-mcp" class="cfg-pane hidden">
-          <div class="card card-flush">
-            <div id="mcp-list" class="list grouped-list"></div>
+          <div class="card">
+            <div class="row gap-sm">
+              <button id="open-mcp-add-btn" class="btn btn-primary btn-sm flex-1" type="button" data-i18n="btn.addMcp">Add MCP Server</button>
+              <button id="open-mcp-import-btn" class="btn btn-tinted btn-sm flex-1" type="button" data-i18n="btn.importJson">Import JSON</button>
+            </div>
+            <div class="muted small mt-sm" data-i18n="hint.nextTurn">Changes take effect on the next turn.</div>
           </div>
-          <div class="card mt-sm">
-            <form id="mcp-form" class="form">
-              <div class="row gap-sm">
-                <input id="mcp-name" class="input flex-1 mono" type="text" placeholder="server-name" required>
-                <input id="mcp-cmd" class="input flex-1 mono" type="text" placeholder="command" data-i18n-placeholder="ph.mcpCmd" required>
-              </div>
-              <input id="mcp-args" class="input mono" type="text" placeholder="Args separated by spaces (optional)" data-i18n-placeholder="ph.mcpArgs">
-              <textarea id="mcp-env" class="input textarea mono" rows="2" placeholder="KEY=@env:VAR (one per line, optional)" data-i18n-placeholder="ph.mcpEnv"></textarea>
-              <button class="btn btn-primary btn-sm" type="submit" data-i18n="btn.addMcp">Add MCP Server</button>
-            </form>
+          <div class="card card-flush mt-sm">
+            <div id="mcp-list" class="list grouped-list"></div>
           </div>
         </section>
       </main>
@@ -287,6 +306,18 @@
           </div>
           <div class="card card-flush">
             <div id="global-skills-list" class="list grouped-list"></div>
+          </div>
+        </section>
+        <section class="card-group">
+          <div class="card-group-head">
+            <h2 class="section-label" data-i18n="section.globalMcp">Global MCP Servers</h2>
+            <div class="row gap-xs">
+              <button id="import-global-mcp-btn" class="btn btn-tinted btn-sm" type="button" data-i18n="btn.importJson">Import JSON</button>
+              <button id="new-global-mcp-btn" class="btn btn-primary btn-sm" type="button" data-i18n="btn.new">New</button>
+            </div>
+          </div>
+          <div class="card card-flush">
+            <div id="global-mcp-list" class="list grouped-list"></div>
           </div>
         </section>
         <section class="card-group">
@@ -471,10 +502,32 @@
     </div>
     <div class="sheet-body">
       <div id="skill-warnings" class="warn-box hidden"></div>
-      <textarea id="skill-editor" class="input textarea mono" rows="13"></textarea>
+      <div id="skill-override-bar" class="row gap-sm mb-sm hidden">
+        <button id="toggle-global-diff-btn" class="btn btn-tinted btn-sm" type="button" data-i18n="btn.compareGlobal">Compare Global</button>
+      </div>
+      <pre id="skill-global-diff" class="code-preview mono small hidden mb-sm"></pre>
+      <textarea id="skill-editor" class="input textarea mono" rows="12"></textarea>
+      <div class="muted small mt-sm" data-i18n="hint.nextTurn">Changes take effect on the next turn.</div>
       <div class="row gap-sm mt-md">
         <button id="save-skill-btn" class="btn btn-primary flex-1" type="button" data-i18n="btn.savePrivateSkill">Save Private Override</button>
         <button id="delete-skill-btn" class="btn btn-danger-outline hidden" type="button" data-i18n="btn.delete">Delete</button>
+      </div>
+      <div id="skill-manager-share" class="hidden mt-md">
+        <div class="divider"></div>
+        <div class="section-inline mb-sm" data-i18n="section.skillShare">Share Skill</div>
+        <div class="row gap-sm">
+          <button id="promote-skill-btn" class="btn btn-tinted btn-sm" type="button" data-i18n="btn.promoteGlobal">Promote to Global</button>
+          <select id="copy-skill-target" class="input compact-select flex-1" aria-label="Target bot"></select>
+          <button id="copy-skill-btn" class="btn btn-ghost btn-sm" type="button" data-i18n="btn.copy">Copy</button>
+        </div>
+      </div>
+      <div id="skill-files-section" class="mt-md hidden">
+        <div class="divider"></div>
+        <div class="card-group-head px-0">
+          <span class="section-inline" data-i18n="section.companionFiles">Companion Files</span>
+          <button id="add-skill-file-btn" class="btn btn-link btn-sm hidden" type="button" data-i18n="btn.addFile">Add File</button>
+        </div>
+        <div id="skill-files-list" class="list inset-list mt-sm"></div>
       </div>
     </div>
   </section>
@@ -563,11 +616,119 @@
       <div class="field">
         <input id="global-skill-name" class="input mono" type="text" placeholder="skill-name">
       </div>
-      <textarea id="global-skill-editor" class="input textarea mono mt-sm" rows="12"></textarea>
+      <textarea id="global-skill-editor" class="input textarea mono mt-sm" rows="11"></textarea>
       <div class="row gap-sm mt-md">
         <button id="save-global-skill-btn" class="btn btn-primary flex-1" type="button" data-i18n="btn.saveGlobalSkill">Save Global Skill</button>
         <button id="delete-global-skill-btn" class="btn btn-danger-outline hidden" type="button" data-i18n="btn.delete">Delete</button>
       </div>
+      <div id="global-skill-files-section" class="mt-md hidden">
+        <div class="divider"></div>
+        <div class="card-group-head px-0">
+          <span class="section-inline" data-i18n="section.companionFiles">Companion Files</span>
+          <button id="add-global-skill-file-btn" class="btn btn-link btn-sm" type="button" data-i18n="btn.addFile">Add File</button>
+        </div>
+        <div id="global-skill-files-list" class="list inset-list mt-sm"></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="sheet-skill-file" class="sheet hidden" role="dialog" aria-modal="true" aria-labelledby="sheet-skill-file-title">
+    <div class="sheet-header">
+      <div class="sheet-handle" aria-hidden="true"></div>
+      <div class="sheet-bar">
+        <span id="sheet-skill-file-title" class="sheet-title mono" data-i18n="sheet.companionFile">Companion File</span>
+        <button id="close-skill-file-btn" class="btn btn-tinted btn-sm" type="button" data-i18n="btn.close">Close</button>
+      </div>
+    </div>
+    <div class="sheet-body">
+      <div class="field">
+        <label for="skill-file-path" data-i18n="label.filePath">Relative Path</label>
+        <input id="skill-file-path" class="input mono" type="text" placeholder="references/guide.md">
+      </div>
+      <textarea id="skill-file-editor" class="input textarea mono mt-sm" rows="12"></textarea>
+      <div class="row gap-sm mt-md">
+        <button id="save-skill-file-btn" class="btn btn-primary flex-1" type="button" data-i18n="btn.save">Save</button>
+        <button id="delete-skill-file-btn" class="btn btn-danger-outline hidden" type="button" data-i18n="btn.delete">Delete</button>
+      </div>
+    </div>
+  </section>
+
+  <section id="sheet-mcp" class="sheet hidden" role="dialog" aria-modal="true" aria-labelledby="sheet-mcp-title">
+    <div class="sheet-header">
+      <div class="sheet-handle" aria-hidden="true"></div>
+      <div class="sheet-bar">
+        <span id="sheet-mcp-title" class="sheet-title" data-i18n="sheet.addMcp">Add MCP Server</span>
+        <button id="close-mcp-btn" class="btn btn-tinted btn-sm" type="button" data-i18n="btn.close">Close</button>
+      </div>
+    </div>
+    <div class="sheet-body">
+      <div id="mcp-presets-wrap" class="mb-sm">
+        <div class="muted small mb-sm" data-i18n="label.presets">Presets</div>
+        <div id="mcp-presets" class="pill-group"></div>
+      </div>
+      <form id="mcp-form" class="form">
+        <div class="row gap-sm">
+          <div class="field flex-1">
+            <label for="mcp-name" data-i18n="label.name">Name</label>
+            <input id="mcp-name" class="input mono" type="text" placeholder="server-name" required>
+          </div>
+          <div class="field" style="width: 112px;">
+            <label for="mcp-transport" data-i18n="label.transport">Transport</label>
+            <select id="mcp-transport" class="input">
+              <option value="stdio">stdio</option>
+              <option value="http">http</option>
+              <option value="sse">sse</option>
+            </select>
+          </div>
+        </div>
+        <div id="mcp-stdio-fields" class="form">
+          <div class="field">
+            <label for="mcp-cmd" data-i18n="label.command">Command</label>
+            <input id="mcp-cmd" class="input mono" type="text" placeholder="npx">
+          </div>
+          <div class="field">
+            <label for="mcp-args" data-i18n="label.args">Arguments (quotes supported)</label>
+            <input id="mcp-args" class="input mono" type="text" placeholder="-y @modelcontextprotocol/server-filesystem &quot;/path with spaces&quot;" data-i18n-placeholder="ph.mcpArgs">
+          </div>
+          <div class="field">
+            <label for="mcp-env" data-i18n="label.env">Environment (KEY=@env:VAR, one per line)</label>
+            <textarea id="mcp-env" class="input textarea mono" rows="3" placeholder="KEY=@env:VAR" data-i18n-placeholder="ph.mcpEnv"></textarea>
+          </div>
+        </div>
+        <div id="mcp-remote-fields" class="form hidden">
+          <div class="field">
+            <label for="mcp-url" data-i18n="label.url">URL</label>
+            <input id="mcp-url" class="input mono" type="url" placeholder="https://example.com/mcp">
+          </div>
+          <div class="field">
+            <label for="mcp-headers" data-i18n="label.headers">Headers (KEY=VALUE, one per line)</label>
+            <textarea id="mcp-headers" class="input textarea mono" rows="3" placeholder="Authorization=Bearer @env:API_TOKEN" data-i18n-placeholder="ph.mcpHeaders"></textarea>
+          </div>
+        </div>
+        <div class="muted small" data-i18n="hint.mcpSecret">Literal values show as [configured] when editing and are preserved automatically. Use @env:VAR to reference service env vars safely.</div>
+        <button id="mcp-submit-btn" class="btn btn-primary btn-block mt-sm" type="submit" data-i18n="btn.save">Save</button>
+      </form>
+    </div>
+  </section>
+
+  <section id="sheet-mcp-import" class="sheet hidden" role="dialog" aria-modal="true" aria-labelledby="sheet-mcp-import-title">
+    <div class="sheet-header">
+      <div class="sheet-handle" aria-hidden="true"></div>
+      <div class="sheet-bar">
+        <span id="sheet-mcp-import-title" class="sheet-title" data-i18n="sheet.importMcp">Import MCP JSON</span>
+        <button id="close-mcp-import-btn" class="btn btn-tinted btn-sm" type="button" data-i18n="btn.close">Close</button>
+      </div>
+    </div>
+    <div class="sheet-body">
+      <form id="mcp-import-form" class="form">
+        <div class="muted small" data-i18n="hint.importMcp">Paste Claude Desktop / Cursor {"mcpServers": {...}}, VS Code {"servers": {...}}, array, or single server JSON.</div>
+        <textarea id="mcp-import-raw" class="input textarea mono" rows="10" placeholder="{&#10;  &quot;mcpServers&quot;: { ... }&#10;}" required></textarea>
+        <label class="check-row">
+          <input id="mcp-import-overwrite" type="checkbox">
+          <span data-i18n="opt.overwriteExisting">Overwrite existing servers with the same name</span>
+        </label>
+        <button class="btn btn-primary btn-block" type="submit" data-i18n="btn.import">Import</button>
+      </form>
     </div>
   </section>
 

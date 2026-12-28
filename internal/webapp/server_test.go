@@ -65,6 +65,8 @@ type fakeHandle struct {
 	reloaded     bool
 	autoMemory   bool
 	voiceReply   bool
+	turnSummary  bool
+	chatLang     string
 	webhookJobs  []store.Job
 	ranTaskIDs   []string
 	subs         map[chan bot.LiveEvent]struct{}
@@ -143,6 +145,21 @@ func (f *fakeHandle) SetAutoMemory(_ context.Context, enabled bool) error {
 func (f *fakeHandle) SetVoiceReply(_ context.Context, enabled bool) error {
 	f.mu.Lock()
 	f.voiceReply = enabled
+	f.mu.Unlock()
+	return nil
+}
+func (f *fakeHandle) SetTurnSummary(_ context.Context, enabled bool) error {
+	f.mu.Lock()
+	f.turnSummary = enabled
+	f.mu.Unlock()
+	return nil
+}
+func (f *fakeHandle) SetChatLang(_ context.Context, lang string) error {
+	if lang != "auto" && lang != "zh" && lang != "en" {
+		return errors.New("invalid lang")
+	}
+	f.mu.Lock()
+	f.chatLang = lang
 	f.mu.Unlock()
 	return nil
 }
@@ -640,5 +657,98 @@ func TestWebAppV04Endpoints(t *testing.T) {
 	}
 	if r := doJSON(t, "DELETE", ts.URL+"/api/bots/dev/webhooks/"+whOut.Webhook.ID, devToken, nil); r.StatusCode != http.StatusOK {
 		t.Fatalf("delete webhook status = %d", r.StatusCode)
+	}
+}
+
+func TestWebAppChatSkillAndMCPUXEndpoints(t *testing.T) {
+	_, ts, backend := newTestServer(t)
+	devToken := authFor(t, ts, "dev", "100:dev-token", TelegramUser{ID: 42})
+	mgrToken := authFor(t, ts, "mgr", "200:mgr-token", TelegramUser{ID: 42})
+
+	// Turn summary & chat language settings.
+	if r := doJSON(t, "PUT", ts.URL+"/api/bots/dev/settings/turn-summary", devToken, map[string]bool{"enabled": true}); r.StatusCode != http.StatusOK || !backend.bots["dev"].turnSummary {
+		t.Fatalf("turn-summary failed: status=%d val=%v", r.StatusCode, backend.bots["dev"].turnSummary)
+	}
+	if r := doJSON(t, "PUT", ts.URL+"/api/bots/dev/settings/chat-lang", devToken, map[string]string{"lang": "zh"}); r.StatusCode != http.StatusOK || backend.bots["dev"].chatLang != "zh" {
+		t.Fatalf("chat-lang failed: status=%d val=%q", r.StatusCode, backend.bots["dev"].chatLang)
+	}
+
+	// Global skill + bot override + companion files + promote/copy + disabledBy/overriddenBy.
+	gSkill := "---\nname: guide\ndescription: Global guide\n---\n\n# Global\nBase instructions.\n"
+	bSkill := "---\nname: guide\ndescription: Bot guide\n---\n\n# Bot\nOverride instructions.\n"
+	if r := doJSON(t, "PUT", ts.URL+"/api/manager/skills/global/guide", mgrToken, map[string]string{"content": gSkill}); r.StatusCode != http.StatusOK {
+		t.Fatalf("put global skill = %d", r.StatusCode)
+	}
+	if r := doJSON(t, "PUT", ts.URL+"/api/bots/dev/skills/guide", devToken, map[string]string{"content": bSkill}); r.StatusCode != http.StatusOK {
+		t.Fatalf("put bot override skill = %d", r.StatusCode)
+	}
+	if r := doJSON(t, "PUT", ts.URL+"/api/bots/dev/skills/guide/file", devToken, map[string]string{"path": "references/note.md", "content": "hello"}); r.StatusCode != http.StatusOK {
+		t.Fatalf("put companion file = %d", r.StatusCode)
+	}
+	rDetail := doJSON(t, "GET", ts.URL+"/api/bots/dev/skills/guide", devToken, nil)
+	var detailBody bytes.Buffer
+	_, _ = detailBody.ReadFrom(rDetail.Body)
+	rDetail.Body.Close()
+	for _, want := range []string{`"overridesGlobal":true`, `"globalContent"`, `references/note.md`} {
+		if !strings.Contains(detailBody.String(), want) {
+			t.Fatalf("skill detail %s missing %s", detailBody.String(), want)
+		}
+	}
+	if r := doJSON(t, "GET", ts.URL+"/api/bots/dev/skills/guide/file?path=references/note.md", devToken, nil); r.StatusCode != http.StatusOK {
+		t.Fatalf("get companion file = %d", r.StatusCode)
+	}
+	if r := doJSON(t, "PUT", ts.URL+"/api/bots/dev/skills/guide/enabled", devToken, map[string]bool{"enabled": false}); r.StatusCode != http.StatusOK {
+		t.Fatalf("disable guide = %d", r.StatusCode)
+	}
+	rGList := doJSON(t, "GET", ts.URL+"/api/manager/skills/global", mgrToken, nil)
+	var gListRaw bytes.Buffer
+	_, _ = gListRaw.ReadFrom(rGList.Body)
+	rGList.Body.Close()
+	for _, want := range []string{`"overriddenBy":["dev"]`, `"disabledBy":["dev"]`} {
+		if !strings.Contains(gListRaw.String(), want) {
+			t.Fatalf("global skill list %s missing %s", gListRaw.String(), want)
+		}
+	}
+	if r := doJSON(t, "POST", ts.URL+"/api/manager/skills/copy", mgrToken, map[string]any{"sourceBotId": "dev", "targetBotId": "mgr", "name": "guide", "overwrite": true}); r.StatusCode != http.StatusOK {
+		t.Fatalf("copy skill = %d", r.StatusCode)
+	}
+	if r := doJSON(t, "POST", ts.URL+"/api/manager/skills/promote", mgrToken, map[string]any{"sourceBotId": "dev", "name": "guide", "overwrite": true}); r.StatusCode != http.StatusOK {
+		t.Fatalf("promote skill = %d", r.StatusCode)
+	}
+
+	// Global MCP + bot override/update preserving masked secrets + toggle + import JSON.
+	if r := doJSON(t, "POST", ts.URL+"/api/manager/mcp/global", mgrToken, map[string]any{
+		"name": "shared_http", "transport": "http", "url": "https://example.com/mcp", "headers": map[string]string{"Authorization": "Bearer secret-tok"},
+	}); r.StatusCode != http.StatusCreated {
+		t.Fatalf("add global mcp = %d", r.StatusCode)
+	}
+	if r := doJSON(t, "PUT", ts.URL+"/api/bots/dev/mcp/shared_http", devToken, map[string]any{
+		"name": "shared_http", "transport": "http", "url": "https://override.example.com/mcp", "headers": map[string]string{"Authorization": "[configured]"},
+	}); r.StatusCode != http.StatusOK {
+		t.Fatalf("override global mcp = %d", r.StatusCode)
+	}
+	if r := doJSON(t, "PUT", ts.URL+"/api/bots/dev/mcp/shared_http/enabled", devToken, map[string]bool{"enabled": false}); r.StatusCode != http.StatusOK {
+		t.Fatalf("disable mcp = %d", r.StatusCode)
+	}
+	importBody := `{"mcpServers":{"imp":{"command":"npx","args":["-y","server-demo"]}}}`
+	if r := doJSON(t, "POST", ts.URL+"/api/bots/dev/mcp/import", devToken, map[string]any{"raw": importBody, "overwrite": true}); r.StatusCode != http.StatusOK {
+		t.Fatalf("import mcp = %d", r.StatusCode)
+	}
+	rMCP := doJSON(t, "GET", ts.URL+"/api/bots/dev/mcp", devToken, nil)
+	var mcpRaw bytes.Buffer
+	_, _ = mcpRaw.ReadFrom(rMCP.Body)
+	rMCP.Body.Close()
+	if strings.Contains(mcpRaw.String(), "secret-tok") || !strings.Contains(mcpRaw.String(), `"overridesGlobal":true`) || !strings.Contains(mcpRaw.String(), `"imp"`) {
+		t.Fatalf("bot mcp list unexpected: %s", mcpRaw.String())
+	}
+	rGMCP := doJSON(t, "GET", ts.URL+"/api/manager/mcp/global", mgrToken, nil)
+	var gmRaw bytes.Buffer
+	_, _ = gmRaw.ReadFrom(rGMCP.Body)
+	rGMCP.Body.Close()
+	if !strings.Contains(gmRaw.String(), `"overriddenBy":["dev"]`) || !strings.Contains(gmRaw.String(), `"disabledBy":["dev"]`) {
+		t.Fatalf("global mcp list missing bot status: %s", gmRaw.String())
+	}
+	if r := doJSON(t, "DELETE", ts.URL+"/api/manager/mcp/global/shared_http", mgrToken, nil); r.StatusCode != http.StatusOK {
+		t.Fatalf("delete global mcp = %d", r.StatusCode)
 	}
 }

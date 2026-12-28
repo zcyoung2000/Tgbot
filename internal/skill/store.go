@@ -20,12 +20,13 @@ const MaxDocumentBytes = 256 * 1024
 var namePattern = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
 
 type Document struct {
-	Name        string        `json:"name"`
-	Description string        `json:"description"`
-	Content     string        `json:"content,omitempty"`
-	Source      string        `json:"source,omitempty"`
-	Disabled    bool          `json:"disabled,omitempty"`
-	Warnings    []RiskWarning `json:"warnings,omitempty"`
+	Name            string        `json:"name"`
+	Description     string        `json:"description"`
+	Content         string        `json:"content,omitempty"`
+	Source          string        `json:"source,omitempty"`
+	OverridesGlobal bool          `json:"overridesGlobal,omitempty"`
+	Disabled        bool          `json:"disabled,omitempty"`
+	Warnings        []RiskWarning `json:"warnings,omitempty"`
 }
 
 // Library combines shared and Bot-private stores. Bot-private documents override
@@ -44,12 +45,14 @@ func NewLibraryWithDisabled(global, local *Store, disabled map[string]bool) *Lib
 
 func (l *Library) List() ([]Document, error) {
 	merged := make(map[string]Document)
+	globalNames := make(map[string]bool)
 	if l.Global != nil {
 		documents, err := l.Global.List()
 		if err != nil {
 			return nil, err
 		}
 		for _, document := range documents {
+			globalNames[document.Name] = true
 			document.Source = "global"
 			merged[document.Name] = document
 		}
@@ -61,6 +64,7 @@ func (l *Library) List() ([]Document, error) {
 		}
 		for _, document := range documents {
 			document.Source = "bot"
+			document.OverridesGlobal = globalNames[document.Name]
 			merged[document.Name] = document
 		}
 	}
@@ -94,6 +98,11 @@ func (l *Library) Get(name string) (Document, error) {
 		document, err := l.Local.Get(name)
 		if err == nil {
 			document.Source = "bot"
+			if l.Global != nil {
+				if _, gErr := l.Global.Get(name); gErr == nil {
+					document.OverridesGlobal = true
+				}
+			}
 			return document, nil
 		}
 		if !errors.Is(err, os.ErrNotExist) {

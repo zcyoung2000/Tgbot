@@ -12,6 +12,8 @@ import (
 
 	"tgbot/internal/provider"
 	"tgbot/internal/provider/antigravity"
+	"tgbot/internal/skill"
+	"tgbot/internal/store"
 
 	tg "github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
@@ -40,11 +42,19 @@ const (
 	cbSetModelIdx = "ctl:smi:"
 	cbDefaultMod  = "ctl:sm_def"
 	cbCustomMod   = "ctl:sm_custom"
-	cbStatus      = "ctl:status"
-	cbQueue       = "ctl:queue"
-	cbQueueCancel = "ctl:qcancel:"
-	cbUsage       = "ctl:usage"
-	cbStopJob     = "ctl:stop:"
+	cbStatus        = "ctl:status"
+	cbQueue         = "ctl:queue"
+	cbQueueCancel   = "ctl:qcancel:"
+	cbUsage         = "ctl:usage"
+	cbStopJob       = "ctl:stop:"
+	cbRetryJob      = "ctl:retry:"
+	cbClearConfirm  = "ctl:clear_ok"
+	cbResetConfirm  = "ctl:reset_ok"
+	cbCancelConfirm = "ctl:cancel_confirm"
+	cbSkillsPage    = "ctl:skp:"
+	cbSkillToggle   = "ctl:skt:"
+	cbSkillEnable   = "ctl:ske:"
+	skillsPerPage   = 8
 )
 
 type controlMenuState struct {
@@ -52,9 +62,11 @@ type controlMenuState struct {
 	models         []provider.Model
 	modelProvider  string
 	modelAccountID string
+	skills         []skill.Document
 }
 
 func (r *Runtime) mainKeyboard(ctx context.Context) models.InlineKeyboardMarkup {
+	lang := r.chatLang(ctx)
 	selected, model := r.selection(ctx)
 	selected = r.providerDisplayName(ctx, selected)
 	if model == "" {
@@ -63,7 +75,7 @@ func (r *Runtime) mainKeyboard(ctx context.Context) models.InlineKeyboardMarkup 
 	var rows [][]models.InlineKeyboardButton
 	if r.webAppURL != "" {
 		rows = append(rows, []models.InlineKeyboardButton{
-			{Text: "Dashboard", WebApp: &models.WebAppInfo{URL: r.webAppURL}},
+			{Text: chatText(lang, "btn.dashboard"), WebApp: &models.WebAppInfo{URL: r.webAppURL}},
 		})
 	}
 	rows = append(rows,
@@ -72,23 +84,120 @@ func (r *Runtime) mainKeyboard(ctx context.Context) models.InlineKeyboardMarkup 
 			{Text: "Model · " + shortLabel(model, 24), CallbackData: cbModelsPage + "0"},
 		},
 		[]models.InlineKeyboardButton{
-			{Text: "Status", CallbackData: cbStatus},
-			{Text: "Queue", CallbackData: cbQueue},
-			{Text: "Usage", CallbackData: cbUsage},
+			{Text: chatText(lang, "btn.status"), CallbackData: cbStatus},
+			{Text: chatText(lang, "btn.queue"), CallbackData: cbQueue},
+			{Text: chatText(lang, "btn.usage"), CallbackData: cbUsage},
 		},
 		[]models.InlineKeyboardButton{
-			{Text: "Close", CallbackData: cbClose},
+			{Text: chatText(lang, "btn.close"), CallbackData: cbClose},
 		},
 	)
 	return models.InlineKeyboardMarkup{InlineKeyboard: rows}
 }
 
-func stopProgressMarkup(jobID int64) models.InlineKeyboardMarkup {
+func stopProgressMarkup(jobID int64, label ...string) models.InlineKeyboardMarkup {
+	text := "Stop"
+	if len(label) > 0 && label[0] != "" {
+		text = label[0]
+	}
 	return models.InlineKeyboardMarkup{
 		InlineKeyboard: [][]models.InlineKeyboardButton{
-			{{Text: "Stop", CallbackData: cbStopJob + strconv.FormatInt(jobID, 10)}},
+			{{Text: text, CallbackData: cbStopJob + strconv.FormatInt(jobID, 10)}},
 		},
 	}
+}
+
+func (r *Runtime) failureRecoveryMarkup(ctx context.Context, job store.Job) models.ReplyMarkup {
+	lang := r.chatLang(ctx)
+	rows := [][]models.InlineKeyboardButton{
+		{{Text: chatText(lang, "btn.retry"), CallbackData: cbRetryJob + strconv.FormatInt(job.ID, 10)}},
+	}
+	if job.Status == "failed" {
+		rows = append(rows, []models.InlineKeyboardButton{
+			{Text: chatText(lang, "btn.switch_model"), CallbackData: cbModelsPage + "0"},
+			{Text: chatText(lang, "btn.switch_provider"), CallbackData: cbProvider},
+		})
+	}
+	return models.InlineKeyboardMarkup{InlineKeyboard: rows}
+}
+
+func (r *Runtime) skillLibrary(ctx context.Context) (*skill.Library, error) {
+	if err := r.ensureSkillStore(); err != nil {
+		return nil, err
+	}
+	disabled, _ := skill.NewDisabledStore(r.dataDir).Load()
+	return skill.NewLibraryWithDisabled(r.globalSkills, r.skillStore, disabled), nil
+}
+
+func (r *Runtime) showSkillsMenu(ctx context.Context, chatID int64) {
+	r.showSkillsMenuAt(ctx, chatID, 0, 0)
+}
+
+func (r *Runtime) showSkillsMenuAt(ctx context.Context, chatID int64, messageID int, page int) {
+	lang := r.chatLang(ctx)
+	lib, err := r.skillLibrary(ctx)
+	if err != nil {
+		r.editControlMessage(ctx, chatID, messageID, "Could not load skills: "+err.Error(), nil)
+		return
+	}
+	docs, err := lib.List()
+	if err != nil {
+		r.editControlMessage(ctx, chatID, messageID, "Could not load skills: "+err.Error(), nil)
+		return
+	}
+	if len(docs) == 0 {
+		r.editControlMessage(ctx, chatID, messageID, chatText(lang, "skills.empty"), nil)
+		return
+	}
+	maxPage := (len(docs) - 1) / skillsPerPage
+	if page < 0 {
+		page = 0
+	}
+	if page > maxPage {
+		page = maxPage
+	}
+	start := page * skillsPerPage
+	end := min(start+skillsPerPage, len(docs))
+	rows := make([][]models.InlineKeyboardButton, 0, end-start+2)
+	for i := start; i < end; i++ {
+		d := docs[i]
+		mark := "✓"
+		if d.Disabled {
+			mark = "○"
+		}
+		tag := d.Source
+		if d.OverridesGlobal {
+			tag = "override"
+		}
+		label := fmt.Sprintf("%s %s [%s]", mark, shortLabel(d.Name, 32), tag)
+		rows = append(rows, []models.InlineKeyboardButton{{
+			Text:         label,
+			CallbackData: fmt.Sprintf("%s%d:%d", cbSkillToggle, page, i-start),
+		}})
+	}
+	var nav []models.InlineKeyboardButton
+	if page > 0 {
+		nav = append(nav, models.InlineKeyboardButton{Text: chatText(lang, "btn.prev"), CallbackData: cbSkillsPage + strconv.Itoa(page-1)})
+	}
+	if page < maxPage {
+		nav = append(nav, models.InlineKeyboardButton{Text: chatText(lang, "btn.next"), CallbackData: cbSkillsPage + strconv.Itoa(page+1)})
+	}
+	if len(nav) > 0 {
+		rows = append(rows, nav)
+	}
+	rows = append(rows, []models.InlineKeyboardButton{{Text: chatText(lang, "btn.close"), CallbackData: cbClose}})
+	r.editControlMessage(ctx, chatID, messageID, chatText(lang, "skills.header", page+1, maxPage+1), models.InlineKeyboardMarkup{InlineKeyboard: rows})
+}
+
+func (r *Runtime) popQueueReceipt(jobID int64) int {
+	r.queueReceiptsMu.Lock()
+	defer r.queueReceiptsMu.Unlock()
+	if r.queueReceipts == nil {
+		return 0
+	}
+	msgID := r.queueReceipts[jobID]
+	delete(r.queueReceipts, jobID)
+	return msgID
 }
 
 func (r *Runtime) clearControlState() {
@@ -139,6 +248,8 @@ func (r *Runtime) handleCallbackQuery(ctx context.Context, cb *models.CallbackQu
 	if msg == nil || msg.Chat.Type != "private" {
 		return
 	}
+	r.observeUserLang(ctx, cb.From.LanguageCode)
+	lang := r.chatLang(ctx)
 	chatID := msg.Chat.ID
 	messageID := msg.ID
 	data := cb.Data
@@ -148,13 +259,13 @@ func (r *Runtime) handleCallbackQuery(ctx context.Context, cb *models.CallbackQu
 		r.clearControlState()
 		r.answerCallback(ctx, cb.ID, "")
 		selected, model := r.selection(ctx)
-		text := fmt.Sprintf("Ready. Provider: %s\nModel: %s\nUse the controls below to manage this Bot.", r.providerDisplayName(ctx, selected), modelLabel(model))
+		text := chatText(lang, "menu.ready", r.providerDisplayName(ctx, selected), modelLabel(model))
 		r.editControlMessage(ctx, chatID, messageID, text, r.mainKeyboard(ctx))
 
 	case data == cbClose:
 		r.clearControlState()
 		r.answerCallback(ctx, cb.ID, "Closed")
-		r.editControlMessage(ctx, chatID, messageID, "Menu closed. Use /menu to show it again.", nil)
+		r.editControlMessage(ctx, chatID, messageID, chatText(lang, "menu.closed"), nil)
 
 	case data == cbProvider:
 		r.answerCallback(ctx, cb.ID, "")
@@ -300,13 +411,127 @@ func (r *Runtime) handleCallbackQuery(ctx context.Context, cb *models.CallbackQu
 			r.answerCallback(ctx, cb.ID, "Cancel failed")
 			return
 		}
+		r.popQueueReceipt(jobID)
 		if cancelled {
-			r.answerCallback(ctx, cb.ID, fmt.Sprintf("Cancelled #%d", jobID))
+			r.answerCallback(ctx, cb.ID, chatText(lang, "queue.cancelled", jobID))
 		} else {
 			r.answerCallback(ctx, cb.ID, "Job is no longer queued")
 		}
+		if strings.HasPrefix(msg.Text, "Queued ") || strings.HasPrefix(msg.Text, "已排队") {
+			if cancelled {
+				r.editControlMessage(ctx, chatID, messageID, chatText(lang, "queue.cancelled", jobID), nil)
+			} else {
+				r.editControlMessage(ctx, chatID, messageID, "Job is no longer queued.", nil)
+			}
+			return
+		}
 		text, markup := r.queueView(ctx)
 		r.editControlMessage(ctx, chatID, messageID, text, markup)
+
+	case strings.HasPrefix(data, cbRetryJob):
+		jobID, err := strconv.ParseInt(strings.TrimPrefix(data, cbRetryJob), 10, 64)
+		if err != nil || jobID <= 0 {
+			r.answerCallback(ctx, cb.ID, "Invalid job ID")
+			return
+		}
+		retryJob, err := r.store.EnqueueRetryJob(ctx, jobID)
+		if err != nil {
+			r.answerCallback(ctx, cb.ID, chatText(lang, "retry.failed"))
+			return
+		}
+		select {
+		case r.queue <- retryJob:
+			r.publishEvent(LiveEvent{Type: "queue_update", JobID: retryJob.ID, Message: "Retry queued"})
+		default:
+			r.answerCallback(ctx, cb.ID, "Queue is full")
+			return
+		}
+		r.answerCallback(ctx, cb.ID, chatText(lang, "retry.submitted"))
+		// Remove Retry button so double-taps cannot re-enqueue; leave Switch buttons removed cleanly.
+		_ = r.telegramRequest(ctx, chatID, func(requestCtx context.Context) error {
+			_, editErr := r.telegram.EditMessageReplyMarkup(requestCtx, &tg.EditMessageReplyMarkupParams{
+				ChatID:    chatID,
+				MessageID: messageID,
+			})
+			return editErr
+		})
+		_, _ = r.sendRichMessage(ctx, chatID, plainRichMessage(chatText(lang, "retry.queued", retryJob.ID)), nil)
+
+	case data == cbClearConfirm, data == cbResetConfirm:
+		reset := data == cbResetConfirm
+		response, err := r.clearConversation(ctx, reset)
+		if err != nil {
+			r.answerCallback(ctx, cb.ID, "Failed")
+			r.editControlMessage(ctx, chatID, messageID, "Could not clear conversation state.", nil)
+			return
+		}
+		r.answerCallback(ctx, cb.ID, "Done")
+		r.editControlMessage(ctx, chatID, messageID, response, nil)
+
+	case data == cbCancelConfirm:
+		r.answerCallback(ctx, cb.ID, chatText(lang, "btn.cancel"))
+		r.editControlMessage(ctx, chatID, messageID, chatText(lang, "confirm.cancelled"), nil)
+
+	case strings.HasPrefix(data, cbSkillsPage):
+		page, err := strconv.Atoi(strings.TrimPrefix(data, cbSkillsPage))
+		if err != nil || page < 0 {
+			page = 0
+		}
+		r.answerCallback(ctx, cb.ID, "")
+		r.showSkillsMenuAt(ctx, chatID, messageID, page)
+
+	case strings.HasPrefix(data, cbSkillToggle):
+		rest := strings.TrimPrefix(data, cbSkillToggle)
+		pageStr, idxStr, ok := strings.Cut(rest, ":")
+		page, err1 := strconv.Atoi(pageStr)
+		idx, err2 := strconv.Atoi(idxStr)
+		if !ok || err1 != nil || err2 != nil || page < 0 || idx < 0 {
+			r.answerCallback(ctx, cb.ID, "Invalid selection")
+			return
+		}
+		lib, err := r.skillLibrary(ctx)
+		if err != nil {
+			r.answerCallback(ctx, cb.ID, "Skill error")
+			return
+		}
+		docs, err := lib.List()
+		if err != nil {
+			r.answerCallback(ctx, cb.ID, "Skill error")
+			return
+		}
+		absIdx := page*skillsPerPage + idx
+		if absIdx < 0 || absIdx >= len(docs) {
+			r.answerCallback(ctx, cb.ID, "List changed; refreshing")
+			r.showSkillsMenuAt(ctx, chatID, messageID, 0)
+			return
+		}
+		target := docs[absIdx]
+		nextEnabled := target.Disabled
+		if err := skill.NewDisabledStore(r.dataDir).SetEnabled(target.Name, nextEnabled); err != nil {
+			r.answerCallback(ctx, cb.ID, "Update failed")
+			return
+		}
+		if refreshed, lErr := r.skillLibrary(ctx); lErr == nil {
+			_ = refreshed.SyncWorkspaceLinks(r.config.Workspace)
+		}
+		if nextEnabled {
+			r.answerCallback(ctx, cb.ID, chatText(lang, "skills.enabled_msg", target.Name))
+		} else {
+			r.answerCallback(ctx, cb.ID, chatText(lang, "skills.disabled_msg", target.Name))
+		}
+		r.showSkillsMenuAt(ctx, chatID, messageID, page)
+
+	case strings.HasPrefix(data, cbSkillEnable):
+		skillName := strings.TrimPrefix(data, cbSkillEnable)
+		if err := skill.NewDisabledStore(r.dataDir).SetEnabled(skillName, true); err != nil {
+			r.answerCallback(ctx, cb.ID, "Enable failed")
+			return
+		}
+		if refreshed, lErr := r.skillLibrary(ctx); lErr == nil {
+			_ = refreshed.SyncWorkspaceLinks(r.config.Workspace)
+		}
+		r.answerCallback(ctx, cb.ID, chatText(lang, "skills.enabled_msg", skillName))
+		r.editControlMessage(ctx, chatID, messageID, chatText(lang, "skills.enabled_msg", skillName), nil)
 
 	case data == cbUsage:
 		r.answerCallback(ctx, cb.ID, "")

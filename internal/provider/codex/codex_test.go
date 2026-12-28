@@ -450,3 +450,18 @@ func TestAppendMCPConfigFallsBackOnConflictingOrReservedEnvKeys(t *testing.T) {
 		}
 	}
 }
+
+func TestAppendMCPConfigSupportsRemoteHTTP(t *testing.T) {
+	args, _ := appendMCPConfig([]string{"exec"}, []string{"PATH=/usr/bin"}, []provider.MCPServer{
+		{Name: "docs", Transport: "http", URL: "https://example.com/mcp", Headers: map[string]string{"Authorization": "Bearer x"}},
+	})
+	joined := strings.Join(args, " ")
+	for _, want := range []string{
+		`mcp_servers.docs.url="https://example.com/mcp"`,
+		`mcp_servers.docs.http_headers.Authorization="Bearer x"`,
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("args %q missing %q", joined, want)
+		}
+	}
+}

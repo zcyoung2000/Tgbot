@@ -296,6 +296,26 @@ func TestWriteMCPConfigUsesClaudeSchemaAndPrivateFile(t *testing.T) {
 	}
 }
 
+func TestWriteMCPConfigSupportsHTTPAndSSE(t *testing.T) {
+	path, cleanup, err := writeMCPConfig([]provider.MCPServer{
+		{Name: "remote_http", Transport: "http", URL: "https://example.com/mcp", Headers: map[string]string{"Authorization": "Bearer tok"}},
+		{Name: "remote_sse", Transport: "sse", URL: "https://example.com/sse"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"remote_http"`, `"http"`, `"https://example.com/mcp"`, `"Authorization"`, `"remote_sse"`, `"sse"`, `"https://example.com/sse"`} {
+		if !strings.Contains(string(data), want) {
+			t.Errorf("MCP config %s missing %s", data, want)
+		}
+	}
+}
+
 func TestLiveAuthenticatedTurn(t *testing.T) {
 	if os.Getenv("TGBOT_LIVE_CLAUDE_TEST") != "1" {
 		t.Skip("set TGBOT_LIVE_CLAUDE_TEST=1 for a two-turn Claude Code test")

@@ -508,3 +508,87 @@ func TestDisabledStoreFiltersWorkspaceLinksAndScanRiskDetectsWarnings(t *testing
 		t.Fatalf("unexpected warnings for clean skill: %+v", ScanRisk(validSkill))
 	}
 }
+
+func TestSkillOverridesGlobalCompanionFilesAndCopyTo(t *testing.T) {
+	global, err := NewStore(filepath.Join(t.TempDir(), "global"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	local, err := NewStore(filepath.Join(t.TempDir(), "local"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := NewStore(filepath.Join(t.TempDir(), "other"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := global.Create("summarize", validSkill); err != nil {
+		t.Fatal(err)
+	}
+	override := strings.Replace(validSkill, "Produce a concise summary", "Override summary", 1)
+	if err := local.Create("summarize", override); err != nil {
+		t.Fatal(err)
+	}
+	lib := NewLibrary(global, local)
+	docs, err := lib.List()
+	if err != nil || len(docs) != 1 || !docs[0].OverridesGlobal {
+		t.Fatalf("expected OverridesGlobal in List: %+v, err=%v", docs, err)
+	}
+	doc, err := lib.Get("summarize")
+	if err != nil || !doc.OverridesGlobal {
+		t.Fatalf("expected OverridesGlobal in Get: %+v, err=%v", doc, err)
+	}
+
+	// Companion files CRUD + security checks.
+	if err := local.WriteFile("summarize", "references/guide.md", []byte("# Guide\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := local.WriteFile("summarize", "scripts/run.sh", []byte("#!/bin/sh\necho ok\n")); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"../escape.md", "/abs.md", "SKILL.md", ".hidden/secret", "a/b/c/d/e/too-deep.md"} {
+		if err := local.WriteFile("summarize", bad, []byte("x")); err == nil {
+			t.Errorf("accepted invalid companion path %q", bad)
+		}
+	}
+	files, err := local.ListFiles("summarize")
+	if err != nil || len(files) != 2 {
+		t.Fatalf("ListFiles = %+v, err = %v", files, err)
+	}
+	data, binary, err := lib.ReadFile("summarize", "references/guide.md")
+	if err != nil || binary || string(data) != "# Guide\n" {
+		t.Fatalf("ReadFile = %q binary=%v err=%v", data, binary, err)
+	}
+
+	// CopyTo copies SKILL.md and companion files.
+	if err := local.CopyTo(other, "summarize", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := local.CopyTo(other, "summarize", false); err == nil {
+		t.Fatal("expected conflict when overwrite=false")
+	}
+	otherFiles, err := other.ListFiles("summarize")
+	if err != nil || len(otherFiles) != 2 {
+		t.Fatalf("copied files = %+v, err = %v", otherFiles, err)
+	}
+
+	// Symlink rejection.
+	extFile := filepath.Join(t.TempDir(), "ext.txt")
+	if err := os.WriteFile(extFile, []byte("outside"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(extFile, filepath.Join(local.root, "summarize", "linked.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := local.ReadFile("summarize", "linked.txt"); err == nil {
+		t.Fatal("expected symlink rejection on ReadFile")
+	}
+
+	// Delete companion file cleans empty dir.
+	if err := local.DeleteFile("summarize", "references/guide.md"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(local.root, "summarize", "references")); !os.IsNotExist(err) {
+		t.Fatalf("expected empty parent dir removed: %v", err)
+	}
+}

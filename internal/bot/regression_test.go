@@ -55,7 +55,7 @@ func TestExtractWorkspaceFileReferencesSkipsCodeSpansAndHandlesImageSyntax(t *te
 	if !strings.Contains(answer, "`[skip](chart.png)`") || !strings.Contains(answer, "[also-skip](chart.png)") {
 		t.Fatalf("code span or fence was rewritten: %q", answer)
 	}
-	if strings.Contains(answer, "!![") || !strings.Contains(answer, "![Chart](tg://document?id=document_1)") {
+	if strings.Contains(answer, "!![") || strings.Contains(answer, "tg://document") || !strings.Contains(answer, "Real image: Chart.") {
 		t.Fatalf("image markdown link rewrite = %q", answer)
 	}
 }

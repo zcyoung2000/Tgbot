@@ -39,6 +39,8 @@ type BotHandle interface {
 	EnqueueWebhookJob(ctx context.Context, hook store.Webhook, sourceKey, prompt string) (store.Job, error)
 	SetAutoMemory(ctx context.Context, enabled bool) error
 	SetVoiceReply(ctx context.Context, enabled bool) error
+	SetTurnSummary(ctx context.Context, enabled bool) error
+	SetChatLang(ctx context.Context, lang string) error
 	SubscribeEvents() (<-chan bot.LiveEvent, func())
 	Store() *store.Store
 	DataDir() string

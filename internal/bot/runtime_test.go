@@ -583,12 +583,15 @@ func TestTurnProgressShowsOnlyNecessaryActivity(t *testing.T) {
 	progress.observe(provider.Event{Kind: "tool_done", Tool: "shell", Failed: true})
 	progress.observe(provider.Event{Kind: "thinking", Text: "checking the next step"})
 	message := progress.message(3 * time.Second)
-	for _, expected := range []string{"Working 3s · 1 step", "Running command failed"} {
+	for _, expected := range []string{"Working 3s · 1 step", "Running command: printf report failed"} {
 		if !strings.Contains(message, expected) {
 			t.Fatalf("progress message %q does not contain %q", message, expected)
 		}
 	}
-	for _, hidden := range []string{"Thinking", "Input", "Result", "printf report", "created report.md"} {
+	if strings.Contains(message, "\n\n") {
+		t.Fatalf("progress message should be compact without blank lines: %q", message)
+	}
+	for _, hidden := range []string{"Thinking", "Input", "Result", "created report.md"} {
 		if strings.Contains(message, hidden) {
 			t.Fatalf("progress message %q exposes unnecessary %q", message, hidden)
 		}
@@ -768,10 +771,10 @@ func TestExtractWorkspaceFileReferencesCreatesRichDocumentAttachments(t *testing
 	}
 	runtime := &Runtime{config: config.BotConfig{Workspace: workspace}}
 	answer, documents := runtime.extractWorkspaceFileReferences("See [the summary](reports/summary.md), [same file](reports/summary.md), and [notes](notes.txt). Keep [the website](https://example.com) as a link. [Old link](tg://document?id=probe_doc)")
-	if strings.Contains(answer, "reports/summary.md") || strings.Contains(answer, "notes.txt") {
-		t.Fatalf("reply retained local file destinations: %q", answer)
+	if strings.Contains(answer, "reports/summary.md") || strings.Contains(answer, "notes.txt") || strings.Contains(answer, "tg://document") {
+		t.Fatalf("reply retained local file destinations or tg://document: %q", answer)
 	}
-	if !strings.Contains(answer, "![the summary](tg://document?id=document_1)") || !strings.Contains(answer, "![same file](tg://document?id=document_1)") || !strings.Contains(answer, "https://example.com") || !strings.Contains(answer, "Old link") {
+	if !strings.Contains(answer, "the summary") || !strings.Contains(answer, "same file") || !strings.Contains(answer, "notes") || !strings.Contains(answer, "https://example.com") || !strings.Contains(answer, "Old link") {
 		t.Fatalf("reply lost link labels or external link: %q", answer)
 	}
 	if len(documents) != 2 {
@@ -998,7 +1001,7 @@ func TestDeliverTelegramTable(t *testing.T) {
 		{name: "alignment without outer pipes", answer: "方式 | 能力\n:--- | ---:\nMuse | MCP"},
 		{name: "fenced example", answer: "```markdown\n" + table + "\n```"},
 		{name: "ordinary pipe", answer: "执行 `echo x | cat`"},
-		{name: "rich message rejected", answer: table, richError: 400, wantRetry: true},
+		{name: "rich message rejected", answer: table, richError: 400, wantRetry: false},
 		{name: "temporary failure", answer: table, richError: 500, wantRetry: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -1016,14 +1019,24 @@ func TestDeliverTelegramTable(t *testing.T) {
 					if err := json.Unmarshal([]byte(req.FormValue("rich_message")), &payload); err != nil {
 						t.Error(err)
 					}
-					if payload.Markdown != test.answer || len(payload.Media) != 0 {
-						t.Error("expected the entire original Markdown and no media")
+					if len(payload.Media) != 0 {
+						t.Error("expected no media in rich message")
+					}
+					if test.richError != 400 && payload.Markdown != test.answer {
+						t.Error("expected the entire original Markdown")
 					}
 					if test.richError != 0 {
 						w.WriteHeader(test.richError)
 						fmt.Fprintf(w, `{"ok":false,"error_code":%d,"description":"rich message rejected"}`, test.richError)
 						return
 					}
+				}
+				if method == "sendMessage" {
+					if req.FormValue("text") != test.answer || req.FormValue("parse_mode") != "" {
+						t.Errorf("unexpected fallback sendMessage text=%q parse_mode=%q", req.FormValue("text"), req.FormValue("parse_mode"))
+					}
+					_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":1,"date":1,"chat":{"id":42,"type":"private"}}}`))
+					return
 				}
 				writeRichResponse(w, 1, 42)
 			}))
@@ -1047,8 +1060,12 @@ func TestDeliverTelegramTable(t *testing.T) {
 			}
 			runtime := &Runtime{telegram: telegram, store: db, config: config.BotConfig{Provider: "codex"}}
 			err = runtime.deliverJob(ctx, job)
-			if (err != nil) != test.wantRetry || strings.Join(calls, " ") != "sendRichMessage" {
-				t.Fatalf("delivery calls = %v, error = %v", calls, err)
+			wantCalls := "sendRichMessage"
+			if test.richError == 400 {
+				wantCalls = "sendRichMessage sendRichMessage sendMessage"
+			}
+			if (err != nil) != test.wantRetry || strings.Join(calls, " ") != wantCalls {
+				t.Fatalf("delivery calls = %v (want %q), error = %v", calls, wantCalls, err)
 			}
 			pending, err := db.UndeliveredJobs(ctx)
 			if err != nil || (len(pending) > 0) != test.wantRetry {
@@ -1092,23 +1109,35 @@ func TestRichDeliveryResumesLegacyTextAndRetriesDocuments(t *testing.T) {
 	var calls int
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		calls++
-		if filepath.Base(req.URL.Path) != "sendRichMessage" {
-			t.Errorf("unexpected method %q", req.URL.Path)
-		}
+		method := filepath.Base(req.URL.Path)
 		switch calls {
 		case 1:
+			if method != "sendRichMessage" {
+				t.Errorf("call 1 method = %q, want sendRichMessage", method)
+			}
 			if got := readRichText(t, req); got != table+"报告" {
 				t.Errorf("expected a complete table followed by the document label, got %q", got)
 			}
 		case 2, 3:
-			if !strings.Contains(req.FormValue("rich_message"), "attach://report.md") {
-				t.Error("expected the referenced document")
+			if method != "sendDocument" {
+				t.Errorf("call %d method = %q, want sendDocument", calls, method)
+			}
+			if err := req.ParseMultipartForm(1 << 20); err != nil {
+				t.Error(err)
+			}
+			if _, _, err := req.FormFile("document"); err != nil {
+				t.Errorf("expected uploaded document file: %v", err)
 			}
 		default:
 			t.Errorf("unexpected request %d", calls)
 		}
 		if calls == 2 {
 			http.Error(w, "temporary failure", http.StatusInternalServerError)
+			return
+		}
+		if method == "sendDocument" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":2,"date":1,"chat":{"id":42,"type":"private"}}}`))
 			return
 		}
 		writeRichResponse(w, calls, 42)
@@ -1254,7 +1283,7 @@ func TestDeliveryRetryResendsRejectedReplyWithDocument(t *testing.T) {
 	if err := os.WriteFile(filePath, []byte("private reference"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	var richMessages int
+	var richMessages, docMessages int
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		switch filepath.Base(request.URL.Path) {
 		case "sendRichMessage":
@@ -1264,7 +1293,7 @@ func TestDeliveryRetryResendsRejectedReplyWithDocument(t *testing.T) {
 				return
 			}
 			if richMessages == 1 {
-				http.Error(w, "temporary attachment failure", http.StatusInternalServerError)
+				http.Error(w, "temporary failure", http.StatusInternalServerError)
 				return
 			}
 			var payload struct {
@@ -1277,12 +1306,20 @@ func TestDeliveryRetryResendsRejectedReplyWithDocument(t *testing.T) {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
-			if !strings.Contains(payload.Markdown, "![reference](tg://document?id=document_1)") || len(payload.Media) != 1 || payload.Media[0].ID != "document_1" {
-				http.Error(w, "rich reply did not bind the linked file", http.StatusBadRequest)
+			if payload.Markdown != "Reply reference" || strings.Contains(payload.Markdown, "tg://document") || len(payload.Media) != 0 {
+				http.Error(w, "rich reply must send plain label without tg://document or media", http.StatusBadRequest)
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte("{\"ok\":true,\"result\":{\"message_id\":2,\"date\":1,\"chat\":{\"id\":42,\"type\":\"private\"},\"rich_message\":{\"blocks\":[]}}}"))
+		case "sendDocument":
+			docMessages++
+			if err := request.ParseMultipartForm(1 << 20); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte("{\"ok\":true,\"result\":{\"message_id\":3,\"date\":1,\"chat\":{\"id\":42,\"type\":\"private\"}}}"))
 		default:
 			http.Error(w, "unexpected method", http.StatusNotFound)
 		}
@@ -1319,8 +1356,8 @@ func TestDeliveryRetryResendsRejectedReplyWithDocument(t *testing.T) {
 	if err := runtime.deliverJob(context.Background(), undelivered[0]); err != nil {
 		t.Fatalf("retry delivery: %v", err)
 	}
-	if richMessages != 2 {
-		t.Fatalf("sendRichMessage requests = %d, want 2", richMessages)
+	if richMessages != 2 || docMessages != 1 {
+		t.Fatalf("sendRichMessage=%d sendDocument=%d, want 2 and 1", richMessages, docMessages)
 	}
 	undelivered, err = persistence.UndeliveredJobs(context.Background())
 	if err != nil || len(undelivered) != 0 {
@@ -1894,6 +1931,9 @@ func TestOwnerPrivateMessageRunsThroughQueueAndTelegramDelivery(t *testing.T) {
 			mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
+		case "sendChatAction":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
 		default:
 			t.Errorf("unexpected Telegram method path=%q method=%q", request.URL.Path, request.Method)
 			http.Error(w, "unexpected Telegram method", http.StatusNotFound)
@@ -2009,6 +2049,8 @@ func TestProcessQueuePersistsProviderFailureAndOwnerCancellation(t *testing.T) {
 					writeRichResponse(w, 1, 77)
 				case "deleteMessage":
 					_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
+				case "sendChatAction":
+					_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
 				default:
 					http.Error(w, "unexpected Telegram method", http.StatusNotFound)
 				}
@@ -2122,8 +2164,9 @@ func writeRichResponse(w http.ResponseWriter, messageID int, chatID int64) {
 }
 
 type commandCapture struct {
-	mu    sync.Mutex
-	texts []string
+	mu          sync.Mutex
+	texts       []string
+	replyParams []string
 }
 
 func newCommandRuntime(t *testing.T) (*Runtime, *commandCapture) {
@@ -2152,6 +2195,7 @@ func newCommandRuntime(t *testing.T) (*Runtime, *commandCapture) {
 			_ = request.ParseMultipartForm(1 << 20)
 			capture.mu.Lock()
 			capture.texts = append(capture.texts, readRichText(t, request))
+			capture.replyParams = append(capture.replyParams, request.FormValue("reply_parameters"))
 			capture.mu.Unlock()
 			writeRichResponse(w, 1, 42)
 			return
@@ -2217,10 +2261,16 @@ func TestHandleUpdateOwnerCommandsMemoryAndAccessControl(t *testing.T) {
 	}
 	sendOwnerUpdate(runtime, "/memory add", 11)
 	sendOwnerUpdate(runtime, "/clear", 12)
+	runtime.handleCallbackQuery(ctx, &models.CallbackQuery{
+		ID:      "cb-clear",
+		From:    models.User{ID: 42},
+		Data:    cbClearConfirm,
+		Message: models.MaybeInaccessibleMessage{Message: &models.Message{ID: 99, Chat: models.Chat{ID: 42, Type: "private"}}},
+	})
 	capture.mu.Lock()
 	texts := append([]string(nil), capture.texts...)
 	capture.mu.Unlock()
-	for _, want := range []string{"Ready.", "Bot: Command Test", "No task is currently running.", "Unsupported provider.", "Model updated", "Using the provider's default model.", "Long-term memory file:", "Memory updated.", "Usage: /memory add", "Conversation transcript"} {
+	for _, want := range []string{"Ready.", "Bot: Command Test", "No task is currently running.", "Unsupported provider.", "Model updated", "Using the provider's default model.", "Long-term memory file:", "Memory updated.", "Usage: /memory add", "Clear conversation transcript", "Conversation transcript"} {
 		found := false
 		for _, text := range texts {
 			if strings.Contains(text, want) {

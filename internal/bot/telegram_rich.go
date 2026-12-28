@@ -2,22 +2,49 @@ package bot
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 	"unicode/utf16"
 	"unicode/utf8"
 
+	"tgbot/internal/provider"
 	"tgbot/internal/store"
 
 	tg "github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
 )
 
+const turnSummaryStateKey = "turn_summary_enabled"
+
+func (r *Runtime) turnSummaryEnabled(ctx context.Context) bool {
+	if r.store == nil {
+		return false
+	}
+	var enabled bool
+	found, err := r.store.GetState(ctx, turnSummaryStateKey, &enabled)
+	return err == nil && found && enabled
+}
+
+func (r *Runtime) SetTurnSummary(ctx context.Context, enabled bool) error {
+	if r.store == nil {
+		return fmt.Errorf("store unavailable")
+	}
+	return r.store.SetState(ctx, turnSummaryStateKey, enabled)
+}
+
 func (r *Runtime) sendRichMessage(ctx context.Context, chatID int64, message models.InputRichMessage, markup models.ReplyMarkup, documents ...linkedWorkspaceFile) (*models.Message, error) {
-	return r.sendRichMessageWithPriority(ctx, chatID, false, message, markup, documents...)
+	return r.sendRichMessageWithOptions(ctx, chatID, false, 0, false, message, markup, documents...)
+}
+
+func (r *Runtime) sendRichMessageWithReply(ctx context.Context, chatID int64, replyToMsgID int, disableNotify bool, message models.InputRichMessage, markup models.ReplyMarkup) (*models.Message, error) {
+	return r.sendRichMessageWithOptions(ctx, chatID, false, replyToMsgID, disableNotify, message, markup)
 }
 
 func (r *Runtime) sendProgressMessage(ctx context.Context, chatID int64, message models.InputRichMessage, markup ...models.ReplyMarkup) (*models.Message, error) {
@@ -25,10 +52,10 @@ func (r *Runtime) sendProgressMessage(ctx context.Context, chatID int64, message
 	if len(markup) > 0 {
 		replyMarkup = markup[0]
 	}
-	return r.sendRichMessageWithPriority(ctx, chatID, true, message, replyMarkup)
+	return r.sendRichMessageWithOptions(ctx, chatID, true, 0, false, message, replyMarkup)
 }
 
-func (r *Runtime) sendRichMessageWithPriority(ctx context.Context, chatID int64, progress bool, message models.InputRichMessage, markup models.ReplyMarkup, documents ...linkedWorkspaceFile) (*models.Message, error) {
+func (r *Runtime) sendRichMessageWithOptions(ctx context.Context, chatID int64, progress bool, replyToMsgID int, disableNotify bool, message models.InputRichMessage, markup models.ReplyMarkup, documents ...linkedWorkspaceFile) (*models.Message, error) {
 	usedNames := make(map[string]struct{}, len(documents))
 	for _, document := range documents {
 		file, err := os.Open(document.Path)
@@ -65,12 +92,21 @@ func (r *Runtime) sendRichMessageWithPriority(ctx context.Context, chatID int64,
 	if progress {
 		request = r.telegramProgressRequest
 	}
+	var replyParams *models.ReplyParameters
+	if replyToMsgID > 0 {
+		replyParams = &models.ReplyParameters{
+			MessageID:                replyToMsgID,
+			AllowSendingWithoutReply: true,
+		}
+	}
 	err := request(ctx, chatID, func(requestCtx context.Context) error {
 		var sendErr error
 		sent, sendErr = r.telegram.SendRichMessage(requestCtx, &tg.SendRichMessageParams{
-			ChatID:      chatID,
-			RichMessage: message,
-			ReplyMarkup: markup,
+			ChatID:              chatID,
+			RichMessage:         message,
+			ReplyMarkup:         markup,
+			ReplyParameters:     replyParams,
+			DisableNotification: disableNotify,
 		})
 		return sendErr
 	})
@@ -87,9 +123,223 @@ func plainRichMessage(text string) models.InputRichMessage {
 	}}}
 }
 
+func escapeProgressMD(s string) string {
+	replacer := strings.NewReplacer(
+		`\`, `\\`,
+		`*`, `\*`,
+		`_`, `\_`,
+		"`", "\\`",
+		`[`, `\[`,
+		`]`, `\]`,
+		`<`, `\<`,
+		`>`, `\>`,
+	)
+	return replacer.Replace(s)
+}
+
+func inlineCodeSpan(s string) string {
+	clean := strings.ReplaceAll(s, "\n", " ")
+	fence := "`"
+	for strings.Contains(clean, fence) {
+		fence += "`"
+	}
+	if strings.HasPrefix(clean, "`") || strings.HasSuffix(clean, "`") {
+		return fence + " " + clean + " " + fence
+	}
+	return fence + clean + fence
+}
+
+// progressRichMessage uses Markdown so Telegram Desktop lays out progress bubbles
+// compactly and tucks the timestamp beside the last line without a blank bottom row.
+func progressRichMessage(sanitized string) models.InputRichMessage {
+	trimmed := strings.TrimRight(sanitized, "\n\r\t ")
+	if trimmed == "" {
+		return models.InputRichMessage{Markdown: "Working 0s · 0 steps"}
+	}
+	if !strings.Contains(trimmed, "\n") {
+		return models.InputRichMessage{Markdown: trimmed}
+	}
+	lines := strings.Split(trimmed, "\n")
+	var out []string
+	out = append(out, escapeProgressMD(lines[0]))
+	inDraft := false
+	for _, rawLine := range lines[1:] {
+		line := strings.TrimRight(rawLine, "\r\t ")
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		if !inDraft && (strings.HasPrefix(line, "• ") || strings.HasPrefix(line, "✓ ") || strings.HasPrefix(line, "✗ ")) {
+			prefix := line[:len("• ")]
+			if strings.HasPrefix(line, "✓ ") {
+				prefix = "✓ "
+			} else if strings.HasPrefix(line, "✗ ") {
+				prefix = "✗ "
+			}
+			body := strings.TrimPrefix(line, prefix)
+			if verb, detail, hasDetail := strings.Cut(body, ": "); hasDetail && detail != "" {
+				suffix := ""
+				if strings.HasPrefix(prefix, "✗ ") {
+					if strings.HasSuffix(detail, " failed") {
+						detail = strings.TrimSuffix(detail, " failed")
+						suffix = " failed"
+					} else if strings.HasSuffix(detail, " 失败") {
+						detail = strings.TrimSuffix(detail, " 失败")
+						suffix = " 失败"
+					}
+				}
+				out = append(out, "- "+prefix+escapeProgressMD(verb)+": "+inlineCodeSpan(detail)+escapeProgressMD(suffix))
+			} else {
+				out = append(out, "- "+prefix+escapeProgressMD(body))
+			}
+		} else {
+			inDraft = true
+			out = append(out, escapeProgressMD(line))
+		}
+	}
+	var b strings.Builder
+	for i, line := range out {
+		b.WriteString(line)
+		if i < len(out)-1 {
+			if strings.HasPrefix(line, "- ") && strings.HasPrefix(out[i+1], "- ") {
+				b.WriteByte('\n')
+			} else if strings.HasPrefix(line, "- ") || strings.HasPrefix(out[i+1], "- ") {
+				b.WriteByte('\n')
+			} else {
+				b.WriteString("  \n")
+			}
+		}
+	}
+	return models.InputRichMessage{Markdown: b.String()}
+}
+
+func (r *Runtime) sendTypingAction(ctx context.Context, chatID int64) {
+	if r.telegram == nil || chatID == 0 {
+		return
+	}
+	if r.rateState(chatID).finalWaiting.Load() > 0 {
+		return
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	_, _ = r.telegram.SendChatAction(reqCtx, &tg.SendChatActionParams{
+		ChatID: chatID,
+		Action: models.ChatActionTyping,
+	})
+}
+
 const telegramRichMessageLimit = 32768
 
 var richDocumentLink = regexp.MustCompile(`!\[([^\]]+)\]\(tg://document\?id=document_\d+\)`)
+
+func formatTokenCount(n int64) string {
+	if n >= 1000000 {
+		return fmt.Sprintf("%.1fm tok", float64(n)/1000000.0)
+	}
+	if n >= 1000 {
+		return fmt.Sprintf("%.1fk tok", float64(n)/1000.0)
+	}
+	return fmt.Sprintf("%d tok", n)
+}
+
+func (r *Runtime) formatTurnSummaryFooter(job store.Job) string {
+	var parts []string
+	if job.RecoveryProvider != "" {
+		parts = append(parts, displayProviderName(job.RecoveryProvider))
+	}
+	if job.RecoveryModel != "" {
+		parts = append(parts, shortLabel(job.RecoveryModel, 28))
+	}
+	r.jobDurMu.Lock()
+	durMs, ok := r.jobDurationMs[job.ID]
+	r.jobDurMu.Unlock()
+	if ok && durMs >= 0 {
+		sec := int64((durMs + 500) / 1000)
+		parts = append(parts, fmt.Sprintf("%ds", sec))
+	}
+	if len(job.Usage) > 0 && string(job.Usage) != "null" {
+		var u provider.Usage
+		if json.Unmarshal(job.Usage, &u) == nil {
+			totalTok := u.InputTokens + u.OutputTokens + u.ReasoningTokens
+			if totalTok > 0 {
+				parts = append(parts, formatTokenCount(totalTok))
+			}
+			if u.Cost > 0 {
+				parts = append(parts, fmt.Sprintf("$%.4f", u.Cost))
+			}
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return strings.Join(parts, " · ")
+}
+
+func (r *Runtime) sendPlainMessageFallback(ctx context.Context, chatID int64, text string, markup models.ReplyMarkup) error {
+	chunks := splitPlainTelegramChunks(text, 4000)
+	for i, chunk := range chunks {
+		var chunkMarkup models.ReplyMarkup
+		if i == len(chunks)-1 {
+			chunkMarkup = markup
+		}
+		err := r.telegramRequest(ctx, chatID, func(requestCtx context.Context) error {
+			_, sendErr := r.telegram.SendMessage(requestCtx, &tg.SendMessageParams{
+				ChatID:      chatID,
+				Text:        chunk,
+				ReplyMarkup: chunkMarkup,
+			})
+			return sendErr
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func splitPlainTelegramChunks(text string, maxUTF16 int) []string {
+	if maxUTF16 <= 0 {
+		maxUTF16 = 4000
+	}
+	var chunks []string
+	for text != "" {
+		units := 0
+		end := len(text)
+		for offset, ch := range text {
+			w := utf16.RuneLen(ch)
+			if units+w > maxUTF16 {
+				end = offset
+				break
+			}
+			units += w
+		}
+		if end == 0 {
+			_, size := utf8.DecodeRuneInString(text)
+			end = size
+		}
+		chunks = append(chunks, text[:end])
+		text = text[end:]
+	}
+	return chunks
+}
+
+func (r *Runtime) sendLinkedDocument(ctx context.Context, chatID int64, path string) error {
+	file, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			slog.Warn("skip vanished linked document", "bot", r.config.ID, "file", filepath.Base(path))
+			return nil
+		}
+		return fmt.Errorf("open linked file %q: %w", path, err)
+	}
+	defer file.Close()
+	return r.telegramRequest(ctx, chatID, func(requestCtx context.Context) error {
+		_, sendErr := r.telegram.SendDocument(requestCtx, &tg.SendDocumentParams{
+			ChatID:   chatID,
+			Document: &models.InputFileUpload{Filename: filepath.Base(path), Data: file},
+		})
+		return sendErr
+	})
+}
 
 func (r *Runtime) deliverRichReply(ctx context.Context, job store.Job, answer string, hasGeneratedFiles bool) error {
 	var documents []linkedWorkspaceFile
@@ -97,39 +347,55 @@ func (r *Runtime) deliverRichReply(ctx context.Context, job store.Job, answer st
 	if !plain {
 		answer, documents = r.extractWorkspaceFileReferences(answer)
 	}
+	if job.Status == "completed" && job.Source == "telegram" && !job.Isolated && r.turnSummaryEnabled(ctx) {
+		if footer := r.formatTurnSummaryFooter(job); footer != "" {
+			answer += "\n\n`" + footer + "`"
+		}
+	}
 	// The old sender counted chunks after expanding file references. Skip those
 	// once, then use rich-message progress for every delivery of the suffix.
 	answer, err := remainingLegacyText(answer, job.DeliveryTextParts)
 	if err != nil {
 		return err
 	}
-	// Media IDs are local to a single message. Split replies display the labels
-	// and send one group of documents after the text.
+	// Strip any literal tg://document links that may remain in pre-existing outbox rows or model output.
+	answer = richDocumentLink.ReplaceAllString(answer, "$1")
 	var trailingDocuments []linkedWorkspaceFile
-	if len(documents) > 0 && (job.DeliveryRichDocumentsSent || job.DeliveryTextParts > 0 || utf8.RuneCountInString(answer) > telegramRichMessageLimit) {
-		answer = richDocumentLink.ReplaceAllString(answer, "$1")
-		if !job.DeliveryRichDocumentsSent {
-			trailingDocuments = documents
-		}
-		documents = nil
+	if len(documents) > 0 && !job.DeliveryRichDocumentsSent {
+		trailingDocuments = documents
 	}
 	parts := telegramRichMessageParts(answer)
 	progress := job.DeliveryRichParts
 	if progress < 0 || progress > len(parts) {
 		return fmt.Errorf("delivery rich progress %d outside reply range 0..%d", progress, len(parts))
 	}
+	showRecovery := plain && job.Source == "telegram" && job.ID > 0
 	clearLegacy := !r.isLegacyReplyKeyboardCleared(ctx)
+	if showRecovery && clearLegacy {
+		r.clearLegacyReplyKeyboardOnce(ctx, job.ChatID)
+		clearLegacy = false
+	}
 	for index := progress; index < len(parts); index++ {
 		message := models.InputRichMessage{Markdown: parts[index]}
 		if plain {
 			message = plainRichMessage(parts[index])
 		}
 		var markup models.ReplyMarkup
-		if clearLegacy && index == progress {
+		if showRecovery && index == len(parts)-1 {
+			markup = r.failureRecoveryMarkup(ctx, job)
+		} else if clearLegacy && index == progress {
 			markup = models.ReplyKeyboardRemove{RemoveKeyboard: true}
 		}
 		requestCtx, cancel := context.WithTimeout(ctx, telegramDeliveryTimeout)
-		_, err := r.sendRichMessage(requestCtx, job.ChatID, message, markup, documents...)
+		_, err := r.sendRichMessage(requestCtx, job.ChatID, message, markup)
+		if err != nil && errors.Is(err, tg.ErrorBadRequest) && !plain {
+			slog.Warn("rich markdown rejected by Telegram; retrying as plain rich message", "bot", r.config.ID, "job", job.ID, "part", index+1, "error", r.redact(err.Error()))
+			_, err = r.sendRichMessage(requestCtx, job.ChatID, plainRichMessage(parts[index]), markup)
+		}
+		if err != nil && errors.Is(err, tg.ErrorBadRequest) {
+			slog.Warn("rich message rejected by Telegram; falling back to plain sendMessage", "bot", r.config.ID, "job", job.ID, "part", index+1, "error", r.redact(err.Error()))
+			err = r.sendPlainMessageFallback(requestCtx, job.ChatID, parts[index], markup)
+		}
 		cancel()
 		if err != nil {
 			return fmt.Errorf("send rich reply part %d: %w", index+1, err)
@@ -143,10 +409,13 @@ func (r *Runtime) deliverRichReply(ctx context.Context, job store.Job, answer st
 		}
 	}
 	if len(trailingDocuments) > 0 {
-		requestCtx, cancel := context.WithTimeout(ctx, telegramDeliveryTimeout)
-		defer cancel()
-		if _, err := r.sendRichMessage(requestCtx, job.ChatID, models.InputRichMessage{}, nil, trailingDocuments...); err != nil {
-			return fmt.Errorf("send referenced files: %w", err)
+		for _, doc := range trailingDocuments {
+			requestCtx, cancel := context.WithTimeout(ctx, telegramDeliveryTimeout)
+			err := r.sendLinkedDocument(requestCtx, job.ChatID, doc.Path)
+			cancel()
+			if err != nil {
+				return fmt.Errorf("send referenced file %q: %w", filepath.Base(doc.Path), err)
+			}
 		}
 		return r.store.MarkRichReplyDelivered(ctx, job.ID, len(parts), true)
 	}

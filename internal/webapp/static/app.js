@@ -241,6 +241,72 @@ const I18N = {
     "cap.stops": "Stops: {mode}",
     "confirm.deleteWebhook": "Delete webhook {name}?",
     "confirm.revert": "Revert to this revision?",
+    "setting.turnSummary": "Turn Summary Footer",
+    "setting.turnSummarySub": "Append provider, duration, tokens and cost to replies",
+    "setting.chatLang": "Chat Language",
+    "setting.chatLangSub": "Language for Telegram status messages and menus",
+    "lang.auto": "Auto",
+    "hint.nextTurn": "Changes take effect on the next turn.",
+    "ph.skillSearch": "Search skills",
+    "filter.all": "All",
+    "filter.enabled": "Enabled",
+    "filter.disabled": "Disabled",
+    "filter.global": "Global",
+    "filter.bot": "Bot",
+    "filter.override": "Override",
+    "filter.risk": "Risk",
+    "badge.override": "Override",
+    "badge.disabledBy": "Off: {n}",
+    "badge.overriddenBy": "Over: {n}",
+    "badge.envOk": "Set: {name}",
+    "badge.envMissing": "Missing: {name}",
+    "badge.envBlocked": "Blocked: {name}",
+    "badge.mcpIsolated": "Isolated",
+    "btn.compareGlobal": "Compare Global",
+    "btn.hideGlobal": "Hide Global",
+    "btn.restoreGlobal": "Restore Global",
+    "btn.promoteGlobal": "Promote to Global",
+    "btn.copy": "Copy",
+    "btn.addFile": "Add File",
+    "btn.save": "Save",
+    "btn.edit": "Edit",
+    "btn.importJson": "Import JSON",
+    "btn.import": "Import",
+    "btn.tools": "Tools ({n})",
+    "section.skillShare": "Share Skill",
+    "section.companionFiles": "Companion Files",
+    "section.globalMcp": "Global MCP Servers",
+    "sheet.companionFile": "Companion File",
+    "sheet.addMcp": "Add MCP Server",
+    "sheet.editMcp": "Edit MCP Server",
+    "sheet.importMcp": "Import MCP JSON",
+    "label.filePath": "Relative Path",
+    "label.presets": "Presets",
+    "label.transport": "Transport",
+    "label.command": "Command",
+    "label.args": "Arguments (quotes supported)",
+    "label.env": "Environment (KEY=@env:VAR, one per line)",
+    "label.url": "URL",
+    "label.headers": "Headers (KEY=VALUE, one per line)",
+    "ph.mcpHeaders": "Authorization=Bearer @env:API_TOKEN",
+    "hint.mcpSecret": "Literal values show as [configured] when editing and are preserved automatically. Use @env:VAR to reference service env vars safely.",
+    "hint.importMcp": "Paste Claude Desktop / Cursor {\"mcpServers\": {...}}, VS Code {\"servers\": {...}}, array, or single server JSON.",
+    "opt.overwriteExisting": "Overwrite existing servers with the same name",
+    "empty.files": "No companion files.",
+    "empty.tools": "No tools reported.",
+    "confirm.restoreGlobalSkill": "Remove private override {name} and restore the global skill?",
+    "confirm.restoreGlobalMcp": "Remove private override {name} and restore the global MCP server?",
+    "confirm.deleteFile": "Delete companion file {path}?",
+    "confirm.deleteMcp": "Delete MCP server {name}?",
+    "toast.mcpUpdated": "MCP server updated",
+    "toast.mcpImported": "Imported {n}, skipped {s}",
+    "toast.promoted": "Promoted to global skills",
+    "toast.copied": "Copied to {bot}",
+    "toast.fileSaved": "File saved",
+    "toast.fileDeleted": "File deleted",
+    "toast.presetApplied": "Preset loaded: {name}",
+    "mcp.metaTools": "{n} tools",
+    "mcp.metaLatency": "{ms}ms",
   },
   zh: {
     "app.title": "Tgbot 控制台",
@@ -479,6 +545,72 @@ const I18N = {
     "cap.stops": "拦截范围：{mode}",
     "confirm.deleteWebhook": "确定删除 Webhook {name} 吗？",
     "confirm.revert": "确定回滚到此版本吗？",
+    "setting.turnSummary": "单轮摘要尾注",
+    "setting.turnSummarySub": "在回复末尾附加 Provider、耗时、Tokens 与费用",
+    "setting.chatLang": "聊天语言",
+    "setting.chatLangSub": "Telegram 进度提示与菜单的语言",
+    "lang.auto": "自动",
+    "hint.nextTurn": "修改将在下一轮对话生效。",
+    "ph.skillSearch": "搜索 Skill",
+    "filter.all": "全部",
+    "filter.enabled": "已启用",
+    "filter.disabled": "已禁用",
+    "filter.global": "全局",
+    "filter.bot": "私有",
+    "filter.override": "覆盖全局",
+    "filter.risk": "风险",
+    "badge.override": "覆盖全局",
+    "badge.disabledBy": "禁用: {n}",
+    "badge.overriddenBy": "覆盖: {n}",
+    "badge.envOk": "已设置: {name}",
+    "badge.envMissing": "缺失: {name}",
+    "badge.envBlocked": "禁止引用: {name}",
+    "badge.mcpIsolated": "已隔离",
+    "btn.compareGlobal": "查看全局原版",
+    "btn.hideGlobal": "隐藏全局原版",
+    "btn.restoreGlobal": "还原为全局",
+    "btn.promoteGlobal": "提升为全局",
+    "btn.copy": "复制",
+    "btn.addFile": "添加文件",
+    "btn.save": "保存",
+    "btn.edit": "编辑",
+    "btn.importJson": "导入 JSON",
+    "btn.import": "导入",
+    "btn.tools": "工具 ({n})",
+    "section.skillShare": "分发 Skill",
+    "section.companionFiles": "配套文件",
+    "section.globalMcp": "全局 MCP 服务",
+    "sheet.companionFile": "配套文件",
+    "sheet.addMcp": "添加 MCP 服务",
+    "sheet.editMcp": "编辑 MCP 服务",
+    "sheet.importMcp": "导入 MCP JSON",
+    "label.filePath": "相对路径",
+    "label.presets": "常用预设",
+    "label.transport": "传输方式",
+    "label.command": "命令",
+    "label.args": "参数（支持引号）",
+    "label.env": "环境变量（KEY=@env:VAR，每行一个）",
+    "label.url": "地址 URL",
+    "label.headers": "请求头（KEY=VALUE，每行一个）",
+    "ph.mcpHeaders": "Authorization=Bearer @env:API_TOKEN",
+    "hint.mcpSecret": "编辑时明文值显示为 [configured] 并自动保留。推荐使用 @env:VAR 安全引用服务环境变量。",
+    "hint.importMcp": "支持粘贴 Claude Desktop / Cursor {\"mcpServers\": {...}}、VS Code {\"servers\": {...}}、数组或单个服务 JSON。",
+    "opt.overwriteExisting": "覆盖同名已有服务",
+    "empty.files": "暂无配套文件。",
+    "empty.tools": "暂无返回工具。",
+    "confirm.restoreGlobalSkill": "确定删除私有覆盖 {name} 并还原为全局 Skill 吗？",
+    "confirm.restoreGlobalMcp": "确定删除私有覆盖 {name} 并还原为全局 MCP 服务吗？",
+    "confirm.deleteFile": "确定删除配套文件 {path} 吗？",
+    "confirm.deleteMcp": "确定删除 MCP 服务 {name} 吗？",
+    "toast.mcpUpdated": "MCP 服务已更新",
+    "toast.mcpImported": "已导入 {n} 个，跳过 {s} 个",
+    "toast.promoted": "已提升为全局 Skill",
+    "toast.copied": "已复制到 {bot}",
+    "toast.fileSaved": "文件已保存",
+    "toast.fileDeleted": "文件已删除",
+    "toast.presetApplied": "已填充预设：{name}",
+    "mcp.metaTools": "{n} 个工具",
+    "mcp.metaLatency": "{ms}ms",
   },
 };
 
@@ -665,10 +797,99 @@ const state = {
   previewPath: "",
   editingSkill: "",
   editingGlobalSkill: "",
+  skillDoc: null,
+  globalSkillDoc: null,
+  skillsCache: [],
+  skillFilter: "all",
+  skillFileCtx: null,
+  mcpScope: "bot",
+  editingMcpName: "",
+  mcpCache: [],
+  globalMcpCache: [],
+  allBots: [],
   selectedWeekdays: new Set(["Mon", "Wed", "Fri"]),
   activity: [],
   eventSource: null,
 };
+
+const MCP_PRESETS = [
+  { name: "filesystem", transport: "stdio", command: "npx", args: ["-y", "@modelcontextprotocol/server-filesystem", "."], env: {} },
+  { name: "github", transport: "stdio", command: "npx", args: ["-y", "@modelcontextprotocol/server-github"], env: { GITHUB_PERSONAL_ACCESS_TOKEN: "@env:GITHUB_TOKEN" } },
+  { name: "playwright", transport: "stdio", command: "npx", args: ["-y", "@playwright/mcp@latest"], env: {} },
+  { name: "context7", transport: "stdio", command: "npx", args: ["-y", "@upstash/context7-mcp@latest"], env: {} },
+  { name: "fetch", transport: "stdio", command: "uvx", args: ["mcp-server-fetch"], env: {} },
+];
+
+function parseShellArgs(input) {
+  const args = [];
+  let cur = "";
+  let quote = "";
+  let esc = false;
+  let inToken = false;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (esc) {
+      cur += ch;
+      esc = false;
+      inToken = true;
+      continue;
+    }
+    if (ch === "\\" && quote !== "'") {
+      esc = true;
+      inToken = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = "";
+      else cur += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      inToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (inToken) {
+        args.push(cur);
+        cur = "";
+        inToken = false;
+      }
+      continue;
+    }
+    cur += ch;
+    inToken = true;
+  }
+  if (inToken) args.push(cur);
+  return args;
+}
+
+function formatShellArgs(args) {
+  return (args || []).map((a) => {
+    const s = String(a);
+    if (s === "" || /[\s"'\\]/.test(s)) {
+      return '"' + s.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
+    }
+    return s;
+  }).join(" ");
+}
+
+function parseKVLines(raw) {
+  const map = {};
+  if (!raw) return map;
+  for (const line of raw.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const idx = trimmed.indexOf("=");
+    if (idx > 0) map[trimmed.slice(0, idx).trim()] = trimmed.slice(idx + 1).trim();
+  }
+  return map;
+}
+
+function formatKVLines(obj) {
+  if (!obj) return "";
+  return Object.entries(obj).map(([k, v]) => k + "=" + v).join("\n");
+}
 
 /* ---------- Spring UI Controllers ---------- */
 
@@ -869,6 +1090,9 @@ function initMotionControllers() {
   sheets.file = createBottomSheet("sheet-file");
   sheets.skill = createBottomSheet("sheet-skill");
   sheets.globalSkill = createBottomSheet("sheet-global-skill");
+  sheets.skillFile = createBottomSheet("sheet-skill-file");
+  sheets.mcp = createBottomSheet("sheet-mcp");
+  sheets.mcpImport = createBottomSheet("sheet-mcp-import");
   sheets.search = createBottomSheet("sheet-search");
   sheets.history = createBottomSheet("sheet-history");
   sheets.prompt = createBottomSheet("sheet-prompt");
@@ -1020,9 +1244,12 @@ function applyI18n() {
   renderLiveBadge();
   syncSchFields();
   renderWeekdayPicker();
+  renderSkillFilters();
   if (state.overview) renderOverview();
   renderActivity();
   renderModelList();
+  if (state.configTab === "skills" && state.skillsCache.length) renderSkillsList();
+  if (state.configTab === "mcp" && state.mcpCache.length) renderMCPCardList(document.getElementById("mcp-list"), state.mcpCache, false);
   requestAnimationFrame(() => {
     segControllers.forEach((c) => c.sync(true));
     if (tabIndicatorCtrl) tabIndicatorCtrl.sync(true);
@@ -1191,6 +1418,15 @@ function renderOverview() {
     voiceSub.textContent = ov.ttsAvailable
       ? t("setting.voiceReplySub") + (ov.ttsProvider ? " (" + ov.ttsProvider + ")" : "")
       : t("setting.ttsUnavailable");
+  }
+  const summaryBtn = document.getElementById("toggle-turn-summary-btn");
+  if (summaryBtn) {
+    summaryBtn.textContent = ov.turnSummary ? t("btn.on") : t("btn.off");
+    summaryBtn.className = "btn btn-sm " + (ov.turnSummary ? "btn-primary" : "btn-ghost");
+  }
+  const chatLangSel = document.getElementById("chat-lang-select");
+  if (chatLangSel && ov.chatLang) {
+    chatLangSel.value = ov.chatLang;
   }
 
   const provList = document.getElementById("provider-list");
@@ -1709,6 +1945,360 @@ function botStateLabel(st) {
   return table[key] || st;
 }
 
+const SKILL_FILTERS = ["all", "enabled", "disabled", "global", "bot", "override", "risk"];
+
+function renderSkillFilters() {
+  const wrap = document.getElementById("skill-filters");
+  if (!wrap) return;
+  clear(wrap);
+  for (const key of SKILL_FILTERS) {
+    const btn = el("button", "pill" + (state.skillFilter === key ? " active" : ""), t("filter." + key));
+    btn.type = "button";
+    btn.addEventListener("click", () => {
+      hapticSelect();
+      state.skillFilter = key;
+      renderSkillFilters();
+      renderSkillsList();
+    });
+    wrap.appendChild(btn);
+  }
+}
+
+function renderSkillsList() {
+  const box = document.getElementById("skills-list");
+  if (!box) return;
+  clear(box);
+  const query = (document.getElementById("skill-search")?.value || "").trim().toLowerCase();
+  const docs = (state.skillsCache || []).filter((doc) => {
+    if (query) {
+      const hay = (doc.name + " " + (doc.description || "")).toLowerCase();
+      if (!hay.includes(query)) return false;
+    }
+    switch (state.skillFilter) {
+      case "enabled": return !doc.disabled;
+      case "disabled": return Boolean(doc.disabled);
+      case "global": return doc.source === "global";
+      case "bot": return doc.source === "bot";
+      case "override": return Boolean(doc.overridesGlobal);
+      case "risk": return Boolean(doc.warnings?.length);
+      default: return true;
+    }
+  });
+  if (docs.length === 0) {
+    box.appendChild(el("div", "empty", t("empty.skills")));
+    return;
+  }
+  for (const doc of docs) {
+    const row = el("div", "list-item clickable");
+    const main = el("div", "list-item-main");
+    main.appendChild(el("div", "list-item-title mono", doc.name));
+    main.appendChild(el("div", "list-item-sub", doc.description || ""));
+    const right = el("div", "row gap-xs wrap");
+    if (doc.warnings?.length) {
+      right.appendChild(el("span", "badge badge-warn", t("badge.risk", { n: doc.warnings.length })));
+    }
+    if (doc.overridesGlobal) {
+      right.appendChild(el("span", "badge badge-info", t("badge.override")));
+    }
+    if (doc.disabled) {
+      right.appendChild(el("span", "badge badge-muted", t("badge.disabled")));
+    }
+    right.appendChild(el("span", "badge badge-muted", sourceLabel(doc.source)));
+    const toggle = el("button", "btn btn-sm " + (doc.disabled ? "btn-tinted" : "btn-ghost"), t(doc.disabled ? "btn.enable" : "btn.disable"));
+    toggle.type = "button";
+    toggle.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      hapticSelect();
+      try {
+        await api("PUT", botPath("/skills/" + encodeURIComponent(doc.name) + "/enabled"), { enabled: Boolean(doc.disabled) });
+        refreshConfigPane();
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+    right.appendChild(toggle);
+    row.appendChild(main);
+    row.appendChild(right);
+    row.addEventListener("click", () => openSkillEditor(doc.name));
+    box.appendChild(row);
+  }
+}
+
+function renderCompanionFilesList(box, files, scope, skillName, editable) {
+  clear(box);
+  if (!files || files.length === 0) {
+    box.appendChild(el("div", "empty", t("empty.files")));
+    return;
+  }
+  for (const f of files) {
+    const row = el("div", "list-item clickable");
+    const main = el("div", "list-item-main");
+    main.appendChild(el("div", "list-item-title mono small", f.path));
+    row.appendChild(main);
+    if (f.binary) {
+      row.appendChild(el("span", "badge badge-muted", "bin"));
+    }
+    row.appendChild(el("span", "muted small num", fmtBytes(f.size || 0)));
+    row.appendChild(makeChevron());
+    row.addEventListener("click", () => openSkillFileSheet(scope, skillName, f.path, editable, f.binary));
+    box.appendChild(row);
+  }
+}
+
+async function openSkillFileSheet(scope, skillName, relPath, editable, isBinary = false) {
+  const pathInput = document.getElementById("skill-file-path");
+  const editor = document.getElementById("skill-file-editor");
+  const saveBtn = document.getElementById("save-skill-file-btn");
+  const delBtn = document.getElementById("delete-skill-file-btn");
+  state.skillFileCtx = { scope, skillName, existingPath: relPath || "", editable };
+  if (!relPath) {
+    document.getElementById("sheet-skill-file-title").textContent = t("btn.addFile");
+    pathInput.value = "";
+    pathInput.disabled = false;
+    editor.value = "";
+    editor.readOnly = false;
+    saveBtn.classList.remove("hidden");
+    delBtn.classList.add("hidden");
+    sheets.skillFile.open();
+    return;
+  }
+  const base = scope === "global"
+    ? "/api/manager/skills/global/" + encodeURIComponent(skillName)
+    : botPath("/skills/" + encodeURIComponent(skillName));
+  try {
+    const res = await api("GET", base + "/file?path=" + encodeURIComponent(relPath));
+    document.getElementById("sheet-skill-file-title").textContent = relPath;
+    pathInput.value = relPath;
+    pathInput.disabled = true;
+    const readOnly = !editable || Boolean(res.binary || isBinary);
+    editor.value = res.binary ? t("file.binary", { size: fmtBytes(res.size || 0) }) : (res.content || "");
+    editor.readOnly = readOnly;
+    saveBtn.classList.toggle("hidden", readOnly);
+    delBtn.classList.toggle("hidden", !editable);
+    sheets.skillFile.open();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+function renderMCPCardList(box, servers, isGlobal) {
+  if (!box) return;
+  clear(box);
+  if (!servers || servers.length === 0) {
+    box.appendChild(el("div", "empty", t("empty.mcp")));
+    return;
+  }
+  for (const srv of servers) {
+    const row = el("div", "list-item list-item-col");
+    const top = el("div", "row gap-sm");
+    const main = el("div", "list-item-main");
+    main.appendChild(el("div", "list-item-title mono", srv.name));
+    const transport = srv.transport || "stdio";
+    let subText = "";
+    if (transport === "http" || transport === "sse") {
+      subText = srv.url || "";
+    } else {
+      subText = (srv.command || "") + (srv.args?.length ? " " + srv.args.join(" ") : "");
+    }
+    const metaParts = [];
+    if (srv.health?.toolCount) metaParts.push(t("mcp.metaTools", { n: srv.health.toolCount }));
+    if (srv.health?.latencyMs) metaParts.push(t("mcp.metaLatency", { ms: srv.health.latencyMs }));
+    if (metaParts.length) subText += (subText ? " - " : "") + metaParts.join(" - ");
+    main.appendChild(el("div", "list-item-sub mono", subText));
+
+    const badges = el("div", "row gap-xs wrap");
+    badges.appendChild(el("span", "badge badge-muted mono", transport));
+    if (!isGlobal) {
+      if (srv.overridesGlobal) badges.appendChild(el("span", "badge badge-info", t("badge.override")));
+      badges.appendChild(el("span", "badge badge-muted", sourceLabel(srv.source || "bot")));
+      if (srv.disabled) badges.appendChild(el("span", "badge badge-muted", t("badge.disabled")));
+    } else {
+      if (srv.disabledBy?.length) badges.appendChild(el("span", "badge badge-warn", t("badge.disabledBy", { n: srv.disabledBy.length })));
+      if (srv.overriddenBy?.length) badges.appendChild(el("span", "badge badge-info", t("badge.overriddenBy", { n: srv.overriddenBy.length })));
+    }
+    if (srv.health?.isolated) {
+      badges.appendChild(el("span", "badge badge-fail", t("badge.mcpIsolated")));
+    } else {
+      const status = srv.health?.status || "unchecked";
+      const badgeCls = status === "healthy" ? "badge-ok" : status === "unchecked" ? "badge-muted" : "badge-fail";
+      badges.appendChild(el("span", "badge " + badgeCls, t("badge." + status)));
+    }
+    top.appendChild(main);
+    row.appendChild(top);
+    row.appendChild(badges);
+
+    if (srv.envChecks?.length) {
+      const envRow = el("div", "tag-row mt-sm");
+      for (const chk of srv.envChecks) {
+        if (chk.blocked) {
+          envRow.appendChild(el("span", "badge badge-fail mono", t("badge.envBlocked", { name: chk.envVar })));
+        } else if (chk.present) {
+          envRow.appendChild(el("span", "badge badge-ok mono", t("badge.envOk", { name: chk.envVar })));
+        } else {
+          envRow.appendChild(el("span", "badge badge-warn mono", t("badge.envMissing", { name: chk.envVar })));
+        }
+      }
+      row.appendChild(envRow);
+    }
+
+    if (srv.health?.error) {
+      row.appendChild(el("div", "muted small mono mt-sm", srv.health.error));
+    }
+
+    const toolsPanel = el("div", "mcp-tools-panel hidden");
+    const toolsList = srv.health?.tools || [];
+    if (toolsList.length > 0) {
+      for (const tool of toolsList) {
+        const ti = el("div", "mcp-tool-item");
+        ti.appendChild(el("div", "mono small", tool.name));
+        if (tool.description) ti.appendChild(el("div", "muted small", tool.description));
+        toolsPanel.appendChild(ti);
+      }
+    } else {
+      toolsPanel.appendChild(el("div", "muted small", t("empty.tools")));
+    }
+
+    const actions = el("div", "row gap-xs wrap mt-sm");
+    if (!isGlobal) {
+      const toggleBtn = el("button", "btn btn-sm " + (srv.disabled ? "btn-tinted" : "btn-ghost"), t(srv.disabled ? "btn.enable" : "btn.disable"));
+      toggleBtn.type = "button";
+      toggleBtn.addEventListener("click", async () => {
+        hapticSelect();
+        try {
+          await api("PUT", botPath("/mcp/" + encodeURIComponent(srv.name) + "/enabled"), { enabled: Boolean(srv.disabled) });
+          refreshConfigPane();
+        } catch (err) { toast(err.message, true); }
+      });
+      actions.appendChild(toggleBtn);
+    }
+
+    const testBtn = el("button", "btn btn-tinted btn-sm", t("btn.test"));
+    testBtn.type = "button";
+    testBtn.addEventListener("click", async () => {
+      hapticImpact("light");
+      testBtn.disabled = true;
+      try {
+        const url = isGlobal
+          ? "/api/manager/mcp/global/" + encodeURIComponent(srv.name) + "/test"
+          : botPath("/mcp/" + encodeURIComponent(srv.name) + "/test");
+        const entry = await api("POST", url);
+        toast(t("toast.mcpTested", { status: entry.status || "unchecked" }), entry.status !== "healthy");
+        if (isGlobal) refreshSystem();
+        else refreshConfigPane();
+      } catch (err) {
+        toast(err.message, true);
+      } finally {
+        testBtn.disabled = false;
+      }
+    });
+    actions.appendChild(testBtn);
+
+    if (toolsList.length > 0) {
+      const toolsBtn = el("button", "btn btn-ghost btn-sm", t("btn.tools", { n: srv.health.toolCount || toolsList.length }));
+      toolsBtn.type = "button";
+      toolsBtn.addEventListener("click", () => {
+        hapticSelect();
+        toolsPanel.classList.toggle("hidden");
+      });
+      actions.appendChild(toolsBtn);
+    }
+
+    const editBtn = el("button", "btn btn-ghost btn-sm", t("btn.edit"));
+    editBtn.type = "button";
+    editBtn.addEventListener("click", () => {
+      hapticImpact("light");
+      openMCPSheet(isGlobal ? "global" : "bot", srv);
+    });
+    actions.appendChild(editBtn);
+
+    if (isGlobal || srv.source === "bot") {
+      const delLabel = (!isGlobal && srv.overridesGlobal) ? t("btn.restoreGlobal") : t("btn.delete");
+      const delBtn = el("button", "btn btn-danger-outline btn-sm", delLabel);
+      delBtn.type = "button";
+      delBtn.addEventListener("click", async () => {
+        const msg = (!isGlobal && srv.overridesGlobal)
+          ? t("confirm.restoreGlobalMcp", { name: srv.name })
+          : t("confirm.deleteMcp", { name: srv.name });
+        if (!confirm(msg)) return;
+        hapticImpact("light");
+        try {
+          const url = isGlobal
+            ? "/api/manager/mcp/global/" + encodeURIComponent(srv.name)
+            : botPath("/mcp/" + encodeURIComponent(srv.name));
+          await api("DELETE", url);
+          toast(t("toast.deletedName", { name: srv.name }));
+          if (isGlobal) refreshSystem();
+          else refreshConfigPane();
+        } catch (err) { toast(err.message, true); }
+      });
+      actions.appendChild(delBtn);
+    }
+
+    row.appendChild(actions);
+    row.appendChild(toolsPanel);
+    box.appendChild(row);
+  }
+}
+
+function syncMCPFields() {
+  const tp = document.getElementById("mcp-transport").value;
+  const isRemote = tp === "http" || tp === "sse";
+  document.getElementById("mcp-stdio-fields").classList.toggle("hidden", isRemote);
+  document.getElementById("mcp-remote-fields").classList.toggle("hidden", !isRemote);
+}
+
+function renderMCPPresets() {
+  const wrap = document.getElementById("mcp-presets");
+  if (!wrap) return;
+  clear(wrap);
+  for (const p of MCP_PRESETS) {
+    const btn = el("button", "pill", p.name);
+    btn.type = "button";
+    btn.addEventListener("click", () => {
+      hapticSelect();
+      document.getElementById("mcp-name").value = p.name;
+      document.getElementById("mcp-transport").value = p.transport;
+      document.getElementById("mcp-cmd").value = p.command || "";
+      document.getElementById("mcp-args").value = formatShellArgs(p.args || []);
+      document.getElementById("mcp-env").value = formatKVLines(p.env || {});
+      document.getElementById("mcp-url").value = p.url || "";
+      document.getElementById("mcp-headers").value = formatKVLines(p.headers || {});
+      syncMCPFields();
+      toast(t("toast.presetApplied", { name: p.name }));
+    });
+    wrap.appendChild(btn);
+  }
+}
+
+function openMCPSheet(scope, srv = null) {
+  state.mcpScope = scope;
+  state.editingMcpName = srv ? srv.name : "";
+  document.getElementById("sheet-mcp-title").textContent = srv ? t("sheet.editMcp") : t("sheet.addMcp");
+  document.getElementById("mcp-presets-wrap").classList.toggle("hidden", Boolean(srv));
+  document.getElementById("mcp-form").reset();
+  if (srv) {
+    const tp = srv.transport || "stdio";
+    document.getElementById("mcp-name").value = srv.name || "";
+    document.getElementById("mcp-transport").value = tp;
+    document.getElementById("mcp-cmd").value = srv.command || "";
+    document.getElementById("mcp-args").value = formatShellArgs(srv.args || []);
+    document.getElementById("mcp-env").value = formatKVLines(srv.env || {});
+    document.getElementById("mcp-url").value = srv.url || "";
+    document.getElementById("mcp-headers").value = formatKVLines(srv.headers || {});
+  } else {
+    document.getElementById("mcp-transport").value = "stdio";
+  }
+  syncMCPFields();
+  renderMCPPresets();
+  sheets.mcp.open();
+}
+
+function openMCPImportSheet(scope) {
+  state.mcpScope = scope;
+  document.getElementById("mcp-import-form").reset();
+  sheets.mcpImport.open();
+}
+
 async function refreshConfigPane() {
   if (state.configTab === "memory") {
     const res = await api("GET", botPath("/memory"));
@@ -1717,98 +2307,14 @@ async function refreshConfigPane() {
     const res = await api("GET", botPath("/soul"));
     document.getElementById("soul-editor").value = res.soul || "";
   } else if (state.configTab === "skills") {
+    renderSkillFilters();
     const res = await api("GET", botPath("/skills"));
-    const box = document.getElementById("skills-list");
-    clear(box);
-    const docs = res.skills || [];
-    if (docs.length === 0) {
-      box.appendChild(el("div", "empty", t("empty.skills")));
-    } else {
-      for (const doc of docs) {
-        const row = el("div", "list-item clickable");
-        const main = el("div", "list-item-main");
-        main.appendChild(el("div", "list-item-title mono", doc.name));
-        main.appendChild(el("div", "list-item-sub", doc.description || ""));
-        const right = el("div", "row gap-xs");
-        if (doc.warnings?.length) {
-          right.appendChild(el("span", "badge badge-warn", t("badge.risk", { n: doc.warnings.length })));
-        }
-        if (doc.disabled) {
-          right.appendChild(el("span", "badge badge-muted", t("badge.disabled")));
-        }
-        right.appendChild(el("span", "badge badge-muted", sourceLabel(doc.source)));
-        const toggle = el("button", "btn btn-sm " + (doc.disabled ? "btn-tinted" : "btn-ghost"), t(doc.disabled ? "btn.enable" : "btn.disable"));
-        toggle.type = "button";
-        toggle.addEventListener("click", async (ev) => {
-          ev.stopPropagation();
-          hapticSelect();
-          try {
-            await api("PUT", botPath("/skills/" + encodeURIComponent(doc.name) + "/enabled"), { enabled: Boolean(doc.disabled) });
-            refreshConfigPane();
-          } catch (err) {
-            toast(err.message, true);
-          }
-        });
-        right.appendChild(toggle);
-        row.appendChild(main);
-        row.appendChild(right);
-        row.addEventListener("click", () => openSkillEditor(doc.name));
-        box.appendChild(row);
-      }
-    }
+    state.skillsCache = res.skills || [];
+    renderSkillsList();
   } else if (state.configTab === "mcp") {
     const res = await api("GET", botPath("/mcp"));
-    const box = document.getElementById("mcp-list");
-    clear(box);
-    const servers = res.servers || [];
-    if (servers.length === 0) {
-      box.appendChild(el("div", "empty", t("empty.mcp")));
-    } else {
-      for (const srv of servers) {
-        const row = el("div", "list-item list-item-col");
-        const top = el("div", "row gap-sm");
-        const main = el("div", "list-item-main");
-        main.appendChild(el("div", "list-item-title mono", srv.name));
-        const envKeys = srv.env ? Object.keys(srv.env).join(", ") : "";
-        main.appendChild(el("div", "list-item-sub mono", srv.command + (srv.args?.length ? " " + srv.args.join(" ") : "") + (envKeys ? t("mcp.envPrefix") + envKeys : "")));
-        const status = srv.health?.status || "unchecked";
-        const badgeCls = status === "healthy" ? "badge-ok" : status === "unchecked" ? "badge-muted" : "badge-fail";
-        top.appendChild(main);
-        top.appendChild(el("span", "badge " + badgeCls, t("badge." + status)));
-        row.appendChild(top);
-        if (srv.health?.error) {
-          row.appendChild(el("div", "muted small mono mt-sm", srv.health.error));
-        }
-        const actions = el("div", "row gap-sm mt-sm");
-        const testBtn = el("button", "btn btn-tinted btn-sm", t("btn.test"));
-        testBtn.type = "button";
-        testBtn.addEventListener("click", async () => {
-          hapticImpact("light");
-          testBtn.disabled = true;
-          try {
-            const entry = await api("POST", botPath("/mcp/" + encodeURIComponent(srv.name) + "/test"));
-            toast(t("toast.mcpTested", { status: entry.status || "unchecked" }), entry.status !== "healthy");
-            refreshConfigPane();
-          } catch (err) {
-            toast(err.message, true);
-          } finally {
-            testBtn.disabled = false;
-          }
-        });
-        const del = el("button", "btn btn-danger-outline btn-sm", t("btn.delete"));
-        del.type = "button";
-        del.addEventListener("click", async () => {
-          hapticImpact("light");
-          await api("DELETE", botPath("/mcp/" + encodeURIComponent(srv.name)));
-          toast(t("toast.deletedName", { name: srv.name }));
-          refreshConfigPane();
-        });
-        actions.appendChild(testBtn);
-        actions.appendChild(del);
-        row.appendChild(actions);
-        box.appendChild(row);
-      }
-    }
+    state.mcpCache = res.servers || [];
+    renderMCPCardList(document.getElementById("mcp-list"), state.mcpCache, false);
   }
 }
 
@@ -1816,7 +2322,8 @@ async function openSkillEditor(name) {
   try {
     const doc = await api("GET", botPath("/skills/" + encodeURIComponent(name)));
     state.editingSkill = name;
-    document.getElementById("skill-editor-title").textContent = name + " (" + sourceLabel(doc.source) + ")";
+    state.skillDoc = doc;
+    document.getElementById("skill-editor-title").textContent = name + " (" + sourceLabel(doc.source) + (doc.overridesGlobal ? " / " + t("badge.override") : "") + ")";
     document.getElementById("skill-editor").value = doc.content || "";
     const warnBox = document.getElementById("skill-warnings");
     if (warnBox) {
@@ -1824,10 +2331,48 @@ async function openSkillEditor(name) {
         warnBox.textContent = doc.warnings.map((w) => "[" + w.code + "] " + w.message).join("\n");
         warnBox.classList.remove("hidden");
       } else {
+        warnBox.textContent = "";
         warnBox.classList.add("hidden");
       }
     }
-    document.getElementById("delete-skill-btn").classList.toggle("hidden", doc.source !== "bot");
+    const diffBar = document.getElementById("skill-override-bar");
+    const diffBox = document.getElementById("skill-global-diff");
+    diffBox.classList.add("hidden");
+    if (doc.overridesGlobal && doc.globalContent) {
+      diffBar.classList.remove("hidden");
+      diffBox.textContent = doc.globalContent;
+      document.getElementById("toggle-global-diff-btn").textContent = t("btn.compareGlobal");
+    } else {
+      diffBar.classList.add("hidden");
+      diffBox.textContent = "";
+    }
+    const delBtn = document.getElementById("delete-skill-btn");
+    delBtn.classList.toggle("hidden", doc.source !== "bot");
+    delBtn.textContent = doc.overridesGlobal ? t("btn.restoreGlobal") : t("btn.delete");
+
+    const shareBox = document.getElementById("skill-manager-share");
+    if (state.isManager && doc.source === "bot") {
+      shareBox.classList.remove("hidden");
+      const targetSel = document.getElementById("copy-skill-target");
+      clear(targetSel);
+      for (const b of (state.allBots || [])) {
+        if (b.id === state.botId) continue;
+        const opt = el("option", "", b.id);
+        opt.value = b.id;
+        targetSel.appendChild(opt);
+      }
+      document.getElementById("copy-skill-btn").classList.toggle("hidden", targetSel.options.length === 0);
+      targetSel.classList.toggle("hidden", targetSel.options.length === 0);
+    } else {
+      shareBox.classList.add("hidden");
+    }
+
+    const filesSection = document.getElementById("skill-files-section");
+    filesSection.classList.remove("hidden");
+    const editableFiles = doc.source === "bot";
+    document.getElementById("add-skill-file-btn").classList.toggle("hidden", !editableFiles);
+    renderCompanionFilesList(document.getElementById("skill-files-list"), doc.files || [], "bot", name, editableFiles);
+
     sheets.skill.open();
   } catch (err) {
     toast(err.message, true);
@@ -1930,11 +2475,12 @@ async function refreshSystem() {
   if (!state.isManager) return;
   try {
     const botsRes = await api("GET", "/api/manager/bots");
+    state.allBots = botsRes.bots || [];
     const box = document.getElementById("sys-bots-list");
     clear(box);
     const switcher = document.getElementById("bot-switcher");
     clear(switcher);
-    for (const b of (botsRes.bots || [])) {
+    for (const b of state.allBots) {
       const opt = el("option", "", b.id);
       opt.value = b.id;
       if (b.id === state.botId) opt.selected = true;
@@ -1989,19 +2535,31 @@ async function refreshSystem() {
         const main = el("div", "list-item-main");
         main.appendChild(el("div", "list-item-title mono", doc.name));
         main.appendChild(el("div", "list-item-sub", doc.description || ""));
+        const right = el("div", "row gap-xs wrap");
+        if (doc.disabledBy?.length) right.appendChild(el("span", "badge badge-warn", t("badge.disabledBy", { n: doc.disabledBy.length })));
+        if (doc.overriddenBy?.length) right.appendChild(el("span", "badge badge-info", t("badge.overriddenBy", { n: doc.overriddenBy.length })));
+        right.appendChild(makeChevron());
         row.appendChild(main);
-        row.appendChild(makeChevron());
+        row.appendChild(right);
         row.addEventListener("click", async () => {
           const full = await api("GET", "/api/manager/skills/global/" + encodeURIComponent(doc.name));
           state.editingGlobalSkill = doc.name;
+          state.globalSkillDoc = full;
           document.getElementById("global-skill-name").value = doc.name;
           document.getElementById("global-skill-editor").value = full.content || "";
           document.getElementById("delete-global-skill-btn").classList.remove("hidden");
+          const filesSec = document.getElementById("global-skill-files-section");
+          filesSec.classList.remove("hidden");
+          renderCompanionFilesList(document.getElementById("global-skill-files-list"), full.files || [], "global", doc.name, true);
           sheets.globalSkill.open();
         });
         gBox.appendChild(row);
       }
     }
+
+    const gmRes = await api("GET", "/api/manager/mcp/global");
+    state.globalMcpCache = gmRes.servers || [];
+    renderMCPCardList(document.getElementById("global-mcp-list"), state.globalMcpCache, true);
   } catch (err) {
     toast(err.message, true);
   }
@@ -2260,15 +2818,96 @@ function bindUI() {
       toast(t("toast.soulSaved"));
     } catch (err) { toast(err.message, true); }
   });
+  document.getElementById("skill-search").addEventListener("input", renderSkillsList);
   document.getElementById("new-skill-btn").addEventListener("click", () => {
     const name = document.getElementById("skill-name-input").value.trim();
     if (!name) { toast(t("toast.enterSkillName"), true); return; }
     hapticImpact("light");
     state.editingSkill = name;
+    state.skillDoc = null;
     document.getElementById("skill-editor-title").textContent = t("skill.newPrivate", { name });
     document.getElementById("skill-editor").value = "---\nname: " + name + "\ndescription: " + t("skill.defaultDesc") + "\n---\n\n# " + name + "\n\n" + t("skill.defaultBody") + "\n";
+    const warnBox = document.getElementById("skill-warnings");
+    warnBox.textContent = "";
+    warnBox.classList.add("hidden");
+    document.getElementById("skill-override-bar").classList.add("hidden");
+    document.getElementById("skill-global-diff").classList.add("hidden");
+    document.getElementById("skill-manager-share").classList.add("hidden");
+    document.getElementById("skill-files-section").classList.add("hidden");
     document.getElementById("delete-skill-btn").classList.add("hidden");
     sheets.skill.open();
+  });
+  document.getElementById("toggle-global-diff-btn").addEventListener("click", () => {
+    const diffBox = document.getElementById("skill-global-diff");
+    const hidden = diffBox.classList.toggle("hidden");
+    document.getElementById("toggle-global-diff-btn").textContent = t(hidden ? "btn.compareGlobal" : "btn.hideGlobal");
+  });
+  document.getElementById("promote-skill-btn").addEventListener("click", async () => {
+    if (!state.editingSkill) return;
+    try {
+      await api("POST", "/api/manager/skills/promote", { sourceBotId: state.botId, name: state.editingSkill, overwrite: true });
+      hapticNotify("success");
+      toast(t("toast.promoted"));
+      refreshConfigPane();
+    } catch (err) { toast(err.message, true); }
+  });
+  document.getElementById("copy-skill-btn").addEventListener("click", async () => {
+    const target = document.getElementById("copy-skill-target").value;
+    if (!state.editingSkill || !target) return;
+    try {
+      await api("POST", "/api/manager/skills/copy", { sourceBotId: state.botId, targetBotId: target, name: state.editingSkill, overwrite: true });
+      hapticNotify("success");
+      toast(t("toast.copied", { bot: target }));
+    } catch (err) { toast(err.message, true); }
+  });
+  document.getElementById("add-skill-file-btn").addEventListener("click", () => {
+    if (!state.editingSkill) return;
+    openSkillFileSheet("bot", state.editingSkill, "", true);
+  });
+  document.getElementById("add-global-skill-file-btn").addEventListener("click", () => {
+    if (!state.editingGlobalSkill) return;
+    openSkillFileSheet("global", state.editingGlobalSkill, "", true);
+  });
+  document.getElementById("close-skill-file-btn").addEventListener("click", () => sheets.skillFile.close());
+  document.getElementById("save-skill-file-btn").addEventListener("click", async () => {
+    const ctx = state.skillFileCtx;
+    if (!ctx) return;
+    const relPath = document.getElementById("skill-file-path").value.trim();
+    if (!relPath) { toast(t("toast.nameRequired"), true); return; }
+    const base = ctx.scope === "global"
+      ? "/api/manager/skills/global/" + encodeURIComponent(ctx.skillName)
+      : botPath("/skills/" + encodeURIComponent(ctx.skillName));
+    try {
+      await api("PUT", base + "/file", { path: relPath, content: document.getElementById("skill-file-editor").value });
+      hapticNotify("success");
+      toast(t("toast.fileSaved"));
+      sheets.skillFile.close();
+      if (ctx.scope === "global") {
+        const full = await api("GET", base);
+        renderCompanionFilesList(document.getElementById("global-skill-files-list"), full.files || [], "global", ctx.skillName, true);
+      } else {
+        openSkillEditor(ctx.skillName);
+      }
+    } catch (err) { toast(err.message, true); }
+  });
+  document.getElementById("delete-skill-file-btn").addEventListener("click", async () => {
+    const ctx = state.skillFileCtx;
+    if (!ctx || !ctx.existingPath) return;
+    if (!confirm(t("confirm.deleteFile", { path: ctx.existingPath }))) return;
+    const base = ctx.scope === "global"
+      ? "/api/manager/skills/global/" + encodeURIComponent(ctx.skillName)
+      : botPath("/skills/" + encodeURIComponent(ctx.skillName));
+    try {
+      await api("DELETE", base + "/file?path=" + encodeURIComponent(ctx.existingPath));
+      toast(t("toast.fileDeleted"));
+      sheets.skillFile.close();
+      if (ctx.scope === "global") {
+        const full = await api("GET", base);
+        renderCompanionFilesList(document.getElementById("global-skill-files-list"), full.files || [], "global", ctx.skillName, true);
+      } else {
+        openSkillEditor(ctx.skillName);
+      }
+    } catch (err) { toast(err.message, true); }
   });
   document.getElementById("save-skill-btn").addEventListener("click", async () => {
     if (!state.editingSkill) return;
@@ -2281,7 +2920,11 @@ function bindUI() {
     } catch (err) { toast(err.message, true); }
   });
   document.getElementById("delete-skill-btn").addEventListener("click", async () => {
-    if (!state.editingSkill || !confirm(t("confirm.deleteSkill", { name: state.editingSkill }))) return;
+    if (!state.editingSkill) return;
+    const msg = state.skillDoc?.overridesGlobal
+      ? t("confirm.restoreGlobalSkill", { name: state.editingSkill })
+      : t("confirm.deleteSkill", { name: state.editingSkill });
+    if (!confirm(msg)) return;
     try {
       await api("DELETE", botPath("/skills/" + encodeURIComponent(state.editingSkill)));
       toast(t("toast.skillDeleted"));
@@ -2293,26 +2936,72 @@ function bindUI() {
     sheets.skill.close();
   });
 
+  document.getElementById("open-mcp-add-btn").addEventListener("click", () => {
+    hapticImpact("light");
+    openMCPSheet("bot", null);
+  });
+  document.getElementById("open-mcp-import-btn").addEventListener("click", () => {
+    hapticImpact("light");
+    openMCPImportSheet("bot");
+  });
+  document.getElementById("new-global-mcp-btn").addEventListener("click", () => {
+    hapticImpact("light");
+    openMCPSheet("global", null);
+  });
+  document.getElementById("import-global-mcp-btn").addEventListener("click", () => {
+    hapticImpact("light");
+    openMCPImportSheet("global");
+  });
+  document.getElementById("close-mcp-btn").addEventListener("click", () => sheets.mcp.close());
+  document.getElementById("close-mcp-import-btn").addEventListener("click", () => sheets.mcpImport.close());
+  document.getElementById("mcp-transport").addEventListener("change", syncMCPFields);
+
   document.getElementById("mcp-form").addEventListener("submit", async (ev) => {
     ev.preventDefault();
     const name = document.getElementById("mcp-name").value.trim();
-    const command = document.getElementById("mcp-cmd").value.trim();
-    const argsRaw = document.getElementById("mcp-args").value.trim();
-    const args = argsRaw ? argsRaw.split(/\s+/) : [];
-    const envRaw = document.getElementById("mcp-env").value.trim();
-    const env = {};
-    if (envRaw) {
-      for (const line of envRaw.split("\n")) {
-        const idx = line.indexOf("=");
-        if (idx > 0) env[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
-      }
+    const transport = document.getElementById("mcp-transport").value;
+    const payload = { name, transport };
+    if (transport === "http" || transport === "sse") {
+      payload.url = document.getElementById("mcp-url").value.trim();
+      payload.headers = parseKVLines(document.getElementById("mcp-headers").value);
+    } else {
+      payload.command = document.getElementById("mcp-cmd").value.trim();
+      payload.args = parseShellArgs(document.getElementById("mcp-args").value.trim());
+      payload.env = parseKVLines(document.getElementById("mcp-env").value);
     }
     try {
-      await api("POST", botPath("/mcp"), { name, command, args, env });
-      document.getElementById("mcp-form").reset();
+      const isGlobal = state.mcpScope === "global";
+      if (state.editingMcpName) {
+        const url = isGlobal
+          ? "/api/manager/mcp/global/" + encodeURIComponent(state.editingMcpName)
+          : botPath("/mcp/" + encodeURIComponent(state.editingMcpName));
+        await api("PUT", url, payload);
+        toast(t("toast.mcpUpdated"));
+      } else {
+        const url = isGlobal ? "/api/manager/mcp/global" : botPath("/mcp");
+        await api("POST", url, payload);
+        toast(t("toast.mcpAdded"));
+      }
       hapticNotify("success");
-      toast(t("toast.mcpAdded"));
-      refreshConfigPane();
+      sheets.mcp.close();
+      if (isGlobal) refreshSystem();
+      else refreshConfigPane();
+    } catch (err) { toast(err.message, true); }
+  });
+
+  document.getElementById("mcp-import-form").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const raw = document.getElementById("mcp-import-raw").value.trim();
+    const overwrite = document.getElementById("mcp-import-overwrite").checked;
+    const isGlobal = state.mcpScope === "global";
+    const url = isGlobal ? "/api/manager/mcp/global/import" : botPath("/mcp/import");
+    try {
+      const res = await api("POST", url, { raw, overwrite });
+      hapticNotify("success");
+      toast(t("toast.mcpImported", { n: res.imported?.length || 0, s: res.skipped?.length || 0 }));
+      sheets.mcpImport.close();
+      if (isGlobal) refreshSystem();
+      else refreshConfigPane();
     } catch (err) { toast(err.message, true); }
   });
 
@@ -2352,9 +3041,11 @@ function bindUI() {
   document.getElementById("new-global-skill-btn").addEventListener("click", () => {
     hapticImpact("light");
     state.editingGlobalSkill = "";
+    state.globalSkillDoc = null;
     document.getElementById("global-skill-name").value = "";
     document.getElementById("global-skill-editor").value = "---\nname: my-skill\ndescription: " + t("skill.globalDesc") + "\n---\n\n# My Skill\n\n" + t("skill.defaultBody") + "\n";
     document.getElementById("delete-global-skill-btn").classList.add("hidden");
+    document.getElementById("global-skill-files-section").classList.add("hidden");
     sheets.globalSkill.open();
   });
   document.getElementById("save-global-skill-btn").addEventListener("click", async () => {
@@ -2451,6 +3142,29 @@ function bindUI() {
     try {
       const next = !Boolean(state.overview?.voiceReply);
       const res = await api("PUT", botPath("/settings/voice"), { enabled: next });
+      state.overview = res.overview;
+      renderOverview();
+      toast(t("toast.saved"));
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+  document.getElementById("toggle-turn-summary-btn").addEventListener("click", async () => {
+    hapticSelect();
+    try {
+      const next = !Boolean(state.overview?.turnSummary);
+      const res = await api("PUT", botPath("/settings/turn-summary"), { enabled: next });
+      state.overview = res.overview;
+      renderOverview();
+      toast(t("toast.saved"));
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+  document.getElementById("chat-lang-select").addEventListener("change", async (ev) => {
+    hapticSelect();
+    try {
+      const res = await api("PUT", botPath("/settings/chat-lang"), { lang: ev.target.value });
       state.overview = res.overview;
       renderOverview();
       toast(t("toast.saved"));

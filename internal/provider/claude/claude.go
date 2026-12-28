@@ -463,6 +463,14 @@ func writeMCPConfig(servers []provider.MCPServer) (string, func(), error) {
 		Servers map[string]any `json:"mcpServers"`
 	}{Servers: make(map[string]any, len(servers))}
 	for _, server := range servers {
+		if server.Transport == "http" || server.Transport == "sse" {
+			entry := map[string]any{"type": server.Transport, "url": server.URL}
+			if len(server.Headers) > 0 {
+				entry["headers"] = server.Headers
+			}
+			configuration.Servers[server.Name] = entry
+			continue
+		}
 		entry := map[string]any{"type": "stdio", "command": server.Command}
 		if len(server.Args) > 0 {
 			entry["args"] = server.Args

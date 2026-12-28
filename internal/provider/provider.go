@@ -126,10 +126,13 @@ func (in TurnInput) CheckpointCursor(cursor json.RawMessage) {
 }
 
 type MCPServer struct {
-	Name    string
-	Command string
-	Args    []string
-	Env     map[string]string
+	Name      string
+	Transport string
+	Command   string
+	Args      []string
+	Env       map[string]string
+	URL       string
+	Headers   map[string]string
 }
 
 func (in TurnInput) CommandEnv() []string {
