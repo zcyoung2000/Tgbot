@@ -62,11 +62,34 @@ func TestPlanDueTaskCollapsesMisfiresForRunOnceAndSkipsForSkip(t *testing.T) {
 		t.Fatalf("unexpected skip plan = %+v", skipped)
 	}
 
-	oncePlan, err := PlanDueTask("once", "2026-12-25T09:00:00Z", "UTC", "run_once", due, now)
+	recentOnce := now.Add(-3 * time.Hour)
+	oncePlan, err := PlanDueTask("once", recentOnce.Format(time.RFC3339), "UTC", "run_once", recentOnce, now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !oncePlan.ShouldRun || !oncePlan.DisableAfter || oncePlan.NextRunAt != "" {
+	if !oncePlan.ShouldRun || oncePlan.Missed || !oncePlan.DisableAfter || oncePlan.NextRunAt != "" {
 		t.Fatalf("unexpected once plan = %+v", oncePlan)
+	}
+}
+
+func TestPlanDueTaskWithWindowIntervalO1AndMissed(t *testing.T) {
+	due := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 28, 12, 30, 0, 0, time.UTC)
+	// Interval of 1h over 8.5 days collapses in O(1) to 12:00 UTC (30m ago, inside 12h window).
+	plan, err := PlanDueTaskWithWindow("interval", "1h", "UTC", "run_once", due, now, 720)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !plan.ShouldRun || plan.Missed || !plan.ScheduledAt.Equal(time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)) {
+		t.Fatalf("unexpected interval O(1) plan: %+v", plan)
+	}
+	// One-time task overdue by 14h exceeds 12h catch-up window and is marked Missed.
+	oldOnce := now.Add(-14 * time.Hour)
+	missed, err := PlanDueTaskWithWindow("once", oldOnce.Format(time.RFC3339), "UTC", "run_once", oldOnce, now, 720)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if missed.ShouldRun || !missed.Missed || !missed.DisableAfter {
+		t.Fatalf("expected missed once plan, got %+v", missed)
 	}
 }

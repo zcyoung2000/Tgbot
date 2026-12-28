@@ -823,3 +823,198 @@ func TestDailyUsageReturnsFilledAscendingSeries(t *testing.T) {
 		t.Fatalf("buckets not ascending: first=%s last=%s", days[0].Date, last.Date)
 	}
 }
+
+func TestMigrateV2ToV3PreservesDataAndAddsFTS(t *testing.T) {
+	dir := t.TempDir()
+	db, err := sql.Open("sqlite", filepath.Join(dir, "conversation.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2 := `
+		CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, role TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL, update_id INTEGER UNIQUE);
+		CREATE INDEX messages_created_at ON messages(created_at);
+		CREATE TABLE state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+		CREATE TABLE jobs (
+			id INTEGER PRIMARY KEY AUTOINCREMENT, update_id INTEGER UNIQUE, chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, text TEXT NOT NULL,
+			kind TEXT NOT NULL DEFAULT 'provider_turn' CHECK(kind IN ('provider_turn','reminder_delivery')),
+			source TEXT NOT NULL DEFAULT 'telegram' CHECK(source IN ('telegram','schedule')),
+			source_key TEXT NOT NULL UNIQUE, schedule_run_id INTEGER NOT NULL DEFAULT 0, answer TEXT NOT NULL DEFAULT '', files TEXT NOT NULL DEFAULT '[]',
+			usage TEXT NOT NULL DEFAULT 'null', progress_message_id INTEGER NOT NULL DEFAULT 0, delivered INTEGER NOT NULL DEFAULT 0,
+			status TEXT NOT NULL CHECK(status IN ('queued','steering','steered','running','completed','failed','cancelled','interrupted')),
+			error TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+			delivery_text_parts INTEGER NOT NULL DEFAULT 0, delivery_rich_parts INTEGER NOT NULL DEFAULT 0,
+			delivery_rich_documents_sent INTEGER NOT NULL DEFAULT 0, delivery_files_sent INTEGER NOT NULL DEFAULT 0,
+			steer_confirmed INTEGER NOT NULL DEFAULT 0, recovery_provider TEXT NOT NULL DEFAULT '', recovery_model TEXT NOT NULL DEFAULT '',
+			recovery_account_id TEXT NOT NULL DEFAULT '', recovery_cursor TEXT NOT NULL DEFAULT '', recovery_count INTEGER NOT NULL DEFAULT 0,
+			delivery_attempts INTEGER NOT NULL DEFAULT 0, delivery_retry_at TEXT NOT NULL DEFAULT '', delivery_error TEXT NOT NULL DEFAULT ''
+		);
+		CREATE TABLE scheduled_tasks (
+			id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL, schedule_kind TEXT NOT NULL,
+			schedule_spec TEXT NOT NULL, timezone TEXT NOT NULL, next_run_at TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+			misfire_policy TEXT NOT NULL DEFAULT 'run_once', overlap_policy TEXT NOT NULL DEFAULT 'skip',
+			created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+		);
+		CREATE TABLE scheduled_runs (
+			id TEXT PRIMARY KEY, task_id TEXT NOT NULL, occurrence_key TEXT NOT NULL, scheduled_at TEXT NOT NULL,
+			task_name TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL,
+			status TEXT NOT NULL CHECK(status IN ('queued','running','completed','failed','cancelled','skipped','interrupted')),
+			job_id INTEGER NOT NULL DEFAULT 0, started_at TEXT NOT NULL DEFAULT '', finished_at TEXT NOT NULL DEFAULT '',
+			error TEXT NOT NULL DEFAULT '', delivery_status TEXT NOT NULL DEFAULT 'pending',
+			created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(task_id, occurrence_key)
+		);
+		INSERT INTO messages(role, content, created_at, update_id) VALUES ('user', 'deploy production server', '2026-12-28T00:00:00Z', 1);
+		INSERT INTO jobs(update_id, chat_id, message_id, text, source_key, status, created_at, updated_at) VALUES (1, 42, 1, 'deploy production server', 'telegram:1', 'completed', '2026-12-28T00:00:00Z', '2026-12-28T00:00:00Z');
+		INSERT INTO scheduled_tasks(id, name, kind, payload, schedule_kind, schedule_spec, timezone, next_run_at, enabled, created_at, updated_at) VALUES ('t1', 'Check', 'agent_turn', 'ping', 'interval', '1h', 'UTC', '2026-12-29T00:00:00Z', 1, '2026-12-28T00:00:00Z', '2026-12-28T00:00:00Z');
+		PRAGMA user_version = 2;
+	`
+	if _, err := db.Exec(v2); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	hits, err := s.SearchMessages(ctx, "production", 10)
+	if err != nil || len(hits) != 1 || !strings.Contains(hits[0].Content, "production") {
+		t.Fatalf("expected migrated FTS hit, got %+v, err=%v", hits, err)
+	}
+	task, found, err := s.GetScheduledTask(ctx, "t1")
+	if err != nil || !found || !task.IsolatedSession || task.CatchUpMaxMinutes != 720 {
+		t.Fatalf("migrated task defaults wrong: %+v found=%v err=%v", task, found, err)
+	}
+}
+
+func TestSearchMessagesSupportsEnglishCJKAndShortFallback(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	_ = s.AddMessage(ctx, "user", "部署东京服务器并配置隧道")
+	_ = s.AddMessage(ctx, "assistant", "Completed Kubernetes deployment check")
+
+	for _, tc := range []struct {
+		query string
+		want  int
+	}{
+		{"东京服务器", 1},
+		{"东京", 1},
+		{"Kubernetes", 1},
+		{"missingword", 0},
+	} {
+		hits, err := s.SearchMessages(ctx, tc.query, 10)
+		if err != nil || len(hits) != tc.want {
+			t.Fatalf("SearchMessages(%q) = %d hits (%v), want %d", tc.query, len(hits), err, tc.want)
+		}
+	}
+	if err := s.ClearConversation(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if hits, err := s.SearchMessages(ctx, "Kubernetes", 10); err != nil || len(hits) != 0 {
+		t.Fatalf("expected cleared FTS results, got %+v, err=%v", hits, err)
+	}
+}
+
+func TestProfileRevisionsCapAt30AndSkipDuplicates(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	id1, err := s.SaveProfileRevision(ctx, "soul", "v0", "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	idDup, err := s.SaveProfileRevision(ctx, "soul", "v0", "owner")
+	if err != nil || idDup != id1 {
+		t.Fatalf("duplicate revision created new id: %d vs %d, err=%v", idDup, id1, err)
+	}
+	for i := 1; i <= 35; i++ {
+		if _, err := s.SaveProfileRevision(ctx, "soul", "v"+string(rune('a'+(i%26)))+time.Now().String(), "owner"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	revs, err := s.ListProfileRevisions(ctx, "soul", 50)
+	if err != nil || len(revs) != 30 {
+		t.Fatalf("expected 30 retained revisions, got %d, err=%v", len(revs), err)
+	}
+}
+
+func TestScheduledTaskBackoffIsolatedRunNowAndWebhooks(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	task := ScheduledTask{
+		ID: "iso-1", Name: "Hourly Audit", Kind: "agent_turn", Payload: "audit",
+		ScheduleKind: "interval", ScheduleSpec: "1h", Timezone: "UTC",
+		NextRunAt: now.Add(time.Hour).Format(time.RFC3339Nano), Enabled: true,
+		IsolatedSession: true, SilentIfEmpty: true, Model: "cheap-model",
+	}
+	if err := s.CreateScheduledTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 3; i++ {
+		n, until, alert, err := s.RecordScheduledTaskOutcome(ctx, task.ID, false, "", now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i < 3 && (n != i || until != "" || alert) {
+			t.Fatalf("failure %d: n=%d until=%q alert=%v", i, n, until, alert)
+		}
+		if i == 3 && (n != 3 || until == "" || !alert) {
+			t.Fatalf("failure 3 should trigger 1h backoff & alert: n=%d until=%q alert=%v", n, until, alert)
+		}
+	}
+	n, until, alert, err := s.RecordScheduledTaskOutcome(ctx, task.ID, false, "", now)
+	if err != nil || n != 4 || alert || !strings.Contains(until, "16:00:00") {
+		t.Fatalf("failure 4 should trigger 4h backoff without re-alert: n=%d until=%q alert=%v err=%v", n, until, alert, err)
+	}
+	// Run now resets backoff and creates an isolated job without altering next_run_at.
+	run, job, err := s.TriggerScheduledTaskNow(ctx, task.ID, 42, "run-now-1", "")
+	if err != nil || !job.Isolated || job.ModelOverride != "cheap-model" || !job.SilentIfEmpty || run.JobID != job.ID {
+		t.Fatalf("TriggerScheduledTaskNow = run:%+v job:%+v err:%v", run, job, err)
+	}
+	_, _ = s.StartJobWithRecovery(ctx, job.ID, "codex", "cheap-model", "", nil)
+	if err := s.CompleteJob(ctx, job.ID, "isolated answer", nil, json.RawMessage(`{"InputTokens":10,"OutputTokens":5,"Cost":0.5}`), "completed", "", "provider_cursor_codex", json.RawMessage(`"iso-cursor"`)); err != nil {
+		t.Fatal(err)
+	}
+	msgs, _ := s.RecentMessages(ctx, 10)
+	if len(msgs) != 0 {
+		t.Fatalf("isolated job polluted main messages: %+v", msgs)
+	}
+	var cursor string
+	if found, _ := s.GetState(ctx, "provider_cursor_codex", &cursor); found {
+		t.Fatalf("isolated job overwrote main cursor: %q", cursor)
+	}
+	day, month, err := s.UsageDayAndMonth(ctx, time.Now().UTC())
+	if err != nil || day.Turns != 1 || month.Cost < 0.49 {
+		t.Fatalf("UsageDayAndMonth = day:%+v month:%+v err:%v", day, month, err)
+	}
+
+	hook := Webhook{ID: "wh-1", Name: "CI Hook", Secret: "sec-1", PromptTemplate: "Check {{event}}", Model: "mini", Enabled: true}
+	if err := s.CreateWebhook(ctx, hook); err != nil {
+		t.Fatal(err)
+	}
+	whJob, err := s.EnqueueWebhookJob(ctx, hook, 42, "webhook:1", "Check push")
+	if err != nil || whJob.Source != "webhook" || !whJob.Isolated || whJob.ModelOverride != "mini" {
+		t.Fatalf("EnqueueWebhookJob = %+v, %v", whJob, err)
+	}
+	gotHook, found, err := s.GetWebhook(ctx, "wh-1")
+	if err != nil || !found || gotHook.TriggerCount != 1 {
+		t.Fatalf("webhook trigger count = %+v found=%v err=%v", gotHook, found, err)
+	}
+	if ok, err := s.DeleteWebhook(ctx, "wh-1"); err != nil || !ok {
+		t.Fatalf("DeleteWebhook = %v %v", ok, err)
+	}
+}

@@ -2,6 +2,7 @@ package antigravity
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -215,9 +217,20 @@ func acpValueText(value any) string {
 	return ""
 }
 
+type acpActiveTurn struct {
+	mu       sync.Mutex
+	conn     *acp.ClientSideConnection
+	session  acp.SessionId
+	turnCtx  context.Context
+	canSteer bool
+	settled  bool
+	wg       sync.WaitGroup
+}
+
 type Provider struct {
 	mu         sync.Mutex
 	current    *exec.Cmd
+	active     *acpActiveTurn
 	geminiHome string
 }
 
@@ -227,6 +240,69 @@ func (p *Provider) Stop() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return provider.KillCommand(p.current)
+}
+
+func (p *Provider) Steer(_ context.Context, text string) provider.SteerOutcome {
+	guidance := strings.TrimSpace(text)
+	if guidance == "" {
+		return provider.SteerRefused
+	}
+	p.mu.Lock()
+	active := p.active
+	p.mu.Unlock()
+	if active == nil {
+		return provider.SteerRefused
+	}
+	active.mu.Lock()
+	if !active.canSteer || active.settled || active.conn == nil || active.turnCtx.Err() != nil {
+		active.mu.Unlock()
+		return provider.SteerRefused
+	}
+	conn := active.conn
+	session := active.session
+	turnCtx := active.turnCtx
+	active.wg.Add(1)
+	active.mu.Unlock()
+	go func() {
+		defer active.wg.Done()
+		_, _ = conn.Prompt(turnCtx, acp.PromptRequest{
+			SessionId: session,
+			Prompt:    []acp.ContentBlock{acp.TextBlock(guidance)},
+		})
+	}()
+	return provider.SteerAccepted
+}
+
+func semverAtLeast(version string, wantMajor, wantMinor, wantPatch int) bool {
+	v := strings.TrimPrefix(strings.TrimSpace(version), "v")
+	if v == "" {
+		return false
+	}
+	// Strip pre-release or build metadata.
+	if idx := strings.IndexAny(v, "-+"); idx >= 0 {
+		v = v[:idx]
+	}
+	parts := strings.Split(v, ".")
+	if len(parts) < 2 {
+		return false
+	}
+	major, err1 := strconv.Atoi(parts[0])
+	minor, err2 := strconv.Atoi(parts[1])
+	patch := 0
+	var err3 error
+	if len(parts) >= 3 {
+		patch, err3 = strconv.Atoi(parts[2])
+	}
+	if err1 != nil || err2 != nil || err3 != nil {
+		return false
+	}
+	if major != wantMajor {
+		return major > wantMajor
+	}
+	if minor != wantMinor {
+		return minor > wantMinor
+	}
+	return patch >= wantPatch
 }
 
 func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent provider.EventHandler) (provider.TurnResult, error) {
@@ -273,15 +349,19 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 	if system != "" && initialize.AgentCapabilities.SessionCapabilities.SystemPrompt != nil {
 		systemPrompt = &acp.SystemPrompt{Mode: acp.SystemPromptModeAppend, Content: []acp.ContentBlock{acp.TextBlock(system)}}
 	}
+	mcpServers, serverErr := acpMCPServers(in.MCPServers)
+	if serverErr != nil {
+		return provider.TurnResult{}, stopAndWait(cmd, serverErr)
+	}
 	var session acp.SessionId
 	var old string
 	var configOptions []acp.SessionConfigOption
-	if len(in.Cursor) > 0 {
+	if !in.Ephemeral && len(in.Cursor) > 0 {
 		_ = json.Unmarshal(in.Cursor, &old)
 	}
 	resumed := false
-	if old != "" && initialize.AgentCapabilities.SessionCapabilities.Resume != nil {
-		resumedSession, resumeErr := connection.ResumeSession(ctx, acp.ResumeSessionRequest{SessionId: acp.SessionId(old), Cwd: in.CWD, SystemPrompt: systemPrompt})
+	if !in.Ephemeral && old != "" && initialize.AgentCapabilities.SessionCapabilities.Resume != nil {
+		resumedSession, resumeErr := connection.ResumeSession(ctx, acp.ResumeSessionRequest{SessionId: acp.SessionId(old), Cwd: in.CWD, McpServers: mcpServers, SystemPrompt: systemPrompt})
 		if resumeErr == nil {
 			session = acp.SessionId(old)
 			configOptions = resumedSession.ConfigOptions
@@ -291,10 +371,6 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 		}
 	}
 	if !resumed {
-		mcpServers, serverErr := acpMCPServers(in.MCPServers)
-		if serverErr != nil {
-			return provider.TurnResult{}, stopAndWait(cmd, serverErr)
-		}
 		created, createErr := connection.NewSession(ctx, acp.NewSessionRequest{Cwd: in.CWD, McpServers: mcpServers, SystemPrompt: systemPrompt})
 		if createErr != nil {
 			return provider.TurnResult{}, stopAndWait(cmd, fmt.Errorf("create Antigravity session: %w", createErr))
@@ -302,8 +378,11 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 		session = created.SessionId
 		configOptions = created.ConfigOptions
 	}
-	cursor, _ := json.Marshal(session)
-	in.CheckpointCursor(cursor)
+	var cursor json.RawMessage
+	if !in.Ephemeral {
+		cursor, _ = json.Marshal(session)
+		in.CheckpointCursor(cursor)
+	}
 	if in.Model != "" {
 		if err := setModel(ctx, connection, session, configOptions, in.Model); err != nil {
 			return provider.TurnResult{}, stopAndWait(cmd, err)
@@ -314,11 +393,40 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 		if systemPrompt == nil && system != "" {
 			prompt = "System instructions:\n" + system + "\n\n" + prompt
 		}
-		if in.History != "" {
+		if !in.Ephemeral && in.History != "" {
 			prompt = "Conversation so far:\n" + in.History + "\n\nCurrent message:\n" + prompt
 		}
 	}
-	turn, err := connection.Prompt(ctx, acp.PromptRequest{SessionId: session, Prompt: []acp.ContentBlock{acp.TextBlock(prompt)}})
+	blocks := []acp.ContentBlock{acp.TextBlock(prompt)}
+	if len(in.Images) > 0 && initialize.AgentCapabilities.PromptCapabilities.Image {
+		blocks = append(blocks, acpImageBlocks(in.Images)...)
+	}
+	canSteer := initialize.AgentInfo != nil && semverAtLeast(initialize.AgentInfo.Version, 1, 5, 0)
+	active := &acpActiveTurn{
+		conn:     connection,
+		session:  session,
+		turnCtx:  ctx,
+		canSteer: canSteer,
+	}
+	p.mu.Lock()
+	p.active = active
+	p.mu.Unlock()
+	defer func() {
+		active.mu.Lock()
+		active.settled = true
+		active.mu.Unlock()
+		p.mu.Lock()
+		if p.active == active {
+			p.active = nil
+		}
+		p.mu.Unlock()
+	}()
+	turn, err := connection.Prompt(ctx, acp.PromptRequest{SessionId: session, Prompt: blocks})
+	// Drain any in-flight steer prompts before closing stdin.
+	active.wg.Wait()
+	active.mu.Lock()
+	active.settled = true
+	active.mu.Unlock()
 	if err != nil {
 		return provider.TurnResult{}, stopAndWait(cmd, fmt.Errorf("Antigravity prompt: %w", err))
 	}
@@ -359,6 +467,26 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 		usage.CostIsCumulative = true
 	}
 	return provider.TurnResult{Text: answerText, Cursor: cursor, Usage: usage}, nil
+}
+
+func acpImageBlocks(images []provider.ImageAttachment) []acp.ContentBlock {
+	const maxImageBytes = 10 * 1024 * 1024
+	var blocks []acp.ContentBlock
+	for _, img := range images {
+		if img.Path == "" || img.MimeType == "" {
+			continue
+		}
+		info, err := os.Stat(img.Path)
+		if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxImageBytes {
+			continue
+		}
+		data, err := os.ReadFile(img.Path)
+		if err != nil {
+			continue
+		}
+		blocks = append(blocks, acp.ImageBlock(base64.StdEncoding.EncodeToString(data), img.MimeType))
+	}
+	return blocks
 }
 
 func acpMCPServers(servers []provider.MCPServer) ([]acp.McpServer, error) {

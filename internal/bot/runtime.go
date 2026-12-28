@@ -33,10 +33,12 @@ import (
 	"tgbot/internal/provider/codebuddy"
 	"tgbot/internal/provider/codex"
 	"tgbot/internal/provider/pi"
+	"tgbot/internal/scheduletool"
 	"tgbot/internal/sendfile"
 	"tgbot/internal/skill"
 	"tgbot/internal/store"
 	"tgbot/internal/transcribe"
+	"tgbot/internal/tts"
 )
 
 type Runtime struct {
@@ -48,6 +50,13 @@ type Runtime struct {
 	skillStore          *skill.Store
 	globalSkills        *skill.Store
 	transcriber         transcribe.Transcriber
+	synthesizer         tts.Synthesizer
+	globalUsageCaps     config.UsageCapsConfig
+	globalLoopGuard     config.LoopGuardConfig
+	staggerMu           sync.Mutex
+	staggerUntil        map[string]time.Time
+	catchUpStagger      time.Duration
+	bgWg                sync.WaitGroup
 	queue               chan store.Job
 	scheduleWake        chan struct{}
 	provider            provider.Provider
@@ -126,6 +135,9 @@ func NewRuntime(cfg config.BotConfig, dataRoot, configPath string, opts ...Runti
 	}
 	if _, err := installTool(root, "tgbot-skill"); err != nil {
 		return nil, fmt.Errorf("install Skill management tool: %w", err)
+	}
+	if _, err := installTool(root, "tgbot-schedule"); err != nil {
+		return nil, fmt.Errorf("install schedule management tool: %w", err)
 	}
 	if cfg.Manager {
 		if _, err := installTool(root, "tgbot-manager"); err != nil {
@@ -207,6 +219,8 @@ func NewRuntime(cfg config.BotConfig, dataRoot, configPath string, opts ...Runti
 		skillStore:          skillStore,
 		globalSkills:        globalSkills,
 		transcriber:         transcribe.FromEnv(),
+		synthesizer:         tts.FromEnv(),
+		catchUpStagger:      15 * time.Second,
 		queue:               make(chan store.Job, 128),
 		scheduleWake:        make(chan struct{}, 1),
 		provider:            providerInstance,
@@ -310,6 +324,7 @@ func (r *Runtime) Close() {
 	r.providerMu.Lock()
 	_ = r.provider.Stop()
 	r.providerMu.Unlock()
+	r.bgWg.Wait()
 	_ = r.store.Close()
 }
 
@@ -487,11 +502,15 @@ func (r *Runtime) handleUpdate(ctx context.Context, _ *tg.Bot, update *models.Up
 		text = strings.TrimSpace(m.Caption)
 	}
 	hasMedia := m.Document != nil || len(m.Photo) > 0
+	var images []store.ImageAttachment
 	if hasMedia {
-		path, fileErr := r.receiveFile(ctx, m, update.ID)
+		path, imgMime, fileErr := r.receiveFileWithMime(ctx, m, update.ID)
 		if fileErr != nil {
 			_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("I could not receive that file: "+r.redact(fileErr.Error())), nil)
 			return
+		}
+		if imgMime != "" {
+			images = append(images, store.ImageAttachment{Path: path, MimeType: imgMime})
 		}
 		if text != "" {
 			text += "\n\n"
@@ -678,6 +697,19 @@ func (r *Runtime) handleUpdate(ctx context.Context, _ *tg.Bot, update *models.Up
 			_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage(response), nil)
 			return
 		case "/memory":
+			if len(fields) >= 3 && strings.EqualFold(fields[1], "auto") {
+				switch strings.ToLower(fields[2]) {
+				case "on", "true", "1":
+					_ = r.SetAutoMemory(ctx, true)
+					_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("Auto memory capture enabled."), nil)
+				case "off", "false", "0":
+					_ = r.SetAutoMemory(ctx, false)
+					_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("Auto memory capture disabled."), nil)
+				default:
+					_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("Usage: /memory auto on|off"), nil)
+				}
+				return
+			}
 			if len(fields) > 1 && fields[1] == "add" {
 				rest := strings.TrimSpace(strings.TrimPrefix(text, fields[0]))
 				entry := strings.TrimSpace(strings.TrimPrefix(rest, "add"))
@@ -685,6 +717,7 @@ func (r *Runtime) handleUpdate(ctx context.Context, _ *tg.Bot, update *models.Up
 					_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("Usage: /memory add <durable fact or preference, up to 4000 characters>"), nil)
 					return
 				}
+				r.saveMemoryRevision(ctx, "telegram")
 				file, err := os.OpenFile(filepath.Join(r.dataDir, "MEMORY.md"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 				if err == nil {
 					_, err = fmt.Fprintf(file, "\n- %s\n", strings.ReplaceAll(entry, "\n", " "))
@@ -700,11 +733,35 @@ func (r *Runtime) handleUpdate(ctx context.Context, _ *tg.Bot, update *models.Up
 				}
 				return
 			}
-			_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("Long-term memory file: "+filepath.Join(r.dataDir, "MEMORY.md")+"\nAdd an entry with /memory add <text>."), nil)
+			_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage(fmt.Sprintf("Long-term memory file: %s\nAuto capture: %t\nCommands: /memory add <text>, /memory auto on|off", filepath.Join(r.dataDir, "MEMORY.md"), r.autoMemoryEnabled(ctx))), nil)
+			return
+		case "/voice":
+			if len(fields) == 1 || strings.EqualFold(fields[1], "status") {
+				backend := "disabled (set TGBOT_TTS_PROVIDER)"
+				if r.synthesizer != nil {
+					backend = r.synthesizer.Name()
+				}
+				_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage(fmt.Sprintf("Voice reply: %t\nTTS backend: %s\nUsage: /voice on|off", r.voiceReplyEnabled(ctx), backend)), nil)
+				return
+			}
+			switch strings.ToLower(fields[1]) {
+			case "on", "true", "1":
+				if r.synthesizer == nil {
+					_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("TTS is not configured. Set TGBOT_TTS_PROVIDER (openai, fish, or macos) first."), nil)
+					return
+				}
+				_ = r.SetVoiceReply(ctx, true)
+				_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("Voice replies enabled ("+r.synthesizer.Name()+")."), nil)
+			case "off", "false", "0":
+				_ = r.SetVoiceReply(ctx, false)
+				_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("Voice replies disabled."), nil)
+			default:
+				_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("Usage: /voice [on|off|status]"), nil)
+			}
 			return
 		}
 	}
-	job, inserted, err := r.store.Enqueue(ctx, update.ID, m.Chat.ID, m.ID, text)
+	job, inserted, err := r.store.EnqueueWithImages(ctx, update.ID, m.Chat.ID, m.ID, text, images)
 	if err != nil {
 		slog.Error("persist incoming message", "bot", r.config.ID, "error", err)
 		_, _ = r.sendRichMessage(ctx, m.Chat.ID, plainRichMessage("I could not save this message. Please try again."), nil)
@@ -793,8 +850,22 @@ func (r *Runtime) processQueue(ctx context.Context) {
 			} else if selected == "antigravity" {
 				agyAccountID = r.safeAntigravityAccount(ctx)
 			}
+			if job.ModelOverride != "" && job.RecoveryCount == 0 {
+				model = job.ModelOverride
+			}
+			if blocked, capMsg := r.checkUsageCapBeforeTurn(ctx, job); blocked {
+				r.laneMu.Lock()
+				started, startErr := r.store.StartJobWithRecovery(ctx, job.ID, selected, model, agyAccountID, nil)
+				r.laneMu.Unlock()
+				if startErr == nil && started {
+					r.finishJob(ctx, job, "Usage cap reached: "+capMsg, nil, nil, "failed", capMsg, "", nil)
+				}
+				continue
+			}
 			var recoveryCursor json.RawMessage
-			if job.RecoveryCount > 0 {
+			if job.Isolated {
+				recoveryCursor = nil
+			} else if job.RecoveryCount > 0 {
 				recoveryCursor = job.RecoveryCursor
 			} else if found, stateErr := r.store.GetState(ctx, providerCursorKey(selected, agyAccountID), &recoveryCursor); stateErr != nil {
 				slog.Warn("read provider cursor before turn", "bot", r.config.ID, "provider", selected, "error", stateErr)
@@ -875,8 +946,25 @@ func (r *Runtime) processQueue(ctx context.Context) {
 			} else {
 				slog.Warn("send progress message", "bot", r.config.ID, "job", job.ID, "error", r.redact(progressErr.Error()))
 			}
+			unattended := job.Source == "schedule" || job.Source == "webhook"
+			var loopReason atomic.Value
+			guard := newLoopGuard(r.effectiveLoopGuard(), unattended, func(note string) {
+				r.activeMu.Lock()
+				st := r.activeSteerer
+				r.activeMu.Unlock()
+				if st != nil {
+					steerCtx, steerCancel := context.WithTimeout(turnCtx, 5*time.Second)
+					_ = st.Steer(steerCtx, note)
+					steerCancel()
+				}
+				r.publishEvent(LiveEvent{Type: "status", JobID: job.ID, Action: "Loop guard steer", Message: note})
+			}, func(reason string) {
+				loopReason.Store(reason)
+				turnCancel()
+			})
 			answer, cursor, usage, turnErr := r.handleMessage(turnCtx, job, selected, model, agyAccountID, func(event provider.Event) {
 				progressState.observe(event)
+				guard.observe(event)
 				action := progressAction(event.Tool)
 				if event.Kind == "status" {
 					if st := progressStatus(event.Text); st != "" {
@@ -915,7 +1003,13 @@ func (r *Runtime) processQueue(ctx context.Context) {
 			}
 			status, failure := "completed", ""
 			files := []string(nil)
-			if stopReq.Load() {
+			if guard.wasStopped() {
+				reason, _ := loopReason.Load().(string)
+				if reason == "" {
+					reason = "stopped by loop guard"
+				}
+				status, failure, answer = "failed", reason, "Error: "+reason
+			} else if stopReq.Load() {
 				status, failure, answer = "cancelled", "stopped by owner", "Task stopped by owner."
 			} else if errors.Is(turnCtx.Err(), context.DeadlineExceeded) {
 				failure = fmt.Sprintf("task timed out after %s", turnTimeout)
@@ -923,18 +1017,60 @@ func (r *Runtime) processQueue(ctx context.Context) {
 			} else if turnCtx.Err() != nil {
 				status, failure, answer = "cancelled", "stopped by owner", "Task stopped by owner."
 			} else if turnErr != nil {
-				failure = r.redact(turnErr.Error())
+				var pe *provider.ProviderError
+				if errors.As(turnErr, &pe) {
+					failure = r.redact(pe.FriendlyMessage(selected))
+				} else {
+					failure = r.redact(turnErr.Error())
+				}
 				status, answer = "failed", "Error: "+failure
 			} else {
 				answer, files = extractFileMarkers(answer)
 			}
 			cursorKey := ""
-			if turnErr == nil && turnCtx.Err() == nil {
+			if turnErr == nil && turnCtx.Err() == nil && !job.Isolated {
 				cursorKey = providerCursorKey(selected, agyAccountID)
 			}
 			turnCancel()
-			r.finishJob(ctx, job, answer, files, usage, status, failure, cursorKey, cursor)
+			if status == "completed" && job.SilentIfEmpty && isSilentReply(answer) {
+				var usageJSON json.RawMessage
+				if usage != nil {
+					usageJSON, _ = json.Marshal(usage)
+				}
+				_ = r.store.MarkJobSilent(ctx, job.ID, job.TaskID, answer, usageJSON)
+				if job.ProgressMessageID > 0 {
+					_ = r.telegramRequest(ctx, job.ChatID, func(requestCtx context.Context) error {
+						_, deleteErr := r.telegram.DeleteMessage(requestCtx, &tg.DeleteMessageParams{ChatID: job.ChatID, MessageID: job.ProgressMessageID})
+						return deleteErr
+					})
+				}
+				r.clearActive(job.ID)
+				r.publishEvent(LiveEvent{Type: "turn_end", JobID: job.ID, Status: "silent", Message: job.TaskName})
+				r.checkUsageCapAfterTurn(ctx)
+				continue
+			}
+			deliveredAnswer := answer
+			if status == "completed" && job.Isolated {
+				if job.Source == "schedule" && job.TaskName != "" {
+					deliveredAnswer = "[Schedule: " + job.TaskName + "]\n\n" + answer
+				} else if job.Source == "webhook" && job.TaskName != "" {
+					deliveredAnswer = "[Webhook: " + job.TaskName + "]\n\n" + answer
+				}
+			}
+			r.finishJob(ctx, job, deliveredAnswer, files, usage, status, failure, cursorKey, cursor)
 			r.clearActive(job.ID)
+			if job.Source == "schedule" && job.TaskID != "" {
+				n, until, shouldAlert, outcomeErr := r.store.RecordScheduledTaskOutcome(ctx, job.TaskID, status == "completed", answer, time.Now().UTC())
+				if outcomeErr == nil && shouldAlert && r.telegram != nil && r.config.OwnerID > 0 {
+					alertMsg := fmt.Sprintf("Schedule %q (%s) failed %d consecutive times and entered backoff until %s. Pause, fix, or resume it in /schedule or the Dashboard.", job.TaskName, job.TaskID, n, until)
+					_, _ = r.sendRichMessage(ctx, r.config.OwnerID, plainRichMessage(alertMsg), nil)
+				}
+			}
+			r.checkUsageCapAfterTurn(ctx)
+			if status == "completed" && job.Source == "telegram" && !job.Isolated {
+				r.maybeSendVoiceReply(ctx, job.ChatID, answer)
+				r.maybeCaptureMemory(ctx, job.ChatID, job.Text, answer)
+			}
 			r.publishEvent(LiveEvent{Type: "turn_end", JobID: job.ID, Status: status, Message: shortLabel(failure, 120)})
 		}
 	}
@@ -942,32 +1078,35 @@ func (r *Runtime) processQueue(ctx context.Context) {
 
 func (r *Runtime) handleMessage(ctx context.Context, item store.Job, selected, model, agyAccountID string, onEvent func(provider.Event)) (string, json.RawMessage, *provider.Usage, error) {
 	startedAt := time.Now()
-	summary, history, err := r.store.ContextForJob(ctx, item, 20)
-	if err != nil {
-		return "", nil, nil, err
-	}
-	var contextText strings.Builder
-	if summary != "" {
-		fmt.Fprintf(&contextText, "Earlier conversation summary:\n%s\n", summary)
-	}
-	for _, message := range history {
-		fmt.Fprintf(&contextText, "%s: %s\n", message.Role, truncateHead(message.Content, 3000))
+	var boundedHistory string
+	var cursor json.RawMessage
+	if !item.Isolated {
+		summary, history, err := r.store.ContextForJob(ctx, item, 20)
+		if err != nil {
+			return "", nil, nil, err
+		}
+		var contextText strings.Builder
+		if summary != "" {
+			fmt.Fprintf(&contextText, "Earlier conversation summary:\n%s\n", summary)
+		}
+		for _, message := range history {
+			fmt.Fprintf(&contextText, "%s: %s\n", message.Role, truncateHead(message.Content, 3000))
+		}
+		boundedHistory = truncateText(contextText.String(), 18000)
+		if item.RecoveryCount > 0 {
+			cursor = item.RecoveryCursor
+		} else {
+			_, err = r.store.GetState(ctx, providerCursorKey(selected, agyAccountID), &cursor)
+			if err != nil {
+				return "", nil, nil, fmt.Errorf("read provider cursor: %w", err)
+			}
+		}
 	}
 	memory, err := os.ReadFile(filepath.Join(r.dataDir, "MEMORY.md"))
 	if err != nil {
 		return "", nil, nil, fmt.Errorf("read Bot memory: %w", err)
 	}
 	boundedMemory := truncateText(string(memory), 6000)
-	boundedHistory := truncateText(contextText.String(), 18000)
-	var cursor json.RawMessage
-	if item.RecoveryCount > 0 {
-		cursor = item.RecoveryCursor
-	} else {
-		_, err = r.store.GetState(ctx, providerCursorKey(selected, agyAccountID), &cursor)
-		if err != nil {
-			return "", nil, nil, fmt.Errorf("read provider cursor: %w", err)
-		}
-	}
 	r.providerMu.Lock()
 	activeProvider := r.provider
 	r.providerMu.Unlock()
@@ -982,19 +1121,29 @@ func (r *Runtime) handleMessage(ctx context.Context, item store.Job, selected, m
 	if err := r.ensureSkillStore(); err != nil {
 		return "", nil, nil, err
 	}
-	if err := skill.NewLibrary(r.globalSkills, r.skillStore).SyncWorkspaceLinks(r.config.Workspace); err != nil {
+	disabledSkills, _ := skill.NewDisabledStore(r.dataDir).Load()
+	skillLib := skill.NewLibraryWithDisabled(r.globalSkills, r.skillStore, disabledSkills)
+	if err := skillLib.SyncWorkspaceLinks(r.config.Workspace); err != nil {
 		slog.Warn("sync native Skill links", "bot", r.config.ID, "error", r.redact(err.Error()))
 	}
-	skillSocket, stopSkillTool, err := skill.StartLibrary(ctx, skill.NewLibrary(r.globalSkills, r.skillStore))
+	skillSocket, stopSkillTool, err := skill.StartLibrary(ctx, skillLib)
 	if err != nil {
 		return "", nil, nil, fmt.Errorf("start Skill management tool: %w", err)
 	}
 	defer stopSkillTool()
-	skillPrompt, err := r.skillPrompt(selected)
+	scheduleSocket, stopScheduleTool, err := scheduletool.Start(ctx, r.store, r.botTimezone(), r.WakeScheduler, func(runCtx context.Context, taskID string) (store.ScheduledRun, error) {
+		return r.RunScheduledTaskNow(runCtx, taskID)
+	})
+	if err != nil {
+		return "", nil, nil, fmt.Errorf("start schedule management tool: %w", err)
+	}
+	defer stopScheduleTool()
+	skillPrompt, err := r.skillPrompt(selected, disabledSkills)
 	if err != nil {
 		return "", nil, nil, err
 	}
 	system += "\n\n" + skillPrompt
+	system += "\n\nUse tgbot-schedule list|show|create|pause|resume|delete|run|runs to manage this Bot's own scheduled reminders and agent tasks."
 	var managerSocket string
 	if r.config.Manager {
 		var stopManagerTool func()
@@ -1019,11 +1168,19 @@ func (r *Runtime) handleMessage(ctx context.Context, item store.Job, selected, m
 	if err != nil {
 		return "", nil, nil, err
 	}
-	mcpServers := make([]provider.MCPServer, 0, len(configuredMCPServers))
-	for _, item := range configuredMCPServers {
-		mcpServers = append(mcpServers, provider.MCPServer{Name: item.Name, Command: item.Command, Args: item.Args, Env: item.Env})
+	healthStore := mcpserver.NewHealthStore(r.dataDir)
+	activeMCPServers, newlyIsolated, _ := healthStore.EvaluateForTurn(ctx, configuredMCPServers)
+	if len(newlyIsolated) > 0 && r.telegram != nil && r.config.OwnerID > 0 {
+		for _, iso := range newlyIsolated {
+			msg := fmt.Sprintf("MCP server %q failed health check (%s: %s) and was temporarily isolated so future turns keep working. Use the Dashboard MCP tab to test or remove it.", iso.Name, iso.Status, iso.Error)
+			_, _ = r.sendRichMessage(ctx, r.config.OwnerID, plainRichMessage(msg), nil)
+		}
 	}
-	if selected == "antigravity" {
+	mcpServers := make([]provider.MCPServer, 0, len(activeMCPServers))
+	for _, srv := range activeMCPServers {
+		mcpServers = append(mcpServers, provider.MCPServer{Name: srv.Name, Command: srv.Command, Args: srv.Args, Env: srv.Env})
+	}
+	if selected == "antigravity" && !item.Isolated {
 		mcpStateKey := antigravityMCPConfigKey(agyAccountID)
 		var previousMCPHash string
 		found, stateErr := r.store.GetState(ctx, mcpStateKey, &previousMCPHash)
@@ -1045,8 +1202,23 @@ func (r *Runtime) handleMessage(ctx context.Context, item store.Job, selected, m
 		}
 	}
 	system += "\n\nWhen referring to a local file in your reply, use a Markdown link with the file path as its destination, such as [report.pdf](reports/report.pdf). Relative paths are resolved inside the configured workspace. Absolute local paths are allowed for files elsewhere on this machine. Wrap destinations containing spaces in angle brackets. Tgbot replaces valid local-file links with their labels and attaches the files as Telegram rich-message document blocks after the reply. Only link files that you verified are readable and present. Do not show raw local paths or put linked file paths in code spans. Use tgbot-send only when the owner asks you to send a file as a separate Telegram attachment."
+	if item.SilentIfEmpty {
+		system += "\n\nIf there is nothing new or actionable to report, reply with exactly [SILENT] and nothing else."
+	}
 	prompt := recoveryPrompt(item)
-	result, runErr := activeProvider.Turn(ctx, provider.TurnInput{Prompt: prompt, System: system, History: boundedHistory, Model: model, CWD: r.config.Workspace, Cursor: cursor, ToolPath: filepath.Dir(r.toolPath), SendSocket: socket, SkillSocket: skillSocket, ManagerSocket: managerSocket, MCPServers: mcpServers, AgentDir: agentDir, RequireResume: item.RecoveryCount > 0, OnCursor: func(cursor json.RawMessage) {
+	if item.RememberLastRun && item.TaskID != "" {
+		if task, found, taskErr := r.store.GetScheduledTask(ctx, item.TaskID); taskErr == nil && found && strings.TrimSpace(task.LastReport) != "" {
+			prompt = "[Previous run summary]:\n" + truncateHead(task.LastReport, 2000) + "\n\n" + prompt
+		}
+	}
+	var turnImages []provider.ImageAttachment
+	for _, img := range item.Images {
+		turnImages = append(turnImages, provider.ImageAttachment{Path: img.Path, MimeType: img.MimeType})
+	}
+	result, runErr := activeProvider.Turn(ctx, provider.TurnInput{Prompt: prompt, System: system, History: boundedHistory, Model: model, CWD: r.config.Workspace, Cursor: cursor, ToolPath: filepath.Dir(r.toolPath), SendSocket: socket, SkillSocket: skillSocket, ManagerSocket: managerSocket, ScheduleSocket: scheduleSocket, MCPServers: mcpServers, Images: turnImages, AgentDir: agentDir, RequireResume: item.RecoveryCount > 0, Ephemeral: item.Isolated, OnCursor: func(cursor json.RawMessage) {
+		if item.Isolated {
+			return
+		}
 		checkpointCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		if err := r.store.CheckpointJobCursor(checkpointCtx, item.ID, cursor); err != nil {
@@ -1087,8 +1259,17 @@ func recoveryPrompt(job store.Job) string {
 	return fmt.Sprintf("This task was interrupted by a Tgbot service restart. Resume the existing task from the current provider session and inspect the current workspace/state before taking action. Preserve and verify completed work, avoid repeating side effects such as creating resources or copying files that already exist, and continue only the unfinished steps. If the prior action's outcome is uncertain, inspect its result before retrying.\n\nOriginal request:\n%s", job.Text)
 }
 
-func (r *Runtime) skillPrompt(providerName string) (string, error) {
-	documents, err := skill.NewLibrary(r.globalSkills, r.skillStore).List()
+const (
+	maxSkillPromptItems = 100
+	maxSkillPromptBytes = 32000
+)
+
+func (r *Runtime) skillPrompt(providerName string, disabled ...map[string]bool) (string, error) {
+	var disabledMap map[string]bool
+	if len(disabled) > 0 {
+		disabledMap = disabled[0]
+	}
+	documents, err := skill.NewLibraryWithDisabled(r.globalSkills, r.skillStore, disabledMap).ListEnabled()
 	if err != nil {
 		return "", fmt.Errorf("list Bot skills: %w", err)
 	}
@@ -1106,15 +1287,33 @@ func (r *Runtime) skillPrompt(providerName string) (string, error) {
 		return prompt.String(), nil
 	}
 	prompt.WriteString("Current skills for this Bot:\n")
+	included := 0
 	for _, document := range documents {
 		storeDir := r.serviceDataDir
 		if document.Source == "bot" {
 			storeDir = r.dataDir
 		}
 		path := filepath.Join(storeDir, "skills", document.Name, "SKILL.md")
-		fmt.Fprintf(&prompt, "- %s [%s]: %s — %s\n", document.Name, document.Source, document.Description, path)
+		line := fmt.Sprintf("- %s [%s]: %s — %s\n", document.Name, document.Source, document.Description, path)
+		if included >= maxSkillPromptItems || prompt.Len()+len(line) > maxSkillPromptBytes {
+			omitted := len(documents) - included
+			slog.Warn("skill prompt index truncated", "bot", r.config.ID, "included", included, "omitted", omitted, "bytes", prompt.Len())
+			fmt.Fprintf(&prompt, "[Truncated: %d additional skills omitted; use tgbot-skill list to inspect all]\n", omitted)
+			break
+		}
+		prompt.WriteString(line)
+		included++
 	}
 	return prompt.String(), nil
+}
+
+func isSilentReply(answer string) bool {
+	trimmed := strings.TrimSpace(answer)
+	if trimmed == "" {
+		return true
+	}
+	upper := strings.ToUpper(trimmed)
+	return upper == "[SILENT]" || upper == "NOTHING_NEW" || upper == "NOTHING NEW"
 }
 
 func preparePiAgentProfile(botDataDir string) (string, error) {
@@ -1924,20 +2123,35 @@ func (r *Runtime) receiveAudioFile(ctx context.Context, message *models.Message,
 }
 
 func (r *Runtime) receiveFile(ctx context.Context, message *models.Message, updateID int64) (string, error) {
+	path, _, err := r.receiveFileWithMime(ctx, message, updateID)
+	return path, err
+}
+
+func (r *Runtime) receiveFileWithMime(ctx context.Context, message *models.Message, updateID int64) (string, string, error) {
 	fileID := ""
 	fileName := ""
 	fileSize := int64(0)
+	imgMime := ""
 	if message.Document != nil {
 		fileID = message.Document.FileID
 		fileName = filepath.Base(message.Document.FileName)
 		fileSize = message.Document.FileSize
+		switch strings.ToLower(strings.TrimSpace(message.Document.MimeType)) {
+		case "image/jpeg", "image/png", "image/webp", "image/gif":
+			imgMime = strings.ToLower(strings.TrimSpace(message.Document.MimeType))
+		}
 	} else if len(message.Photo) > 0 {
 		photo := message.Photo[len(message.Photo)-1]
 		fileID = photo.FileID
 		fileName = fmt.Sprintf("photo-%d.jpg", updateID)
 		fileSize = int64(photo.FileSize)
+		imgMime = "image/jpeg"
 	}
-	return r.downloadTelegramUpload(ctx, fileID, fileName, fileSize, updateID)
+	path, err := r.downloadTelegramUpload(ctx, fileID, fileName, fileSize, updateID)
+	if err != nil {
+		return "", "", err
+	}
+	return path, imgMime, nil
 }
 
 func (r *Runtime) downloadTelegramUpload(ctx context.Context, fileID, fileName string, fileSize, updateID int64) (string, error) {

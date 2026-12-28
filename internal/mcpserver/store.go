@@ -88,7 +88,7 @@ func (s *Store) lock() (io.Closer, error) {
 
 func isBlockedEnvReference(name string) bool {
 	switch name {
-	case "TGBOT_API_ID", "TGBOT_API_HASH", "TGBOT_SEND_SOCKET", "TGBOT_SKILL_SOCKET", "TGBOT_MANAGER_SOCKET":
+	case "TGBOT_API_ID", "TGBOT_API_HASH", "TGBOT_SEND_SOCKET", "TGBOT_SKILL_SOCKET", "TGBOT_MANAGER_SOCKET", "TGBOT_SCHEDULE_SOCKET":
 		return true
 	default:
 		return false

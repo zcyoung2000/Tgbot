@@ -33,6 +33,12 @@ type BotHandle interface {
 	RetryUndeliveredNow(ctx context.Context)
 	ClearConversationState(ctx context.Context, reset bool) (string, error)
 	WakeScheduler()
+	RunScheduledTaskNow(ctx context.Context, taskID string) (store.ScheduledRun, error)
+	UsageCapStatus(ctx context.Context) bot.UsageCapStatus
+	PreviewSystemPrompt(ctx context.Context) bot.PromptPreview
+	EnqueueWebhookJob(ctx context.Context, hook store.Webhook, sourceKey, prompt string) (store.Job, error)
+	SetAutoMemory(ctx context.Context, enabled bool) error
+	SetVoiceReply(ctx context.Context, enabled bool) error
 	SubscribeEvents() (<-chan bot.LiveEvent, func())
 	Store() *store.Store
 	DataDir() string

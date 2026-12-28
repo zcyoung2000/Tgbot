@@ -51,14 +51,14 @@ func (p *Provider) Stop() error {
 
 func (p *Provider) turnExecLegacy(ctx context.Context, in provider.TurnInput, onEvent provider.EventHandler) (provider.TurnResult, error) {
 	var previousCursor string
-	if len(in.Cursor) > 0 {
+	if !in.Ephemeral && len(in.Cursor) > 0 {
 		_ = json.Unmarshal(in.Cursor, &previousCursor)
 	}
 	prompt := in.Prompt
 	if in.System != "" {
 		prompt = in.System + "\n\n" + prompt
 	}
-	if in.History != "" && previousCursor == "" {
+	if !in.Ephemeral && in.History != "" && previousCursor == "" {
 		prompt = "Conversation so far:\n" + in.History + "\n\nUser: " + prompt
 	}
 	args := []string{"exec"}
@@ -151,7 +151,7 @@ func (p *Provider) turnExecLegacy(ctx context.Context, in provider.TurnInput, on
 		}
 		if event.Type == "thread.started" {
 			var values map[string]json.RawMessage
-			if json.Unmarshal(scanner.Bytes(), &values) == nil && len(values["thread_id"]) > 0 {
+			if !in.Ephemeral && json.Unmarshal(scanner.Bytes(), &values) == nil && len(values["thread_id"]) > 0 {
 				var id string
 				if json.Unmarshal(values["thread_id"], &id) == nil {
 					cursor, _ = json.Marshal(id)
@@ -326,6 +326,9 @@ func (p *Provider) turnExecLegacy(ctx context.Context, in provider.TurnInput, on
 		if onEvent != nil && message != "" {
 			onEvent(provider.Event{Kind: "error", Text: message})
 		}
+		if classified := classifyCodexError(message, "", !started); classified != nil {
+			return provider.TurnResult{}, classified
+		}
 		return provider.TurnResult{}, fmt.Errorf("codex failed: %w: %s", err, message)
 	}
 	if strings.TrimSpace(answer.String()) == "" {
@@ -333,9 +336,15 @@ func (p *Provider) turnExecLegacy(ctx context.Context, in provider.TurnInput, on
 			onEvent(provider.Event{Kind: "error", Text: lastError})
 		}
 		if lastError != "" {
+			if classified := classifyCodexError(lastError, "", !started); classified != nil {
+				return provider.TurnResult{}, classified
+			}
 			return provider.TurnResult{}, fmt.Errorf("codex failed: %s", lastError)
 		}
 		return provider.TurnResult{}, errors.New("codex returned no assistant text")
+	}
+	if in.Ephemeral {
+		cursor = nil
 	}
 	return provider.TurnResult{Text: answer.String(), Cursor: cursor, Usage: usage}, nil
 }

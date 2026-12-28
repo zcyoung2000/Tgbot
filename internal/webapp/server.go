@@ -1,7 +1,12 @@
 package webapp
 
 import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -102,23 +107,40 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/bots/{id}/schedules", s.handleCreateSchedule)
 	s.mux.HandleFunc("POST /api/bots/{id}/schedules/{sid}/pause", s.handlePauseSchedule)
 	s.mux.HandleFunc("POST /api/bots/{id}/schedules/{sid}/resume", s.handleResumeSchedule)
+	s.mux.HandleFunc("POST /api/bots/{id}/schedules/{sid}/run", s.handleRunScheduleNow)
 	s.mux.HandleFunc("DELETE /api/bots/{id}/schedules/{sid}", s.handleDeleteSchedule)
 	s.mux.HandleFunc("GET /api/bots/{id}/schedules/{sid}/runs", s.handleScheduleRuns)
 	s.mux.HandleFunc("POST /api/bots/{id}/schedules/runs/{runId}/cancel", s.handleCancelScheduleRun)
 
+	s.mux.HandleFunc("GET /api/bots/{id}/search", s.handleSearchMessages)
+	s.mux.HandleFunc("GET /api/bots/{id}/prompt-preview", s.handlePromptPreview)
+	s.mux.HandleFunc("PUT /api/bots/{id}/settings/auto-memory", s.handleSetAutoMemory)
+	s.mux.HandleFunc("PUT /api/bots/{id}/settings/voice", s.handleSetVoiceReply)
+
 	s.mux.HandleFunc("GET /api/bots/{id}/memory", s.handleGetMemory)
 	s.mux.HandleFunc("PUT /api/bots/{id}/memory", s.handlePutMemory)
+	s.mux.HandleFunc("GET /api/bots/{id}/memory/history", s.handleMemoryHistory)
+	s.mux.HandleFunc("POST /api/bots/{id}/memory/revert", s.handleRevertMemory)
 	s.mux.HandleFunc("GET /api/bots/{id}/soul", s.handleGetSoul)
 	s.mux.HandleFunc("PUT /api/bots/{id}/soul", s.handlePutSoul)
+	s.mux.HandleFunc("GET /api/bots/{id}/soul/history", s.handleSoulHistory)
+	s.mux.HandleFunc("POST /api/bots/{id}/soul/revert", s.handleRevertSoul)
 
 	s.mux.HandleFunc("GET /api/bots/{id}/skills", s.handleListSkills)
 	s.mux.HandleFunc("GET /api/bots/{id}/skills/{name}", s.handleGetSkill)
 	s.mux.HandleFunc("PUT /api/bots/{id}/skills/{name}", s.handlePutSkill)
+	s.mux.HandleFunc("PUT /api/bots/{id}/skills/{name}/enabled", s.handleSetSkillEnabled)
 	s.mux.HandleFunc("DELETE /api/bots/{id}/skills/{name}", s.handleDeleteSkill)
 
 	s.mux.HandleFunc("GET /api/bots/{id}/mcp", s.handleListMCP)
 	s.mux.HandleFunc("POST /api/bots/{id}/mcp", s.handleAddMCP)
+	s.mux.HandleFunc("POST /api/bots/{id}/mcp/{name}/test", s.handleTestMCP)
 	s.mux.HandleFunc("DELETE /api/bots/{id}/mcp/{name}", s.handleDeleteMCP)
+
+	s.mux.HandleFunc("GET /api/bots/{id}/webhooks", s.handleListWebhooks)
+	s.mux.HandleFunc("POST /api/bots/{id}/webhooks", s.handleCreateWebhook)
+	s.mux.HandleFunc("DELETE /api/bots/{id}/webhooks/{wid}", s.handleDeleteWebhook)
+	s.mux.HandleFunc("POST /api/webhooks/{botId}/{webhookId}", s.handleTriggerWebhook)
 
 	s.mux.HandleFunc("GET /api/bots/{id}/files", s.handleListFiles)
 	s.mux.HandleFunc("GET /api/bots/{id}/files/preview", s.handlePreviewFile)
@@ -469,6 +491,7 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 		"period":   period,
 		"selected": selected,
 		"daily":    daily,
+		"caps":     handle.UsageCapStatus(ctx),
 	})
 }
 
@@ -494,13 +517,19 @@ func (s *Server) handleCreateSchedule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var input struct {
-		Name          string `json:"name"`
-		Kind          string `json:"kind"`
-		Payload       string `json:"payload"`
-		ScheduleKind  string `json:"scheduleKind"`
-		ScheduleSpec  string `json:"scheduleSpec"`
-		Timezone      string `json:"timezone"`
-		MisfirePolicy string `json:"misfirePolicy"`
+		Name              string `json:"name"`
+		Kind              string `json:"kind"`
+		Payload           string `json:"payload"`
+		ScheduleKind      string `json:"scheduleKind"`
+		ScheduleSpec      string `json:"scheduleSpec"`
+		Timezone          string `json:"timezone"`
+		MisfirePolicy     string `json:"misfirePolicy"`
+		Model             string `json:"model"`
+		PrecheckCmd       string `json:"precheckCmd"`
+		SilentIfEmpty     bool   `json:"silentIfEmpty"`
+		IsolatedSession   *bool  `json:"isolatedSession"`
+		RememberLastRun   bool   `json:"rememberLastRun"`
+		CatchUpMaxMinutes int    `json:"catchUpMaxMinutes"`
 	}
 	if err := decodeJSON(w, r, &input); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -542,18 +571,32 @@ func (s *Server) handleCreateSchedule(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	isolated := true
+	if input.IsolatedSession != nil {
+		isolated = *input.IsolatedSession
+	}
+	catchUp := input.CatchUpMaxMinutes
+	if catchUp <= 0 {
+		catchUp = schedule.DefaultCatchUpMaxMinutes
+	}
 	task := store.ScheduledTask{
-		ID:            schedule.NewID("sch"),
-		Name:          name,
-		Kind:          kind,
-		Payload:       payload,
-		ScheduleKind:  input.ScheduleKind,
-		ScheduleSpec:  strings.TrimSpace(input.ScheduleSpec),
-		Timezone:      tz,
-		NextRunAt:     nextUTC.UTC().Format(time.RFC3339Nano),
-		Enabled:       true,
-		MisfirePolicy: misfire,
-		OverlapPolicy: "skip",
+		ID:                schedule.NewID("sch"),
+		Name:              name,
+		Kind:              kind,
+		Payload:           payload,
+		ScheduleKind:      input.ScheduleKind,
+		ScheduleSpec:      strings.TrimSpace(input.ScheduleSpec),
+		Timezone:          tz,
+		NextRunAt:         nextUTC.UTC().Format(time.RFC3339Nano),
+		Enabled:           true,
+		MisfirePolicy:     misfire,
+		OverlapPolicy:     "skip",
+		Model:             strings.TrimSpace(input.Model),
+		PrecheckCmd:       strings.TrimSpace(input.PrecheckCmd),
+		SilentIfEmpty:     input.SilentIfEmpty,
+		IsolatedSession:   isolated,
+		RememberLastRun:   input.RememberLastRun,
+		CatchUpMaxMinutes: catchUp,
 	}
 	if err := handle.Store().CreateScheduledTask(r.Context(), task); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -690,6 +733,89 @@ func (s *Server) handleGetMemory(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"content": string(data)})
 }
 
+func (s *Server) handleRunScheduleNow(w http.ResponseWriter, r *http.Request) {
+	sess, handle, ok := s.requireBotAccess(w, r, false)
+	if !ok {
+		return
+	}
+	sid := r.PathValue("sid")
+	run, err := handle.RunScheduledTaskNow(r.Context(), sid)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	slog.Info("webapp mutation", "action", "run_schedule_now", "bot", r.PathValue("id"), "by", sess.User.ID, "schedule", sid, "run", run.ID)
+	writeJSON(w, http.StatusAccepted, run)
+}
+
+func (s *Server) handleSearchMessages(w http.ResponseWriter, r *http.Request) {
+	_, handle, ok := s.requireBotAccess(w, r, false)
+	if !ok {
+		return
+	}
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	limit := 30
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 && n <= 100 {
+			limit = n
+		}
+	}
+	results, err := handle.Store().SearchMessages(r.Context(), q, limit)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"results": results})
+}
+
+func (s *Server) handlePromptPreview(w http.ResponseWriter, r *http.Request) {
+	_, handle, ok := s.requireBotAccess(w, r, false)
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, handle.PreviewSystemPrompt(r.Context()))
+}
+
+func (s *Server) handleSetAutoMemory(w http.ResponseWriter, r *http.Request) {
+	sess, handle, ok := s.requireBotAccess(w, r, false)
+	if !ok {
+		return
+	}
+	var input struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := decodeJSON(w, r, &input); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := handle.SetAutoMemory(r.Context(), input.Enabled); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	slog.Info("webapp mutation", "action", "set_auto_memory", "bot", r.PathValue("id"), "by", sess.User.ID, "enabled", input.Enabled)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "overview": handle.Snapshot(r.Context())})
+}
+
+func (s *Server) handleSetVoiceReply(w http.ResponseWriter, r *http.Request) {
+	sess, handle, ok := s.requireBotAccess(w, r, false)
+	if !ok {
+		return
+	}
+	var input struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := decodeJSON(w, r, &input); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := handle.SetVoiceReply(r.Context(), input.Enabled); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	slog.Info("webapp mutation", "action", "set_voice_reply", "bot", r.PathValue("id"), "by", sess.User.ID, "enabled", input.Enabled)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "overview": handle.Snapshot(r.Context())})
+}
+
 func (s *Server) handlePutMemory(w http.ResponseWriter, r *http.Request) {
 	sess, handle, ok := s.requireBotAccess(w, r, false)
 	if !ok {
@@ -707,12 +833,61 @@ func (s *Server) handlePutMemory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	path := filepath.Join(handle.DataDir(), "MEMORY.md")
+	if prev, readErr := os.ReadFile(path); readErr == nil && string(prev) != input.Content {
+		_, _ = handle.Store().SaveProfileRevision(r.Context(), "memory", string(prev), "webapp")
+	}
 	if err := atomicWriteFile(path, []byte(input.Content), 0o600); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	slog.Info("webapp mutation", "action", "update_memory", "bot", r.PathValue("id"), "by", sess.User.ID)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleMemoryHistory(w http.ResponseWriter, r *http.Request) {
+	_, handle, ok := s.requireBotAccess(w, r, false)
+	if !ok {
+		return
+	}
+	revs, err := handle.Store().ListProfileRevisions(r.Context(), "memory", 30)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"revisions": revs})
+}
+
+func (s *Server) handleRevertMemory(w http.ResponseWriter, r *http.Request) {
+	sess, handle, ok := s.requireBotAccess(w, r, false)
+	if !ok {
+		return
+	}
+	var input struct {
+		ID int64 `json:"id"`
+	}
+	if err := decodeJSON(w, r, &input); err != nil || input.ID <= 0 {
+		writeError(w, http.StatusBadRequest, "valid revision id is required")
+		return
+	}
+	rev, found, err := handle.Store().GetProfileRevision(r.Context(), input.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !found || rev.Kind != "memory" {
+		writeError(w, http.StatusNotFound, "revision not found")
+		return
+	}
+	path := filepath.Join(handle.DataDir(), "MEMORY.md")
+	if prev, readErr := os.ReadFile(path); readErr == nil && string(prev) != rev.Content {
+		_, _ = handle.Store().SaveProfileRevision(r.Context(), "memory", string(prev), "webapp-revert")
+	}
+	if err := atomicWriteFile(path, []byte(rev.Content), 0o600); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	slog.Info("webapp mutation", "action", "revert_memory", "bot", r.PathValue("id"), "by", sess.User.ID, "rev", input.ID)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "content": rev.Content})
 }
 
 func (s *Server) handleGetSoul(w http.ResponseWriter, r *http.Request) {
@@ -724,7 +899,7 @@ func (s *Server) handleGetSoul(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePutSoul(w http.ResponseWriter, r *http.Request) {
-	sess, _, ok := s.requireBotAccess(w, r, false)
+	sess, handle, ok := s.requireBotAccess(w, r, false)
 	if !ok {
 		return
 	}
@@ -740,12 +915,61 @@ func (s *Server) handlePutSoul(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	botID := r.PathValue("id")
+	if prev := handle.Config().Soul; prev != input.Soul {
+		_, _ = handle.Store().SaveProfileRevision(r.Context(), "soul", prev, "webapp")
+	}
 	if err := s.backend.UpdateBotSoul(botID, input.Soul); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	slog.Info("webapp mutation", "action", "update_soul", "bot", botID, "by", sess.User.ID)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleSoulHistory(w http.ResponseWriter, r *http.Request) {
+	_, handle, ok := s.requireBotAccess(w, r, false)
+	if !ok {
+		return
+	}
+	revs, err := handle.Store().ListProfileRevisions(r.Context(), "soul", 30)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"revisions": revs})
+}
+
+func (s *Server) handleRevertSoul(w http.ResponseWriter, r *http.Request) {
+	sess, handle, ok := s.requireBotAccess(w, r, false)
+	if !ok {
+		return
+	}
+	var input struct {
+		ID int64 `json:"id"`
+	}
+	if err := decodeJSON(w, r, &input); err != nil || input.ID <= 0 {
+		writeError(w, http.StatusBadRequest, "valid revision id is required")
+		return
+	}
+	rev, found, err := handle.Store().GetProfileRevision(r.Context(), input.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !found || rev.Kind != "soul" {
+		writeError(w, http.StatusNotFound, "revision not found")
+		return
+	}
+	botID := r.PathValue("id")
+	if prev := handle.Config().Soul; prev != rev.Content {
+		_, _ = handle.Store().SaveProfileRevision(r.Context(), "soul", prev, "webapp-revert")
+	}
+	if err := s.backend.UpdateBotSoul(botID, rev.Content); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	slog.Info("webapp mutation", "action", "revert_soul", "bot", botID, "by", sess.User.ID, "rev", input.ID)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "soul": rev.Content})
 }
 
 func (s *Server) botSkillLibrary(handle BotHandle) (*skill.Library, error) {
@@ -757,7 +981,8 @@ func (s *Server) botSkillLibrary(handle BotHandle) (*skill.Library, error) {
 	if err != nil {
 		return nil, err
 	}
-	return skill.NewLibrary(global, local), nil
+	disabled, _ := skill.NewDisabledStore(handle.DataDir()).Load()
+	return skill.NewLibraryWithDisabled(global, local, disabled), nil
 }
 
 func (s *Server) handleListSkills(w http.ResponseWriter, r *http.Request) {
@@ -777,6 +1002,11 @@ func (s *Server) handleListSkills(w http.ResponseWriter, r *http.Request) {
 	}
 	if docs == nil {
 		docs = []skill.Document{}
+	}
+	for i := range docs {
+		if full, getErr := lib.Get(docs[i].Name); getErr == nil {
+			docs[i].Warnings = skill.ScanRisk(full.Content)
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"skills": docs})
 }
@@ -800,7 +1030,33 @@ func (s *Server) handleGetSkill(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	doc.Disabled = lib.Disabled[doc.Name]
+	doc.Warnings = skill.ScanRisk(doc.Content)
 	writeJSON(w, http.StatusOK, doc)
+}
+
+func (s *Server) handleSetSkillEnabled(w http.ResponseWriter, r *http.Request) {
+	sess, handle, ok := s.requireBotAccess(w, r, false)
+	if !ok {
+		return
+	}
+	name := r.PathValue("name")
+	var input struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := decodeJSON(w, r, &input); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := skill.NewDisabledStore(handle.DataDir()).SetEnabled(name, input.Enabled); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if lib, err := s.botSkillLibrary(handle); err == nil {
+		_ = lib.SyncWorkspaceLinks(handle.Workspace())
+	}
+	slog.Info("webapp mutation", "action", "toggle_skill", "bot", r.PathValue("id"), "by", sess.User.ID, "skill", name, "enabled", input.Enabled)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "enabled": input.Enabled})
 }
 
 func (s *Server) handlePutSkill(w http.ResponseWriter, r *http.Request) {
@@ -869,15 +1125,218 @@ func (s *Server) handleListMCP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	healthMap, _ := mcpserver.NewHealthStore(handle.DataDir()).List()
+	type mcpView struct {
+		mcpserver.Server
+		Health *mcpserver.HealthEntry `json:"health,omitempty"`
+	}
+	views := make([]mcpView, 0, len(servers))
+	for _, srv := range servers {
+		if len(srv.Env) > 0 {
+			masked := make(map[string]string, len(srv.Env))
+			for k := range srv.Env {
+				masked[k] = "[configured]"
+			}
+			srv.Env = masked
+		}
+		v := mcpView{Server: srv}
+		if entry, ok := healthMap[srv.Name]; ok {
+			copyEntry := entry
+			v.Health = &copyEntry
+		}
+		views = append(views, v)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"servers": views})
+}
+
+func (s *Server) handleTestMCP(w http.ResponseWriter, r *http.Request) {
+	sess, handle, ok := s.requireBotAccess(w, r, false)
+	if !ok {
+		return
+	}
+	name := r.PathValue("name")
+	servers, err := mcpserver.NewStore(handle.DataDir()).List()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	var target *mcpserver.Server
 	for i := range servers {
-		for k := range servers[i].Env {
-			servers[i].Env[k] = "[configured]"
+		if servers[i].Name == name {
+			target = &servers[i]
+			break
 		}
 	}
-	if servers == nil {
-		servers = []mcpserver.Server{}
+	if target == nil {
+		writeError(w, http.StatusNotFound, "MCP server not found")
+		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"servers": servers})
+	resolved, err := mcpserver.Resolve([]mcpserver.Server{*target})
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	entry := mcpserver.NewHealthStore(handle.DataDir()).ProbeOne(r.Context(), resolved[0])
+	slog.Info("webapp mutation", "action", "test_mcp", "bot", r.PathValue("id"), "by", sess.User.ID, "server", name, "status", entry.Status)
+	writeJSON(w, http.StatusOK, entry)
+}
+
+func (s *Server) handleListWebhooks(w http.ResponseWriter, r *http.Request) {
+	_, handle, ok := s.requireBotAccess(w, r, false)
+	if !ok {
+		return
+	}
+	hooks, err := handle.Store().ListWebhooks(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"webhooks": hooks})
+}
+
+func (s *Server) handleCreateWebhook(w http.ResponseWriter, r *http.Request) {
+	sess, handle, ok := s.requireBotAccess(w, r, false)
+	if !ok {
+		return
+	}
+	var input struct {
+		Name           string `json:"name"`
+		PromptTemplate string `json:"promptTemplate"`
+		Model          string `json:"model"`
+	}
+	if err := decodeJSON(w, r, &input); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	name := strings.TrimSpace(input.Name)
+	tmpl := strings.TrimSpace(input.PromptTemplate)
+	if name == "" || tmpl == "" {
+		writeError(w, http.StatusBadRequest, "name and promptTemplate are required")
+		return
+	}
+	var secretBytes [24]byte
+	if _, err := rand.Read(secretBytes[:]); err != nil {
+		writeError(w, http.StatusInternalServerError, "could not generate secret")
+		return
+	}
+	hook := store.Webhook{
+		ID:             schedule.NewID("wh"),
+		Name:           name,
+		Secret:         hex.EncodeToString(secretBytes[:]),
+		PromptTemplate: tmpl,
+		Model:          strings.TrimSpace(input.Model),
+		Enabled:        true,
+		CreatedAt:      s.nowFn().UTC().Format(time.RFC3339Nano),
+	}
+	if err := handle.Store().CreateWebhook(r.Context(), hook); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	botID := r.PathValue("id")
+	slog.Info("webapp mutation", "action", "create_webhook", "bot", botID, "by", sess.User.ID, "webhook", hook.ID)
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"webhook": hook,
+		"path":    "/api/webhooks/" + botID + "/" + hook.ID,
+	})
+}
+
+func (s *Server) handleDeleteWebhook(w http.ResponseWriter, r *http.Request) {
+	sess, handle, ok := s.requireBotAccess(w, r, false)
+	if !ok {
+		return
+	}
+	wid := r.PathValue("wid")
+	deleted, err := handle.Store().DeleteWebhook(r.Context(), wid)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !deleted {
+		writeError(w, http.StatusNotFound, "webhook not found")
+		return
+	}
+	slog.Info("webapp mutation", "action", "delete_webhook", "bot", r.PathValue("id"), "by", sess.User.ID, "webhook", wid)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleTriggerWebhook(w http.ResponseWriter, r *http.Request) {
+	botID := r.PathValue("botId")
+	webhookID := r.PathValue("webhookId")
+	handle, ok := s.backend.BotHandle(botID)
+	if !ok {
+		writeError(w, http.StatusNotFound, "bot not found or not running")
+		return
+	}
+	hook, found, err := handle.Store().GetWebhook(r.Context(), webhookID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !found || !hook.Enabled {
+		writeError(w, http.StatusNotFound, "webhook not found")
+		return
+	}
+	const maxWebhookBody = 256 * 1024
+	r.Body = http.MaxBytesReader(w, r.Body, maxWebhookBody)
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeError(w, http.StatusRequestEntityTooLarge, "webhook payload exceeds 256 KiB")
+		return
+	}
+	if !verifyWebhookAuth(r, hook.Secret, body) {
+		writeError(w, http.StatusUnauthorized, "invalid webhook signature or bearer token")
+		return
+	}
+	prompt := hook.PromptTemplate
+	if len(bytesTrimSpace(body)) > 0 {
+		if strings.Contains(prompt, "{{payload}}") {
+			prompt = strings.ReplaceAll(prompt, "{{payload}}", string(body))
+		} else {
+			prompt += "\n\nWebhook payload:\n" + string(body)
+		}
+	}
+	var nonce [6]byte
+	_, _ = rand.Read(nonce[:])
+	sourceKey := fmt.Sprintf("webhook:%s:%d:%s", hook.ID, s.nowFn().UnixNano(), hex.EncodeToString(nonce[:]))
+	job, err := handle.EnqueueWebhookJob(r.Context(), hook, sourceKey, prompt)
+	if err != nil {
+		writeError(w, http.StatusTooManyRequests, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "jobId": job.ID})
+}
+
+func verifyWebhookAuth(r *http.Request, secret string, body []byte) bool {
+	if secret == "" {
+		return false
+	}
+	if sig := strings.TrimSpace(r.Header.Get("X-Tgbot-Signature")); sig != "" {
+		return verifyHMACHeader(sig, secret, body)
+	}
+	if sig := strings.TrimSpace(r.Header.Get("X-Hub-Signature-256")); sig != "" {
+		return verifyHMACHeader(sig, secret, body)
+	}
+	auth := r.Header.Get("Authorization")
+	if strings.HasPrefix(strings.ToLower(auth), "bearer ") {
+		token := strings.TrimSpace(auth[7:])
+		return subtle.ConstantTimeCompare([]byte(token), []byte(secret)) == 1
+	}
+	return false
+}
+
+func verifyHMACHeader(header, secret string, body []byte) bool {
+	hexSig := strings.TrimPrefix(strings.ToLower(header), "sha256=")
+	got, err := hex.DecodeString(hexSig)
+	if err != nil {
+		return false
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(body)
+	return hmac.Equal(got, mac.Sum(nil))
+}
+
+func bytesTrimSpace(b []byte) []byte {
+	return []byte(strings.TrimSpace(string(b)))
 }
 
 func (s *Server) handleAddMCP(w http.ResponseWriter, r *http.Request) {

@@ -20,20 +20,27 @@ const MaxDocumentBytes = 256 * 1024
 var namePattern = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
 
 type Document struct {
-	Name        string `json:"name"`
-	Description string `json:"description"`
-	Content     string `json:"content,omitempty"`
-	Source      string `json:"source,omitempty"`
+	Name        string        `json:"name"`
+	Description string        `json:"description"`
+	Content     string        `json:"content,omitempty"`
+	Source      string        `json:"source,omitempty"`
+	Disabled    bool          `json:"disabled,omitempty"`
+	Warnings    []RiskWarning `json:"warnings,omitempty"`
 }
 
 // Library combines shared and Bot-private stores. Bot-private documents override
 // shared documents with the same name. Mutations remain scoped to Local.
 type Library struct {
-	Global *Store
-	Local  *Store
+	Global   *Store
+	Local    *Store
+	Disabled map[string]bool
 }
 
 func NewLibrary(global, local *Store) *Library { return &Library{Global: global, Local: local} }
+
+func NewLibraryWithDisabled(global, local *Store, disabled map[string]bool) *Library {
+	return &Library{Global: global, Local: local, Disabled: disabled}
+}
 
 func (l *Library) List() ([]Document, error) {
 	merged := make(map[string]Document)
@@ -59,10 +66,27 @@ func (l *Library) List() ([]Document, error) {
 	}
 	result := make([]Document, 0, len(merged))
 	for _, document := range merged {
+		if l.Disabled[document.Name] {
+			document.Disabled = true
+		}
 		result = append(result, document)
 	}
 	sort.Slice(result, func(i, j int) bool { return result[i].Name < result[j].Name })
 	return result, nil
+}
+
+func (l *Library) ListEnabled() ([]Document, error) {
+	all, err := l.List()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Document, 0, len(all))
+	for _, doc := range all {
+		if !doc.Disabled {
+			out = append(out, doc)
+		}
+	}
+	return out, nil
 }
 
 func (l *Library) Get(name string) (Document, error) {

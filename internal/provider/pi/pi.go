@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -130,23 +131,38 @@ func (p *Provider) Stop() error {
 }
 
 func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent provider.EventHandler) (provider.TurnResult, error) {
-	if err := os.MkdirAll(filepath.Dir(p.sessionFile), 0o700); err != nil {
-		return provider.TurnResult{}, err
-	}
-	if len(in.Cursor) == 0 {
-		if err := os.Remove(p.sessionFile); err != nil && !os.IsNotExist(err) {
+	freshSession := true
+	args := []string{"--mode", "rpc"}
+	if in.Ephemeral {
+		args = append(args, "--no-session")
+	} else {
+		if err := os.MkdirAll(filepath.Dir(p.sessionFile), 0o700); err != nil {
 			return provider.TurnResult{}, err
 		}
+		if len(in.Cursor) == 0 {
+			if err := os.Remove(p.sessionFile); err != nil && !os.IsNotExist(err) {
+				return provider.TurnResult{}, err
+			}
+		}
+		_, statErr := os.Stat(p.sessionFile)
+		if statErr != nil && !os.IsNotExist(statErr) {
+			return provider.TurnResult{}, statErr
+		}
+		freshSession = os.IsNotExist(statErr)
+		if freshSession && in.RequireResume {
+			return provider.TurnResult{}, errors.New("Pi session file is unavailable after restart")
+		}
+		args = append(args, "--session", p.sessionFile)
 	}
-	_, statErr := os.Stat(p.sessionFile)
-	if statErr != nil && !os.IsNotExist(statErr) {
-		return provider.TurnResult{}, statErr
+	args = append(args, "--no-extensions")
+	if in.AgentDir == "" && len(in.MCPServers) > 0 {
+		tempAgentDir, cleanup, err := writeFallbackPiMCPDir(in.MCPServers)
+		if err != nil {
+			return provider.TurnResult{}, err
+		}
+		defer cleanup()
+		in.AgentDir = tempAgentDir
 	}
-	freshSession := os.IsNotExist(statErr)
-	if freshSession && in.RequireResume {
-		return provider.TurnResult{}, errors.New("Pi session file is unavailable after restart")
-	}
-	args := []string{"--mode", "rpc", "--session", p.sessionFile, "--no-extensions"}
 	if in.AgentDir != "" {
 		args = append(args, "--agent-dir", in.AgentDir)
 	}
@@ -188,10 +204,14 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 		return provider.TurnResult{}, fmt.Errorf("start Pi RPC: %w", err)
 	}
 	prompt := in.Prompt
-	if in.History != "" && freshSession {
+	if in.History != "" && freshSession && !in.Ephemeral {
 		prompt = "Conversation so far:\n" + in.History + "\n\nCurrent message:\n" + prompt
 	}
-	request, err := json.Marshal(map[string]any{"id": "turn-1", "type": "prompt", "message": prompt})
+	promptFrame := map[string]any{"id": "turn-1", "type": "prompt", "message": prompt}
+	if imgs := readPiPromptImages(in.Images); len(imgs) > 0 {
+		promptFrame["images"] = imgs
+	}
+	request, err := json.Marshal(promptFrame)
 	if err != nil {
 		_ = provider.KillCommand(cmd)
 		_ = cmd.Wait()
@@ -261,11 +281,22 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 			}
 		}
 	}
-	scanner := bufio.NewScanner(stdout)
-	scanner.Buffer(make([]byte, 32*1024), 8*1024*1024)
-	for scanner.Scan() {
-		var frame map[string]any
-		if json.Unmarshal(scanner.Bytes(), &frame) != nil {
+	reader := bufio.NewReaderSize(stdout, 64*1024)
+	chunks := &piRPCChunks{}
+	var readErr error
+	for {
+		line, lineErr := readPiLine(reader, piMaxRPCFrameBytes)
+		if lineErr != nil {
+			if !errors.Is(lineErr, io.EOF) {
+				readErr = lineErr
+			}
+			break
+		}
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+		frame := decodePiFrame(line, chunks)
+		if frame == nil {
 			continue
 		}
 		kind, _ := frame["type"].(string)
@@ -284,8 +315,10 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 				return provider.TurnResult{}, fmt.Errorf("Pi rejected prompt: %s", lastError)
 			}
 			accepted = true
-			cursor, _ := json.Marshal(p.sessionFile)
-			in.CheckpointCursor(cursor)
+			if !in.Ephemeral {
+				cursor, _ := json.Marshal(p.sessionFile)
+				in.CheckpointCursor(cursor)
+			}
 			active.mu.Lock()
 			active.promptAccepted = true
 			active.mu.Unlock()
@@ -530,10 +563,10 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 			continue
 		}
 	}
-	if err := scanner.Err(); err != nil {
+	if readErr != nil {
 		_ = provider.KillCommand(cmd)
 		_ = cmd.Wait()
-		return provider.TurnResult{}, err
+		return provider.TurnResult{}, readErr
 	}
 	_ = stdin.Close()
 	if settled {
@@ -577,8 +610,206 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 	if strings.TrimSpace(answer.String()) == "" {
 		return provider.TurnResult{}, errors.New("Pi returned no assistant text")
 	}
-	cursor, _ := json.Marshal(p.sessionFile)
+	var cursor json.RawMessage
+	if !in.Ephemeral {
+		cursor, _ = json.Marshal(p.sessionFile)
+	}
 	return provider.TurnResult{Text: answer.String(), Cursor: cursor, Usage: usage}, nil
+}
+
+const (
+	piMaxRPCFrameBytes = 64 * 1024 * 1024
+	piMaxRPCPieceBytes = 256 * 1024
+	piMaxRPCPieceCount = piMaxRPCFrameBytes / piMaxRPCPieceBytes
+	piMaxImageBytes    = 10 * 1024 * 1024
+)
+
+type piRPCChunks struct {
+	chunkID    string
+	count      int
+	byteLength int
+	bytesRead  int
+	parts      [][]byte
+}
+
+func (c *piRPCChunks) reset() {
+	c.chunkID = ""
+	c.count = 0
+	c.byteLength = 0
+	c.bytesRead = 0
+	c.parts = nil
+}
+
+func (c *piRPCChunks) accept(frame map[string]any) map[string]any {
+	chunkID, okID := frame["chunkId"].(string)
+	data, okData := frame["data"].(string)
+	indexF, okIdx := frame["index"].(float64)
+	countF, okCount := frame["count"].(float64)
+	byteLenF, okLen := frame["byteLength"].(float64)
+	if !okID || chunkID == "" || !okData || data == "" || !okIdx || !okCount || !okLen {
+		c.reset()
+		return nil
+	}
+	index, count, byteLength := int(indexF), int(countF), int(byteLenF)
+	maxB64 := ((piMaxRPCPieceBytes + 2) / 3) * 4
+	if float64(index) != indexF || float64(count) != countF || float64(byteLength) != byteLenF ||
+		len(data) > maxB64 || index < 0 || count < 2 || count > piMaxRPCPieceCount || index >= count ||
+		byteLength < 0 || byteLength > piMaxRPCFrameBytes {
+		c.reset()
+		return nil
+	}
+	if chunkID != c.chunkID {
+		if index != 0 {
+			c.reset()
+			return nil
+		}
+		c.chunkID = chunkID
+		c.count = count
+		c.byteLength = byteLength
+		c.bytesRead = 0
+		c.parts = make([][]byte, 0, count)
+	} else if count != c.count || byteLength != c.byteLength {
+		c.reset()
+		return nil
+	}
+	part, err := base64.StdEncoding.DecodeString(data)
+	if err != nil || index != len(c.parts) || len(part) == 0 || len(part) > piMaxRPCPieceBytes || c.bytesRead+len(part) > c.byteLength {
+		c.reset()
+		return nil
+	}
+	c.parts = append(c.parts, part)
+	c.bytesRead += len(part)
+	if len(c.parts) < c.count {
+		return nil
+	}
+	complete := c.bytesRead == c.byteLength
+	var combined bytes.Buffer
+	combined.Grow(c.bytesRead)
+	for _, p := range c.parts {
+		combined.Write(p)
+	}
+	c.reset()
+	if !complete {
+		return nil
+	}
+	var assembled map[string]any
+	if err := json.Unmarshal(combined.Bytes(), &assembled); err != nil || assembled == nil {
+		return nil
+	}
+	return assembled
+}
+
+func decodePiFrame(line []byte, chunks *piRPCChunks) map[string]any {
+	var frame map[string]any
+	if err := json.Unmarshal(line, &frame); err != nil || frame == nil {
+		return nil
+	}
+	if kind, _ := frame["type"].(string); kind == "rpc_chunk" {
+		return chunks.accept(frame)
+	}
+	return frame
+}
+
+func readPiLine(reader *bufio.Reader, maxBytes int) ([]byte, error) {
+	var buf []byte
+	dropping := false
+	for {
+		fragment, err := reader.ReadSlice('\n')
+		if errors.Is(err, bufio.ErrBufferFull) {
+			if !dropping {
+				if len(buf)+len(fragment) > maxBytes {
+					buf = nil
+					dropping = true
+				} else {
+					buf = append(buf, fragment...)
+				}
+			}
+			continue
+		}
+		if err != nil && !errors.Is(err, io.EOF) {
+			return nil, err
+		}
+		if dropping {
+			if errors.Is(err, io.EOF) {
+				return nil, io.EOF
+			}
+			dropping = false
+			buf = nil
+			continue
+		}
+		if len(buf)+len(fragment) > maxBytes {
+			if errors.Is(err, io.EOF) {
+				return nil, io.EOF
+			}
+			buf = nil
+			continue
+		}
+		buf = append(buf, fragment...)
+		if len(buf) == 0 && errors.Is(err, io.EOF) {
+			return nil, io.EOF
+		}
+		if n := len(buf); n > 0 && buf[n-1] == '\n' {
+			buf = buf[:n-1]
+		}
+		return buf, nil
+	}
+}
+
+func readPiPromptImages(images []provider.ImageAttachment) []map[string]string {
+	if len(images) == 0 {
+		return nil
+	}
+	var out []map[string]string
+	for _, img := range images {
+		if img.Path == "" || img.MimeType == "" {
+			continue
+		}
+		info, err := os.Stat(img.Path)
+		if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > piMaxImageBytes {
+			continue
+		}
+		data, err := os.ReadFile(img.Path)
+		if err != nil {
+			continue
+		}
+		out = append(out, map[string]string{
+			"type":     "image",
+			"data":     base64.StdEncoding.EncodeToString(data),
+			"mimeType": img.MimeType,
+		})
+	}
+	return out
+}
+
+func writeFallbackPiMCPDir(servers []provider.MCPServer) (string, func(), error) {
+	dir, err := os.MkdirTemp("", "tgbot-pi-mcp-")
+	if err != nil {
+		return "", nil, err
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		_ = os.RemoveAll(dir)
+		return "", nil, err
+	}
+	config := struct {
+		Servers map[string]any `json:"mcpServers"`
+	}{Servers: make(map[string]any, len(servers))}
+	for _, srv := range servers {
+		config.Servers[srv.Name] = map[string]any{
+			"command": srv.Command,
+			"args":    srv.Args,
+			"env":     srv.Env,
+		}
+	}
+	data, err := json.Marshal(config)
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		return "", nil, err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "mcp.json"), data, 0o600); err != nil {
+		_ = os.RemoveAll(dir)
+		return "", nil, err
+	}
+	return dir, func() { _ = os.RemoveAll(dir) }, nil
 }
 
 func addMessageUsage(current *provider.Usage, message map[string]any) *provider.Usage {

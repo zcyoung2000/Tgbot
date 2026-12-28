@@ -368,3 +368,56 @@ func TestWebAppConfigValidationAndBotURL(t *testing.T) {
 		t.Fatal("expected invalid TGBOT_WEBAPP_ENABLED to fail Load")
 	}
 }
+
+func TestLoopGuardAndUsageCapsValidationAndEnv(t *testing.T) {
+	t.Setenv("TGBOT_WEBAPP_ENABLED", "")
+	t.Setenv("TGBOT_LOOP_GUARD", "")
+	t.Setenv("TGBOT_DAILY_USD_CAP", "")
+	t.Setenv("TGBOT_MONTHLY_USD_CAP", "")
+	t.Setenv("TGBOT_DAILY_TOKENS_CAP", "")
+	t.Setenv("TGBOT_MONTHLY_TOKENS_CAP", "")
+	t.Setenv("TGBOT_USAGE_CAP_STOPS", "")
+
+	effLG := (LoopGuardConfig{}).Effective(LoopGuardConfig{})
+	if effLG.Disabled || effLG.SteerAt != 5 || effLG.StopAt != 0 || effLG.UnattendedStopAt != 20 {
+		t.Fatalf("default loop guard = %+v", effLG)
+	}
+	effLG = (LoopGuardConfig{SteerAt: 3, UnattendedStopAt: 10}).Effective(LoopGuardConfig{StopAt: 8})
+	if effLG.SteerAt != 3 || effLG.StopAt != 8 || effLG.UnattendedStopAt != 10 {
+		t.Fatalf("overridden loop guard = %+v", effLG)
+	}
+	if err := (LoopGuardConfig{SteerAt: -1}).Validate(); err == nil {
+		t.Fatal("expected negative steerAt to fail")
+	}
+
+	effCaps := (UsageCapsConfig{DailyUSD: 5, Stops: "unattended"}).Effective(UsageCapsConfig{MonthlyTokens: 10000, Stops: "all"})
+	if effCaps.DailyUSD != 5 || effCaps.MonthlyTokens != 10000 || effCaps.Stops != "all" || !effCaps.Enabled() {
+		t.Fatalf("overridden usage caps = %+v", effCaps)
+	}
+	for _, bad := range []UsageCapsConfig{{DailyUSD: -1}, {MonthlyTokens: -5}, {Stops: "invalid"}} {
+		if err := bad.Validate(); err == nil {
+			t.Errorf("expected invalid usage caps %+v to fail", bad)
+		}
+	}
+
+	root := t.TempDir()
+	t.Setenv("TGBOT_PROFILE_DIR", "")
+	t.Setenv("TGBOT_LOOP_GUARD", "off")
+	t.Setenv("TGBOT_DAILY_USD_CAP", "2.5")
+	t.Setenv("TGBOT_USAGE_CAP_STOPS", "all")
+	path := filepath.Join(root, "bots.json")
+	if err := os.WriteFile(path, []byte(`{"dataDir":"`+filepath.Join(root, "data")+`","bots":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if !loaded.LoopGuard.Disabled || loaded.UsageCaps.DailyUSD != 2.5 || loaded.UsageCaps.Stops != "all" {
+		t.Fatalf("env overrides not applied: lg=%+v caps=%+v", loaded.LoopGuard, loaded.UsageCaps)
+	}
+	t.Setenv("TGBOT_USAGE_CAP_STOPS", "bad")
+	if _, err := Load(path); err == nil {
+		t.Fatal("expected invalid TGBOT_USAGE_CAP_STOPS to fail")
+	}
+}

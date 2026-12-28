@@ -13,7 +13,7 @@ var nativeSkillDirectories = []string{".agents/skills", ".claude/skills", ".code
 // SyncWorkspaceLinks publishes the merged library into each supported
 // Provider-native project Skill directory. Bot Skills override Global Skills.
 func (l *Library) SyncWorkspaceLinks(workspace string) error {
-	documents, err := l.List()
+	documents, err := l.ListEnabled()
 	if err != nil {
 		return err
 	}

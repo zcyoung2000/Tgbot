@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,9 +18,106 @@ import (
 )
 
 type Config struct {
-	DataDir string       `json:"dataDir"`
-	WebApp  WebAppConfig `json:"webApp,omitzero"`
-	Bots    []BotConfig  `json:"bots"`
+	DataDir   string          `json:"dataDir"`
+	WebApp    WebAppConfig    `json:"webApp,omitzero"`
+	LoopGuard LoopGuardConfig `json:"loopGuard,omitzero"`
+	UsageCaps UsageCapsConfig `json:"usageCaps,omitzero"`
+	Bots      []BotConfig     `json:"bots"`
+}
+
+// LoopGuardConfig configures consecutive identical tool-failure protection.
+// Defaults (when zero): enabled, steer at 5, stop interactive off (0), stop unattended at 20.
+type LoopGuardConfig struct {
+	Disabled         bool `json:"disabled,omitempty"`
+	SteerAt          int  `json:"steerAt,omitempty"`
+	StopAt           int  `json:"stopAt,omitempty"`
+	UnattendedStopAt int  `json:"unattendedStopAt,omitempty"`
+}
+
+func (l LoopGuardConfig) Effective(override LoopGuardConfig) LoopGuardConfig {
+	out := LoopGuardConfig{
+		Disabled:         l.Disabled,
+		SteerAt:          l.SteerAt,
+		StopAt:           l.StopAt,
+		UnattendedStopAt: l.UnattendedStopAt,
+	}
+	if override.Disabled {
+		out.Disabled = true
+	}
+	if override.SteerAt > 0 {
+		out.SteerAt = override.SteerAt
+	}
+	if override.StopAt > 0 {
+		out.StopAt = override.StopAt
+	}
+	if override.UnattendedStopAt > 0 {
+		out.UnattendedStopAt = override.UnattendedStopAt
+	}
+	if out.SteerAt <= 0 {
+		out.SteerAt = 5
+	}
+	if out.UnattendedStopAt <= 0 {
+		out.UnattendedStopAt = 20
+	}
+	return out
+}
+
+func (l LoopGuardConfig) Validate() error {
+	if l.SteerAt < 0 || l.StopAt < 0 || l.UnattendedStopAt < 0 {
+		return errors.New("loopGuard thresholds must not be negative")
+	}
+	return nil
+}
+
+// UsageCapsConfig defines optional daily/monthly spend and token caps.
+// Stops is "unattended" (default) or "all".
+type UsageCapsConfig struct {
+	DailyUSD      float64 `json:"dailyUsd,omitempty"`
+	MonthlyUSD    float64 `json:"monthlyUsd,omitempty"`
+	DailyTokens   int64   `json:"dailyTokens,omitempty"`
+	MonthlyTokens int64   `json:"monthlyTokens,omitempty"`
+	Stops         string  `json:"stops,omitempty"`
+}
+
+func (u UsageCapsConfig) Enabled() bool {
+	return u.DailyUSD > 0 || u.MonthlyUSD > 0 || u.DailyTokens > 0 || u.MonthlyTokens > 0
+}
+
+func (u UsageCapsConfig) Validate() error {
+	if u.DailyUSD < 0 || u.MonthlyUSD < 0 || u.DailyTokens < 0 || u.MonthlyTokens < 0 {
+		return errors.New("usageCaps limits must not be negative")
+	}
+	switch strings.ToLower(strings.TrimSpace(u.Stops)) {
+	case "", "unattended", "all":
+		return nil
+	default:
+		return fmt.Errorf("usageCaps.stops must be 'unattended' or 'all' (got %q)", u.Stops)
+	}
+}
+
+func (u UsageCapsConfig) Effective(override UsageCapsConfig) UsageCapsConfig {
+	out := u
+	if override.DailyUSD > 0 {
+		out.DailyUSD = override.DailyUSD
+	}
+	if override.MonthlyUSD > 0 {
+		out.MonthlyUSD = override.MonthlyUSD
+	}
+	if override.DailyTokens > 0 {
+		out.DailyTokens = override.DailyTokens
+	}
+	if override.MonthlyTokens > 0 {
+		out.MonthlyTokens = override.MonthlyTokens
+	}
+	if s := strings.ToLower(strings.TrimSpace(override.Stops)); s != "" {
+		out.Stops = s
+	} else {
+		out.Stops = strings.ToLower(strings.TrimSpace(out.Stops))
+	}
+	if out.Stops == "" {
+		out.Stops = "unattended"
+	}
+	return out
 }
 
 type WebAppConfig struct {
@@ -85,8 +183,11 @@ type BotConfig struct {
 	Provider     string `json:"provider"`
 	Model        string `json:"model"`
 	Workspace    string `json:"workspace"`
-	TurnTimeout  string `json:"turnTimeout,omitempty"`
-	Timezone     string `json:"timezone,omitempty"`
+	TurnTimeout  string          `json:"turnTimeout,omitempty"`
+	Timezone     string          `json:"timezone,omitempty"`
+	AutoMemory   bool            `json:"autoMemory,omitempty"`
+	LoopGuard    LoopGuardConfig `json:"loopGuard,omitzero"`
+	UsageCaps    UsageCapsConfig `json:"usageCaps,omitzero"`
 }
 
 var botIDPattern = regexp.MustCompile("^[a-zA-Z0-9_-]{1,64}$")
@@ -166,6 +267,53 @@ func Load(path string) (Config, error) {
 		}
 	}
 	if err := cfg.WebApp.Validate(); err != nil {
+		return Config{}, err
+	}
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv("TGBOT_LOOP_GUARD"))); v != "" {
+		switch v {
+		case "0", "false", "no", "off":
+			cfg.LoopGuard.Disabled = true
+		case "1", "true", "yes", "on":
+			cfg.LoopGuard.Disabled = false
+		default:
+			return Config{}, fmt.Errorf("TGBOT_LOOP_GUARD must be a boolean (got %q)", v)
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("TGBOT_DAILY_USD_CAP")); v != "" {
+		val, err := strconv.ParseFloat(v, 64)
+		if err != nil {
+			return Config{}, fmt.Errorf("TGBOT_DAILY_USD_CAP: %w", err)
+		}
+		cfg.UsageCaps.DailyUSD = val
+	}
+	if v := strings.TrimSpace(os.Getenv("TGBOT_MONTHLY_USD_CAP")); v != "" {
+		val, err := strconv.ParseFloat(v, 64)
+		if err != nil {
+			return Config{}, fmt.Errorf("TGBOT_MONTHLY_USD_CAP: %w", err)
+		}
+		cfg.UsageCaps.MonthlyUSD = val
+	}
+	if v := strings.TrimSpace(os.Getenv("TGBOT_DAILY_TOKENS_CAP")); v != "" {
+		val, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			return Config{}, fmt.Errorf("TGBOT_DAILY_TOKENS_CAP: %w", err)
+		}
+		cfg.UsageCaps.DailyTokens = val
+	}
+	if v := strings.TrimSpace(os.Getenv("TGBOT_MONTHLY_TOKENS_CAP")); v != "" {
+		val, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			return Config{}, fmt.Errorf("TGBOT_MONTHLY_TOKENS_CAP: %w", err)
+		}
+		cfg.UsageCaps.MonthlyTokens = val
+	}
+	if v := strings.TrimSpace(os.Getenv("TGBOT_USAGE_CAP_STOPS")); v != "" {
+		cfg.UsageCaps.Stops = strings.ToLower(v)
+	}
+	if err := cfg.LoopGuard.Validate(); err != nil {
+		return Config{}, err
+	}
+	if err := cfg.UsageCaps.Validate(); err != nil {
 		return Config{}, err
 	}
 	if profile := os.Getenv("TGBOT_PROFILE_DIR"); profile != "" {
@@ -376,6 +524,12 @@ func (b BotConfig) ValidateProject() error {
 		if _, err := time.LoadLocation(strings.TrimSpace(b.Timezone)); err != nil {
 			return fmt.Errorf("invalid timezone %q: %w", b.Timezone, err)
 		}
+	}
+	if err := b.LoopGuard.Validate(); err != nil {
+		return err
+	}
+	if err := b.UsageCaps.Validate(); err != nil {
+		return err
 	}
 	if profile := os.Getenv("TGBOT_PROFILE_DIR"); profile != "" && filepath.Base(profile) == "test" {
 		return checkTestWorkspace(profile, b.Workspace)

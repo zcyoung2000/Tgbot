@@ -108,6 +108,7 @@
         <section class="card-group">
           <div class="card-group-head">
             <h2 class="section-label" data-i18n="section.conversation">Conversation</h2>
+            <button id="open-search-btn" class="btn btn-link btn-sm" type="button" data-i18n="btn.searchHistory">Search History</button>
           </div>
           <div class="card">
             <div class="row gap-sm">
@@ -128,6 +129,16 @@
             <div id="schedule-list" class="list grouped-list"></div>
           </div>
         </section>
+
+        <section class="card-group">
+          <div class="card-group-head">
+            <h2 class="section-label" data-i18n="section.webhooks">Webhooks</h2>
+            <button id="open-webhook-btn" class="btn btn-tinted btn-sm" type="button" data-i18n="btn.new">New</button>
+          </div>
+          <div class="card card-flush">
+            <div id="webhook-list" class="list grouped-list"></div>
+          </div>
+        </section>
       </main>
 
       <main id="view-usage" class="view hidden">
@@ -144,6 +155,15 @@
             <div class="stat"><div class="stat-label" data-i18n="stat.cost">Cost</div><div id="u-cost" class="stat-val num">$0.0000</div></div>
             <div class="stat"><div class="stat-label" data-i18n="stat.inputCached">Input / Cached</div><div id="u-input" class="stat-val stat-val-sm num">0</div></div>
             <div class="stat"><div class="stat-label" data-i18n="stat.outputReason">Output / Reason</div><div id="u-output" class="stat-val stat-val-sm num">0</div></div>
+          </div>
+        </section>
+        <section id="usage-caps-card" class="card-group hidden">
+          <div class="card-group-head">
+            <h2 class="section-label" data-i18n="section.usageCaps">Usage Caps</h2>
+            <span id="caps-stops-badge" class="badge badge-muted"></span>
+          </div>
+          <div class="card">
+            <div id="usage-caps-list" class="caps-list"></div>
           </div>
         </section>
         <section class="card-group">
@@ -178,6 +198,22 @@
           <textarea id="memory-editor" class="input textarea mono" rows="12" placeholder="MEMORY.md"></textarea>
           <div class="row gap-sm mt-sm">
             <button id="save-memory-btn" class="btn btn-primary btn-sm flex-1" type="button" data-i18n="btn.saveMemory">Save Memory</button>
+            <button id="memory-history-btn" class="btn btn-tinted btn-sm" type="button" data-i18n="btn.history">History</button>
+          </div>
+          <div class="divider"></div>
+          <div class="toggle-row">
+            <div class="toggle-info">
+              <div class="list-item-title" data-i18n="setting.autoMemory">Auto Memory Capture</div>
+              <div class="list-item-sub" data-i18n="setting.autoMemorySub">Extract durable preferences after chats</div>
+            </div>
+            <button id="toggle-auto-memory-btn" class="btn btn-ghost btn-sm" type="button">Off</button>
+          </div>
+          <div class="toggle-row mt-sm">
+            <div class="toggle-info">
+              <div class="list-item-title" data-i18n="setting.voiceReply">Voice Replies (TTS)</div>
+              <div id="voice-reply-sub" class="list-item-sub" data-i18n="setting.voiceReplySub">Send optional voice notes with replies</div>
+            </div>
+            <button id="toggle-voice-reply-btn" class="btn btn-ghost btn-sm" type="button">Off</button>
           </div>
         </section>
 
@@ -185,6 +221,10 @@
           <textarea id="soul-editor" class="input textarea" rows="10" placeholder="Bot system instructions" data-i18n-placeholder="ph.soul"></textarea>
           <div class="row gap-sm mt-sm">
             <button id="save-soul-btn" class="btn btn-primary btn-sm flex-1" type="button" data-i18n="btn.saveReload">Save and Reload</button>
+            <button id="soul-history-btn" class="btn btn-tinted btn-sm" type="button" data-i18n="btn.history">History</button>
+          </div>
+          <div class="row gap-sm mt-sm">
+            <button id="preview-prompt-btn" class="btn btn-ghost btn-sm flex-1" type="button" data-i18n="btn.previewPrompt">Preview System Prompt</button>
           </div>
         </section>
 
@@ -378,6 +418,28 @@
           <label id="sch-payload-label" for="sch-payload" data-i18n="label.reminderText">Reminder Text</label>
           <textarea id="sch-payload" class="input textarea" rows="3" placeholder="Message or prompt" data-i18n-placeholder="ph.schPayload" required></textarea>
         </div>
+        <div id="sch-agent-options" class="hidden">
+          <div class="field">
+            <label for="sch-model" data-i18n="label.modelOverride">Model Override (optional)</label>
+            <input id="sch-model" class="input mono" type="text" placeholder="default">
+          </div>
+          <div class="field mt-sm">
+            <label for="sch-precheck" data-i18n="label.precheckCmd">Precheck Command (0-token shell filter)</label>
+            <input id="sch-precheck" class="input mono" type="text" placeholder="git status -s">
+          </div>
+          <label class="check-row mt-sm">
+            <input id="sch-isolated" type="checkbox" checked>
+            <span data-i18n="opt.isolated">Run in isolated session</span>
+          </label>
+          <label class="check-row mt-sm">
+            <input id="sch-silent" type="checkbox">
+            <span data-i18n="opt.silentIfEmpty">Silent if nothing new ([SILENT])</span>
+          </label>
+          <label class="check-row mt-sm">
+            <input id="sch-remember" type="checkbox">
+            <span data-i18n="opt.rememberLastRun">Include previous run summary</span>
+          </label>
+        </div>
         <button class="btn btn-primary btn-block" type="submit" data-i18n="btn.create">Create</button>
       </form>
     </div>
@@ -408,11 +470,84 @@
       </div>
     </div>
     <div class="sheet-body">
+      <div id="skill-warnings" class="warn-box hidden"></div>
       <textarea id="skill-editor" class="input textarea mono" rows="13"></textarea>
       <div class="row gap-sm mt-md">
         <button id="save-skill-btn" class="btn btn-primary flex-1" type="button" data-i18n="btn.savePrivateSkill">Save Private Override</button>
         <button id="delete-skill-btn" class="btn btn-danger-outline hidden" type="button" data-i18n="btn.delete">Delete</button>
       </div>
+    </div>
+  </section>
+
+  <section id="sheet-search" class="sheet hidden" role="dialog" aria-modal="true" aria-labelledby="sheet-search-title">
+    <div class="sheet-header">
+      <div class="sheet-handle" aria-hidden="true"></div>
+      <div class="sheet-bar">
+        <span id="sheet-search-title" class="sheet-title" data-i18n="sheet.searchHistory">Search History</span>
+        <button id="close-search-btn" class="btn btn-tinted btn-sm" type="button" data-i18n="btn.close">Close</button>
+      </div>
+    </div>
+    <div class="sheet-body">
+      <form id="search-form" class="row gap-sm">
+        <input id="search-input" class="input flex-1" type="search" placeholder="Search messages" data-i18n-placeholder="ph.searchMessages">
+        <button class="btn btn-primary btn-sm" type="submit" data-i18n="btn.search">Search</button>
+      </form>
+      <div id="search-results" class="list inset-list mt-sm"></div>
+    </div>
+  </section>
+
+  <section id="sheet-history" class="sheet hidden" role="dialog" aria-modal="true" aria-labelledby="sheet-history-title">
+    <div class="sheet-header">
+      <div class="sheet-handle" aria-hidden="true"></div>
+      <div class="sheet-bar">
+        <span id="sheet-history-title" class="sheet-title" data-i18n="sheet.history">History</span>
+        <button id="close-history-btn" class="btn btn-tinted btn-sm" type="button" data-i18n="btn.close">Close</button>
+      </div>
+    </div>
+    <div class="sheet-body">
+      <div id="history-list" class="list inset-list"></div>
+    </div>
+  </section>
+
+  <section id="sheet-prompt" class="sheet hidden" role="dialog" aria-modal="true" aria-labelledby="sheet-prompt-title">
+    <div class="sheet-header">
+      <div class="sheet-handle" aria-hidden="true"></div>
+      <div class="sheet-bar">
+        <span id="sheet-prompt-title" class="sheet-title" data-i18n="sheet.promptPreview">System Prompt</span>
+        <button id="close-prompt-btn" class="btn btn-tinted btn-sm" type="button" data-i18n="btn.close">Close</button>
+      </div>
+    </div>
+    <div class="sheet-body">
+      <div id="prompt-meta" class="pill-group mb-sm"></div>
+      <pre id="prompt-preview-body" class="code-preview mono small"></pre>
+    </div>
+  </section>
+
+  <section id="sheet-webhook" class="sheet hidden" role="dialog" aria-modal="true" aria-labelledby="sheet-webhook-title">
+    <div class="sheet-header">
+      <div class="sheet-handle" aria-hidden="true"></div>
+      <div class="sheet-bar">
+        <span id="sheet-webhook-title" class="sheet-title" data-i18n="sheet.newWebhook">New Webhook</span>
+        <button id="close-webhook-btn" class="btn btn-tinted btn-sm" type="button" data-i18n="btn.close">Close</button>
+      </div>
+    </div>
+    <div class="sheet-body">
+      <form id="webhook-form" class="form">
+        <div class="field">
+          <label for="wh-name" data-i18n="label.name">Name</label>
+          <input id="wh-name" class="input" type="text" placeholder="GitHub CI" required>
+        </div>
+        <div class="field">
+          <label for="wh-model" data-i18n="label.modelOverride">Model Override (optional)</label>
+          <input id="wh-model" class="input mono" type="text" placeholder="default">
+        </div>
+        <div class="field">
+          <label for="wh-template" data-i18n="label.promptTemplate">Prompt Template</label>
+          <textarea id="wh-template" class="input textarea mono" rows="3" placeholder="Inspect webhook event: {{payload}}" required></textarea>
+        </div>
+        <button class="btn btn-primary btn-block" type="submit" data-i18n="btn.create">Create</button>
+      </form>
+      <div id="webhook-created-box" class="warn-box hidden mt-md mono small"></div>
     </div>
   </section>
 

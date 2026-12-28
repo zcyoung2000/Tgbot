@@ -3,11 +3,15 @@ package bot
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"tgbot/internal/config"
 	"tgbot/internal/provider"
 	"tgbot/internal/provider/antigravity"
+	"tgbot/internal/skill"
 	"tgbot/internal/store"
 )
 
@@ -20,6 +24,20 @@ func WithWebApp(botURL string, menuButton bool) RuntimeOption {
 	return func(r *Runtime) {
 		r.webAppURL = botURL
 		r.webAppMenuButton = menuButton
+	}
+}
+
+// WithUsageCaps configures global usage cap defaults for the runtime.
+func WithUsageCaps(caps config.UsageCapsConfig) RuntimeOption {
+	return func(r *Runtime) {
+		r.globalUsageCaps = caps
+	}
+}
+
+// WithLoopGuard configures global loop guard defaults for the runtime.
+func WithLoopGuard(lg config.LoopGuardConfig) RuntimeOption {
+	return func(r *Runtime) {
+		r.globalLoopGuard = lg
 	}
 }
 
@@ -59,6 +77,21 @@ type BotSnapshot struct {
 	EnabledSchedules    int                   `json:"enabledSchedules"`
 	InstalledProviders  []string              `json:"installedProviders"`
 	AntigravityAccounts []antigravity.Account `json:"antigravityAccounts"`
+	AutoMemory          bool                  `json:"autoMemory"`
+	VoiceReply          bool                  `json:"voiceReply"`
+	TTSAvailable        bool                  `json:"ttsAvailable"`
+	TTSProvider         string                `json:"ttsProvider,omitempty"`
+}
+
+type PromptPreviewSection struct {
+	Name  string `json:"name"`
+	Bytes int    `json:"bytes"`
+}
+
+type PromptPreview struct {
+	TotalBytes int                    `json:"totalBytes"`
+	Sections   []PromptPreviewSection `json:"sections"`
+	Content    string                 `json:"content"`
 }
 
 func (r *Runtime) publishEvent(ev LiveEvent) {
@@ -140,6 +173,10 @@ func (r *Runtime) Snapshot(ctx context.Context) BotSnapshot {
 	if agyAccounts == nil {
 		agyAccounts = []antigravity.Account{}
 	}
+	ttsProvider := ""
+	if r.synthesizer != nil {
+		ttsProvider = r.synthesizer.Name()
+	}
 	return BotSnapshot{
 		ID:                  r.config.ID,
 		Name:                r.config.Name,
@@ -161,7 +198,67 @@ func (r *Runtime) Snapshot(ctx context.Context) BotSnapshot {
 		EnabledSchedules:    metrics.EnabledSchedulesCount,
 		InstalledProviders:  installed,
 		AntigravityAccounts: agyAccounts,
+		AutoMemory:          r.autoMemoryEnabled(ctx),
+		VoiceReply:          r.voiceReplyEnabled(ctx),
+		TTSAvailable:        r.synthesizer != nil,
+		TTSProvider:         ttsProvider,
 	}
+}
+
+func (r *Runtime) PreviewSystemPrompt(ctx context.Context) PromptPreview {
+	selected, _ := r.selection(ctx)
+	soul := strings.TrimSpace(r.config.Soul)
+	memoryBytes, _ := os.ReadFile(filepath.Join(r.dataDir, "MEMORY.md"))
+	boundedMemory := truncateText(string(memoryBytes), 6000)
+	disabledSkills, _ := skill.NewDisabledStore(r.dataDir).Load()
+	skillText, err := r.skillPrompt(selected, disabledSkills)
+	if err != nil {
+		skillText = ""
+	}
+	toolsText := "Use tgbot-schedule list|show|create|pause|resume|delete|run|runs to manage this Bot's own scheduled reminders and agent tasks."
+	if r.config.Manager {
+		toolsText += "\n\nThis Bot is a Tgbot Manager with tgbot-manager tools enabled."
+	}
+	fileText := "When referring to a local file in your reply, use a Markdown link with the file path as its destination."
+
+	sections := []PromptPreviewSection{
+		{Name: "soul", Bytes: len(soul)},
+		{Name: "memory", Bytes: len(boundedMemory)},
+		{Name: "skills", Bytes: len(skillText)},
+		{Name: "tools", Bytes: len(toolsText)},
+		{Name: "files", Bytes: len(fileText)},
+	}
+	var parts []string
+	if soul != "" {
+		parts = append(parts, soul)
+	}
+	if boundedMemory != "" {
+		parts = append(parts, boundedMemory)
+	}
+	if skillText != "" {
+		parts = append(parts, skillText)
+	}
+	parts = append(parts, toolsText, fileText)
+	assembled := strings.Join(parts, "\n\n")
+	return PromptPreview{
+		TotalBytes: len(assembled),
+		Sections:   sections,
+		Content:    assembled,
+	}
+}
+
+func (r *Runtime) EnqueueWebhookJob(ctx context.Context, hook store.Webhook, sourceKey, prompt string) (store.Job, error) {
+	job, err := r.store.EnqueueWebhookJob(ctx, hook, r.config.OwnerID, sourceKey, prompt)
+	if err != nil {
+		return store.Job{}, err
+	}
+	select {
+	case r.queue <- job:
+		r.publishEvent(LiveEvent{Type: "queue_update", JobID: job.ID, Message: "Webhook: " + hook.Name})
+	default:
+		return job, errors.New("bot queue is full")
+	}
+	return job, nil
 }
 
 func (r *Runtime) ModelsCatalog(ctx context.Context, providerName, accountID string) ([]provider.Model, error) {

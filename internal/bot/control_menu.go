@@ -325,6 +325,24 @@ func (r *Runtime) handleCallbackQuery(ctx context.Context, cb *models.CallbackQu
 			r.answerCallback(ctx, cb.ID, "Task is no longer running.")
 		}
 
+	case strings.HasPrefix(data, cbMemUndo):
+		revID, err := strconv.ParseInt(strings.TrimPrefix(data, cbMemUndo), 10, 64)
+		if err != nil || revID <= 0 {
+			r.answerCallback(ctx, cb.ID, "Invalid revision")
+			return
+		}
+		rev, found, err := r.store.GetProfileRevision(ctx, revID)
+		if err != nil || !found || rev.Kind != "memory" {
+			r.answerCallback(ctx, cb.ID, "Revision not found")
+			return
+		}
+		if err := os.WriteFile(filepath.Join(r.dataDir, "MEMORY.md"), []byte(rev.Content), 0o600); err != nil {
+			r.answerCallback(ctx, cb.ID, "Undo failed")
+			return
+		}
+		r.answerCallback(ctx, cb.ID, "Memory restored")
+		r.editControlMessage(ctx, chatID, messageID, "Memory change undone.", nil)
+
 	default:
 		r.answerCallback(ctx, cb.ID, "Unknown action")
 	}

@@ -53,6 +53,8 @@ type Manager struct {
 	ctx                             context.Context
 	configPath, dataDir, socketPath string
 	webAppCfg                       config.WebAppConfig
+	loopGuardCfg                    config.LoopGuardConfig
+	usageCapsCfg                    config.UsageCapsConfig
 	webAppAddr                      string
 	newRuntime                      runtimeFactory
 	mu                              sync.Mutex
@@ -79,14 +81,21 @@ func New(ctx context.Context, configPath string, cfg config.Config) (*Manager, e
 		configPath: configPath,
 		dataDir:    dataDir,
 		socketPath: socketPath,
-		webAppCfg:  cfg.WebApp,
-		bots:       make(map[string]*managedBot),
+		webAppCfg:    cfg.WebApp,
+		loopGuardCfg: cfg.LoopGuard,
+		usageCapsCfg: cfg.UsageCaps,
+		bots:         make(map[string]*managedBot),
 	}
 	m.newRuntime = func(bcfg config.BotConfig, dataDir, configPath string) (botRuntime, error) {
 		m.mu.Lock()
 		wa := m.webAppCfg
+		lg := m.loopGuardCfg
+		uc := m.usageCapsCfg
 		m.mu.Unlock()
-		var opts []bot.RuntimeOption
+		opts := []bot.RuntimeOption{
+			bot.WithLoopGuard(lg),
+			bot.WithUsageCaps(uc),
+		}
 		if wa.HasPublicURL() {
 			opts = append(opts, bot.WithWebApp(wa.BotURL(bcfg.ID), wa.MenuButton))
 		}
@@ -415,6 +424,11 @@ func (m *Manager) reload() error {
 		m.webAppCfg.PublicURL = cfg.WebApp.PublicURL
 		m.webAppCfg.MenuButton = cfg.WebApp.MenuButton
 	}
+	globalsChanged := cfg.LoopGuard != m.loopGuardCfg || cfg.UsageCaps != m.usageCapsCfg
+	if globalsChanged {
+		m.loopGuardCfg = cfg.LoopGuard
+		m.usageCapsCfg = cfg.UsageCaps
+	}
 	old := make(map[string]*managedBot, len(m.bots))
 	for id, item := range m.bots {
 		old[id] = item
@@ -430,7 +444,7 @@ func (m *Manager) reload() error {
 			m.mu.Unlock()
 			continue
 		}
-		if !webAppBotChanged && item == prior.config && (prior.state == "running" || prior.state == "stopped") {
+		if !webAppBotChanged && !globalsChanged && item == prior.config && (prior.state == "running" || prior.state == "stopped") {
 			delete(updated, id)
 			continue
 		}
@@ -596,6 +610,19 @@ func (m *Manager) UpdateBotSoul(botID, soul string) error {
 	if !found {
 		_ = lock.Close()
 		return fmt.Errorf("unknown bot %q", botID)
+	}
+	var prevSoul string
+	for i := range projects {
+		if projects[i].Profile.ID == botID {
+			prevSoul = projects[i].Profile.Soul
+			break
+		}
+	}
+	if prevSoul != soul {
+		if st, openErr := store.Open(filepath.Join(m.dataDir, "bots", botID)); openErr == nil {
+			_, _ = st.SaveProfileRevision(context.Background(), "soul", prevSoul, "webapp")
+			_ = st.Close()
+		}
 	}
 	if err := config.SaveProjects(vault, projects); err != nil {
 		_ = lock.Close()

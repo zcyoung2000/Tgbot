@@ -368,3 +368,116 @@ func hasAgyEvent(events []provider.Event, kind, text string) bool {
 	}
 	return false
 }
+
+func TestACPSemverAtLeast(t *testing.T) {
+	cases := []struct {
+		v    string
+		want bool
+	}{
+		{"1.5.0", true},
+		{"v1.5.2", true},
+		{"1.6.0-beta.1", true},
+		{"2.0.0", true},
+		{"1.4.9", false},
+		{"", false},
+		{"unknown", false},
+	}
+	for _, tc := range cases {
+		if got := semverAtLeast(tc.v, 1, 5, 0); got != tc.want {
+			t.Errorf("semverAtLeast(%q) = %v, want %v", tc.v, got, tc.want)
+		}
+	}
+}
+
+func TestTurnPassesMCPServersOnResumeAndImagesAndSteerByVersion(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test installs a Python script as the fake CLI")
+	}
+	for _, tc := range []struct {
+		name      string
+		version   string
+		wantSteer provider.SteerOutcome
+	}{
+		{"v1.5.0 accepts steer", "1.5.0", provider.SteerAccepted},
+		{"v1.4.9 refuses steer", "1.4.9", provider.SteerRefused},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			binDir := filepath.Join(root, "bin")
+			if err := os.Mkdir(binDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			logPath := filepath.Join(root, "requests.jsonl")
+			readyPath := filepath.Join(root, "ready")
+			imgPath := filepath.Join(root, "img.png")
+			if err := os.WriteFile(imgPath, []byte("IMG"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			script := `#!/usr/bin/env python3
+import json, sys, time
+log = open(` + `"` + logPath + `"` + `, "a")
+for line in sys.stdin:
+    req = json.loads(line)
+    log.write(json.dumps(req) + "\n")
+    log.flush()
+    m = req.get("method")
+    rid = req.get("id")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{
+            "protocolVersion":1,
+            "agentInfo":{"name":"agy","version":"` + tc.version + `"},
+            "agentCapabilities":{"promptCapabilities":{"image":True},"sessionCapabilities":{"resume":{},"systemPrompt":{}}},
+            "authMethods":[]
+        }}), flush=True)
+    elif m == "session/resume":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"configOptions":[]}}), flush=True)
+    elif m == "session/prompt":
+        if not __import__("os").path.exists("` + readyPath + `"):
+            open("` + readyPath + `", "w").close()
+            time.sleep(0.25)
+            print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"old-s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok"}}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn"}}), flush=True)
+`
+			if err := os.WriteFile(filepath.Join(binDir, "agy"), []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			p := New("")
+			errCh := make(chan error, 1)
+			go func() {
+				_, err := p.Turn(context.Background(), provider.TurnInput{
+					Prompt:     "look",
+					CWD:        root,
+					Cursor:     json.RawMessage(`"old-s"`),
+					MCPServers: []provider.MCPServer{{Name: "fs", Command: os.Args[0]}},
+					Images:     []provider.ImageAttachment{{Path: imgPath, MimeType: "image/png"}},
+				}, nil)
+				errCh <- err
+			}()
+			deadline := time.Now().Add(3 * time.Second)
+			for {
+				if _, err := os.Stat(readyPath); err == nil {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("fake agy did not reach session/prompt")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if got := p.Steer(context.Background(), "adjust"); got != tc.wantSteer {
+				t.Fatalf("Steer = %q, want %q", got, tc.wantSteer)
+			}
+			if err := <-errCh; err != nil {
+				t.Fatal(err)
+			}
+			rawLog, _ := os.ReadFile(logPath)
+			logText := string(rawLog)
+			if !strings.Contains(logText, `"session/resume"`) || !strings.Contains(logText, `"mcpServers"`) || !strings.Contains(logText, `"fs"`) {
+				t.Fatalf("resume request missing mcpServers: %s", logText)
+			}
+			if !strings.Contains(logText, `"type": "image"`) && !strings.Contains(logText, `"type":"image"`) {
+				t.Fatalf("prompt request missing image block: %s", logText)
+			}
+		})
+	}
+}

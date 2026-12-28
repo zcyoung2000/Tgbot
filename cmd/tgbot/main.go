@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 
 	"tgbot/internal/managerbot"
+	"tgbot/internal/scheduletool"
 	"tgbot/internal/sendfile"
 	"tgbot/internal/skill"
 )
@@ -31,6 +32,12 @@ func main() {
 		return
 	case "tgbot-manager":
 		if err := managerbot.Execute(os.Args[1:], os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	case "tgbot-schedule":
+		if err := scheduletool.Execute(os.Args[1:], os.Stdout); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}

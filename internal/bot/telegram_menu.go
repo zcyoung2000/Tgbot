@@ -30,6 +30,7 @@ func configureTelegramMenuWithAPI(ctx context.Context, setCommands setBotCommand
 		{Command: "clear", Description: "Clear conversation history"},
 		{Command: "reset", Description: "Reset conversation and provider session"},
 		{Command: "memory", Description: "View or update bot memory"},
+		{Command: "voice", Description: "Toggle voice note replies (TTS)"},
 	}
 	updated, err := setCommands(ctx, &tg.SetMyCommandsParams{
 		Commands: commands,

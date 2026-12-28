@@ -16,6 +16,7 @@ import (
 	"tgbot/internal/provider"
 	"tgbot/internal/provider/codex"
 	"tgbot/internal/transcribe"
+	"tgbot/internal/tts"
 )
 
 // Check describes a single diagnostic finding.
@@ -121,6 +122,11 @@ func Run(configPath string, supervisorCheck func(dataDir string) (int, error)) [
 		add("OK", "stt", fmt.Sprintf("backend=%s", tr.Name()))
 	} else {
 		add("WARN", "stt", "not configured (voice/audio messages disabled)")
+	}
+	if synth := tts.FromEnv(); synth != nil {
+		add("OK", "tts", fmt.Sprintf("backend=%s", synth.Name()))
+	} else {
+		add("OK", "tts", "disabled (set TGBOT_TTS_PROVIDER to enable voice replies)")
 	}
 
 	return checks

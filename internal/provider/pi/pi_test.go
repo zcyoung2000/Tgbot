@@ -2,6 +2,7 @@ package pi
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -434,5 +435,92 @@ printf '%s\n' \
 	}
 	if result.Usage == nil || result.Usage.InputTokens != 100 || result.Usage.OutputTokens != 20 || result.Usage.Cost > 0.051 {
 		t.Fatalf("usage was double-counted: %+v", result.Usage)
+	}
+}
+
+func TestPiRPCChunkReassemblyAndInvalidSequenceReset(t *testing.T) {
+	chunks := &piRPCChunks{}
+	payload := []byte(`{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"reassembled"}}`)
+	half := len(payload) / 2
+	p1 := base64.StdEncoding.EncodeToString(payload[:half])
+	p2 := base64.StdEncoding.EncodeToString(payload[half:])
+	if got := chunks.accept(map[string]any{"chunkId": "c1", "index": float64(0), "count": float64(2), "byteLength": float64(len(payload)), "data": p1}); got != nil {
+		t.Fatalf("expected nil before final chunk, got %+v", got)
+	}
+	// Mismatched index resets state.
+	if got := chunks.accept(map[string]any{"chunkId": "c1", "index": float64(5), "count": float64(2), "byteLength": float64(len(payload)), "data": p2}); got != nil {
+		t.Fatalf("expected nil on bad chunk index, got %+v", got)
+	}
+	if got := chunks.accept(map[string]any{"chunkId": "c2", "index": float64(0), "count": float64(2), "byteLength": float64(len(payload)), "data": p1}); got != nil {
+		t.Fatalf("expected nil on first chunk of c2, got %+v", got)
+	}
+	assembled := chunks.accept(map[string]any{"chunkId": "c2", "index": float64(1), "count": float64(2), "byteLength": float64(len(payload)), "data": p2})
+	if assembled == nil || assembled["type"] != "message_update" {
+		t.Fatalf("assembled frame = %+v", assembled)
+	}
+}
+
+func TestPiTurnWiresFallbackMCPDirEphemeralAndImages(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test installs a shell script as the fake CLI")
+	}
+	root := t.TempDir()
+	binDir := filepath.Join(root, "bin")
+	if err := os.Mkdir(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	logArgs := filepath.Join(root, "args.txt")
+	logReq := filepath.Join(root, "req.json")
+	logMCP := filepath.Join(root, "mcp.json")
+	imgPath := filepath.Join(root, "pic.png")
+	if err := os.WriteFile(imgPath, []byte("PNGDATA"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cli := filepath.Join(binDir, "pi")
+	script := "#!/bin/sh\n" +
+		"printf '%s\\n' \"$*\" > \"" + logArgs + "\"\n" +
+		"if [ -n \"$PI_CODING_AGENT_DIR\" ] && [ -f \"$PI_CODING_AGENT_DIR/mcp.json\" ]; then cp \"$PI_CODING_AGENT_DIR/mcp.json\" \"" + logMCP + "\"; fi\n" +
+		"IFS= read -r req\n" +
+		"printf '%s\\n' \"$req\" > \"" + logReq + "\"\n" +
+		"printf '%s\\n' '{\"id\":\"turn-1\",\"type\":\"response\",\"success\":true}' '{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"text_delta\",\"delta\":\"ok\"}}' '{\"type\":\"agent_settled\"}'\n"
+	if err := os.WriteFile(cli, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	dataDir := filepath.Join(root, "data")
+	sessionFile := filepath.Join(dataDir, "sessions", "pi.jsonl")
+	if err := os.MkdirAll(filepath.Dir(sessionFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sessionFile, []byte("keep-main"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res, err := New(dataDir).Turn(context.Background(), provider.TurnInput{
+		Prompt:     "inspect",
+		CWD:        root,
+		Ephemeral:  true,
+		MCPServers: []provider.MCPServer{{Name: "docs", Command: "npx", Args: []string{"-y", "docs"}}},
+		Images:     []provider.ImageAttachment{{Path: imgPath, MimeType: "image/png"}},
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Cursor) != 0 {
+		t.Fatalf("ephemeral turn returned cursor: %s", res.Cursor)
+	}
+	if saved, err := os.ReadFile(sessionFile); err != nil || string(saved) != "keep-main" {
+		t.Fatalf("ephemeral turn modified main session: %q %v", saved, err)
+	}
+	argsData, _ := os.ReadFile(logArgs)
+	if !strings.Contains(string(argsData), "--no-session") || !strings.Contains(string(argsData), "--agent-dir") {
+		t.Fatalf("missing --no-session/--agent-dir: %s", argsData)
+	}
+	mcpData, _ := os.ReadFile(logMCP)
+	if !strings.Contains(string(mcpData), `"docs"`) {
+		t.Fatalf("fallback mcp.json missing server: %s", mcpData)
+	}
+	reqData, _ := os.ReadFile(logReq)
+	if !strings.Contains(string(reqData), `"image/png"`) || !strings.Contains(string(reqData), base64.StdEncoding.EncodeToString([]byte("PNGDATA"))) {
+		t.Fatalf("prompt frame missing image attachment: %s", reqData)
 	}
 }

@@ -3,5 +3,12 @@
   "webApp": {
     "listen": "127.0.0.1:8765"
   },
+  "loopGuard": {
+    "steerAt": 5,
+    "unattendedStopAt": 20
+  },
+  "usageCaps": {
+    "stops": "unattended"
+  },
   "bots": []
 }

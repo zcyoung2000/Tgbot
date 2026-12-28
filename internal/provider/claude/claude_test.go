@@ -2,7 +2,9 @@ package claude
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -316,5 +318,70 @@ func TestLiveAuthenticatedTurn(t *testing.T) {
 	}
 	if string(second.Cursor) != string(first.Cursor) || !strings.Contains(strings.ToLower(second.Text), "cedar-731") {
 		t.Fatal("Claude did not retain the native session")
+	}
+}
+
+func TestClaudeSyntheticRefusalsAndImageBlocks(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test installs a shell script as the fake CLI")
+	}
+	for _, tc := range []struct {
+		name      string
+		frames    []string
+		wantKind  provider.ErrorKind
+		preActive bool
+	}{
+		{
+			name: "synthetic auth after preamble",
+			frames: []string{
+				`{"type":"system","subtype":"init","session_id":"s1"}`,
+				`{"type":"system","subtype":"status","status":"requesting"}`,
+				`{"type":"assistant","error":"authentication_failed","is_api_error_message":true,"message":{"model":"<synthetic>","content":[{"type":"text","text":"Invalid API key"}]}}`,
+				`{"type":"result","is_error":true,"result":"Invalid API key","total_cost_usd":0}`,
+			},
+			wantKind:  provider.ErrorAuth,
+			preActive: true,
+		},
+		{
+			name: "synthetic usage limit after rate_limit_event",
+			frames: []string{
+				`{"type":"rate_limit_event","rate_limit_info":{}}`,
+				`{"type":"assistant","api_error":"usage_limit_reached","error":"rate_limit","is_api_error_message":true,"message":{"model":"<synthetic>","content":[{"type":"text","text":"Usage limit reached"}]}}`,
+				`{"type":"result","is_error":true,"result":"Usage limit reached","total_cost_usd":0}`,
+			},
+			wantKind:  provider.ErrorUsageLimit,
+			preActive: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			binDir := t.TempDir()
+			cli := filepath.Join(binDir, "claude")
+			var b strings.Builder
+			b.WriteString("#!/bin/sh\nIFS= read -r prompt || exit 2\n")
+			for _, f := range tc.frames {
+				b.WriteString("printf '%s\\n' '" + f + "'\n")
+			}
+			b.WriteString("exit 1\n")
+			if err := os.WriteFile(cli, []byte(b.String()), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			_, err := New().Turn(context.Background(), provider.TurnInput{Prompt: "hi", CWD: t.TempDir()}, nil)
+			var pe *provider.ProviderError
+			if !errors.As(err, &pe) || pe.Kind != tc.wantKind || pe.PreActivity != tc.preActive {
+				t.Fatalf("got err=%v (pe=%+v), want kind=%s preActivity=%v", err, pe, tc.wantKind, tc.preActive)
+			}
+		})
+	}
+
+	root := t.TempDir()
+	imgPath := filepath.Join(root, "shot.jpg")
+	if err := os.WriteFile(imgPath, []byte("JPEG"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	content := buildUserContent("describe", []provider.ImageAttachment{{Path: imgPath, MimeType: "image/jpeg"}}, true)
+	encoded, _ := json.Marshal(content)
+	if !strings.Contains(string(encoded), "image/jpeg") || !strings.Contains(string(encoded), base64.StdEncoding.EncodeToString([]byte("JPEG"))) {
+		t.Fatalf("expected base64 image block, got %s", encoded)
 	}
 }

@@ -1,9 +1,11 @@
 package bot
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"log/slog"
+	"os/exec"
 	"strconv"
 	"strings"
 	"time"
@@ -46,6 +48,10 @@ func (r *Runtime) runScheduler(ctx context.Context, done chan<- struct{}) {
 
 	for {
 		nextWake, hasWake, err := r.store.NextScheduledWake(ctx)
+		staggerWake, hasStagger := r.nextStaggerWake()
+		if hasStagger && (!hasWake || staggerWake.Before(nextWake)) {
+			nextWake, hasWake = staggerWake, true
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -79,6 +85,79 @@ func (r *Runtime) runScheduler(ctx context.Context, done chan<- struct{}) {
 	}
 }
 
+func (r *Runtime) nextStaggerWake() (time.Time, bool) {
+	r.staggerMu.Lock()
+	defer r.staggerMu.Unlock()
+	var earliest time.Time
+	now := time.Now().UTC()
+	for id, until := range r.staggerUntil {
+		if !until.After(now) {
+			delete(r.staggerUntil, id)
+			continue
+		}
+		if earliest.IsZero() || until.Before(earliest) {
+			earliest = until
+		}
+	}
+	return earliest, !earliest.IsZero()
+}
+
+func (r *Runtime) runPrecheck(ctx context.Context, cmdLine string) (stdout string, err error) {
+	checkCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(checkCtx, "sh", "-c", cmdLine)
+	cmd.Dir = r.config.Workspace
+	var out, errBuf bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &errBuf
+	if runErr := cmd.Run(); runErr != nil {
+		msg := strings.TrimSpace(errBuf.String())
+		if msg == "" {
+			msg = runErr.Error()
+		}
+		return "", fmt.Errorf("precheck failed: %s", msg)
+	}
+	return strings.TrimSpace(out.String()), nil
+}
+
+func (r *Runtime) RunScheduledTaskNow(ctx context.Context, taskID string) (store.ScheduledRun, error) {
+	task, found, err := r.store.GetScheduledTask(ctx, taskID)
+	if err != nil {
+		return store.ScheduledRun{}, err
+	}
+	if !found {
+		return store.ScheduledRun{}, fmt.Errorf("schedule %q not found", taskID)
+	}
+	promptOverride := ""
+	if task.Kind == "agent_turn" && strings.TrimSpace(task.PrecheckCmd) != "" {
+		preOut, preErr := r.runPrecheck(ctx, task.PrecheckCmd)
+		if preErr != nil {
+			return store.ScheduledRun{}, preErr
+		}
+		if preOut != "" {
+			promptOverride = "[Precheck output]:\n" + truncateHead(preOut, 4000) + "\n\n" + task.Payload
+		}
+	}
+	runID := schedule.NewID("run")
+	run, createdJob, err := r.store.TriggerScheduledTaskNow(ctx, task.ID, r.config.OwnerID, runID, promptOverride)
+	if err != nil {
+		return store.ScheduledRun{}, err
+	}
+	r.publishEvent(LiveEvent{Type: "schedule_update", JobID: createdJob.ID, Message: task.Name})
+	if createdJob.Kind == "reminder_delivery" {
+		if err := r.deliverJob(ctx, *createdJob); err != nil {
+			slog.Warn("deliver manual reminder", "bot", r.config.ID, "schedule", task.ID, "run", run.ID, "error", r.redact(err.Error()))
+		}
+		return run, nil
+	}
+	select {
+	case r.queue <- *createdJob:
+	default:
+		slog.Warn("manual scheduled job persisted but in-memory queue is full", "bot", r.config.ID, "schedule", task.ID, "job", createdJob.ID)
+	}
+	return run, nil
+}
+
 func (r *Runtime) processDueSchedules(ctx context.Context) {
 	now := time.Now().UTC()
 	due, err := r.store.DueScheduledTasks(ctx, now)
@@ -88,6 +167,11 @@ func (r *Runtime) processDueSchedules(ctx context.Context) {
 		}
 		return
 	}
+	staggerStep := r.catchUpStagger
+	if staggerStep <= 0 {
+		staggerStep = 15 * time.Second
+	}
+	staggerIdx := 0
 	for _, task := range due {
 		if ctx.Err() != nil {
 			return
@@ -97,10 +181,56 @@ func (r *Runtime) processDueSchedules(ctx context.Context) {
 			slog.Error("parse scheduled next_run_at", "bot", r.config.ID, "schedule", task.ID, "error", err)
 			continue
 		}
-		plan, err := schedule.PlanDueTask(task.ScheduleKind, task.ScheduleSpec, task.Timezone, task.MisfirePolicy, dueAt, now)
+		plan, err := schedule.PlanDueTaskWithWindow(task.ScheduleKind, task.ScheduleSpec, task.Timezone, task.MisfirePolicy, dueAt, now, task.CatchUpMaxMinutes)
 		if err != nil {
 			slog.Error("plan due scheduled task", "bot", r.config.ID, "schedule", task.ID, "error", err)
 			continue
+		}
+		if plan.Missed {
+			runID := schedule.NewID("run")
+			if err := r.store.RecordMissedScheduledRun(ctx, task.ID, plan.OccurrenceKey, plan.ScheduledAt, plan.NextRunAt, plan.DisableAfter, runID, fmt.Sprintf("missed catch-up window (%dm)", task.CatchUpMaxMinutes)); err != nil {
+				slog.Error("record missed scheduled run", "bot", r.config.ID, "schedule", task.ID, "error", err)
+			}
+			continue
+		}
+		if task.Kind == "agent_turn" && plan.IsMisfire && plan.ShouldRun {
+			r.staggerMu.Lock()
+			if r.staggerUntil == nil {
+				r.staggerUntil = make(map[string]time.Time)
+			}
+			until, exists := r.staggerUntil[task.ID]
+			if exists && now.Before(until) {
+				r.staggerMu.Unlock()
+				continue
+			}
+			if !exists && staggerIdx > 0 {
+				r.staggerUntil[task.ID] = now.Add(time.Duration(staggerIdx) * staggerStep)
+				staggerIdx++
+				r.staggerMu.Unlock()
+				continue
+			}
+			delete(r.staggerUntil, task.ID)
+			staggerIdx++
+			r.staggerMu.Unlock()
+		}
+		promptOverride := ""
+		if task.Kind == "agent_turn" && plan.ShouldRun && strings.TrimSpace(task.PrecheckCmd) != "" {
+			preOut, preErr := r.runPrecheck(ctx, task.PrecheckCmd)
+			runID := schedule.NewID("run")
+			if preErr != nil {
+				_ = r.store.RecordFailedPrecheckRun(ctx, task.ID, plan.OccurrenceKey, plan.ScheduledAt, plan.NextRunAt, plan.DisableAfter, runID, preErr.Error())
+				n, until, shouldAlert, _ := r.store.RecordScheduledTaskOutcome(ctx, task.ID, false, "", now)
+				if shouldAlert && r.telegram != nil && r.config.OwnerID > 0 {
+					_, _ = r.sendRichMessage(ctx, r.config.OwnerID, plainRichMessage(fmt.Sprintf("Schedule %q (%s) failed precheck %d consecutive times and entered backoff until %s.", task.Name, task.ID, n, until)), nil)
+				}
+				continue
+			}
+			if preOut == "" {
+				_ = r.store.RecordSilentScheduledRun(ctx, task.ID, plan.OccurrenceKey, plan.ScheduledAt, plan.NextRunAt, plan.DisableAfter, runID, "precheck produced no output")
+				r.publishEvent(LiveEvent{Type: "schedule_update", Message: task.Name + " (silent precheck)"})
+				continue
+			}
+			promptOverride = "[Precheck output]:\n" + truncateHead(preOut, 4000) + "\n\n" + task.Payload
 		}
 		reminderPrefix := ""
 		if task.Kind == "reminder" && plan.IsMisfire && plan.ShouldRun {
@@ -108,7 +238,7 @@ func (r *Runtime) processDueSchedules(ctx context.Context) {
 			reminderPrefix = fmt.Sprintf("[Delayed reminder, originally scheduled for %s]\n\n", plan.ScheduledAt.In(loc).Format("2006-01-02 15:04 MST"))
 		}
 		runID := schedule.NewID("run")
-		run, createdJob, skipped, err := r.store.TriggerDueScheduledTask(ctx, task.ID, plan.OccurrenceKey, plan.ScheduledAt, r.config.OwnerID, plan.NextRunAt, plan.DisableAfter, reminderPrefix, runID)
+		run, createdJob, skipped, err := r.store.TriggerDueScheduledTask(ctx, task.ID, plan.OccurrenceKey, plan.ScheduledAt, r.config.OwnerID, plan.NextRunAt, plan.DisableAfter, reminderPrefix, runID, promptOverride)
 		if err != nil {
 			slog.Error("trigger scheduled task", "bot", r.config.ID, "schedule", task.ID, "error", err)
 			continue
@@ -291,11 +421,12 @@ func (r *Runtime) handleScheduleCommand(ctx context.Context, chatID int64, raw s
 			"/schedule show <id>\n" +
 			"/schedule pause <id>\n" +
 			"/schedule resume <id>\n" +
+			"/schedule run <id>\n" +
 			"/schedule delete <id>\n" +
 			"/schedule runs <id>\n" +
 			"/schedule cancel-run <run-id>\n" +
 			"/schedule add reminder --name <name> (--at <time> | --daily <HH:MM> | --weekly <Mon,Wed> --time <HH:MM> | --every <dur>) [--timezone <IANA>] [--misfire run_once|skip] --text <message>\n" +
-			"/schedule add agent --name <name> (...same schedule flags...) --prompt <prompt>"
+			"/schedule add agent --name <name> (...same schedule flags...) [--model <id>] [--precheck <cmd>] [--silent-if-empty] [--no-isolate] [--remember-last-run] [--catch-up-max <min>] --prompt <prompt>"
 		_, _ = r.sendRichMessage(ctx, chatID, plainRichMessage(usage), nil)
 		return
 	}
@@ -326,6 +457,9 @@ func (r *Runtime) handleScheduleCommand(ctx context.Context, chatID int64, raw s
 			if nextDisplay == "" {
 				nextDisplay = "none"
 			}
+			if task.ConsecutiveFailures >= 3 {
+				state += fmt.Sprintf(", backoff=%d fails", task.ConsecutiveFailures)
+			}
 			fmt.Fprintf(&b, "- %s (%s, %s, %s) · %s · next: %s\n", task.ID, task.Kind, state, task.Timezone, task.Name, nextDisplay)
 		}
 		_, _ = r.sendRichMessage(ctx, chatID, plainRichMessage(strings.TrimSpace(b.String())), nil)
@@ -340,8 +474,9 @@ func (r *Runtime) handleScheduleCommand(ctx context.Context, chatID int64, raw s
 			_, _ = r.sendRichMessage(ctx, chatID, plainRichMessage("Schedule not found."), nil)
 			return
 		}
-		text := fmt.Sprintf("ID: %s\nName: %s\nKind: %s\nEnabled: %t\nSchedule: %s (%s)\nTimezone: %s\nNext run (UTC): %s\nMisfire: %s\nOverlap: %s",
-			task.ID, task.Name, task.Kind, task.Enabled, task.ScheduleKind, task.ScheduleSpec, task.Timezone, task.NextRunAt, task.MisfirePolicy, task.OverlapPolicy)
+		text := fmt.Sprintf("ID: %s\nName: %s\nKind: %s\nEnabled: %t\nSchedule: %s (%s)\nTimezone: %s\nNext run (UTC): %s\nMisfire: %s\nOverlap: %s\nIsolated: %t\nModel: %s\nPrecheck: %s\nSilent if empty: %t\nRemember last run: %t\nFailures: %d\nBackoff until: %s",
+			task.ID, task.Name, task.Kind, task.Enabled, task.ScheduleKind, task.ScheduleSpec, task.Timezone, task.NextRunAt, task.MisfirePolicy, task.OverlapPolicy,
+			task.IsolatedSession, modelLabel(task.Model), task.PrecheckCmd, task.SilentIfEmpty, task.RememberLastRun, task.ConsecutiveFailures, task.BackoffUntil)
 		_, _ = r.sendRichMessage(ctx, chatID, plainRichMessage(text), nil)
 
 	case "pause":
@@ -356,6 +491,18 @@ func (r *Runtime) handleScheduleCommand(ctx context.Context, chatID int64, raw s
 		}
 		r.WakeScheduler()
 		_, _ = r.sendRichMessage(ctx, chatID, plainRichMessage("Paused schedule "+tokens[2]+"."), nil)
+
+	case "run":
+		if len(tokens) != 3 {
+			_, _ = r.sendRichMessage(ctx, chatID, plainRichMessage("Usage: /schedule run <id>"), nil)
+			return
+		}
+		run, err := r.RunScheduledTaskNow(ctx, tokens[2])
+		if err != nil {
+			_, _ = r.sendRichMessage(ctx, chatID, plainRichMessage("Could not run schedule: "+err.Error()), nil)
+			return
+		}
+		_, _ = r.sendRichMessage(ctx, chatID, plainRichMessage(fmt.Sprintf("Triggered %s (run %s, job #%d).", tokens[2], run.ID, run.JobID)), nil)
 
 	case "resume":
 		if len(tokens) != 3 {
@@ -484,6 +631,10 @@ func parseScheduleAdd(args []string, defaultTZ string, now time.Time) (store.Sch
 			flags[name] = inline
 			continue
 		}
+		if name == "silent-if-empty" || name == "no-isolate" || name == "remember-last-run" {
+			flags[name] = "true"
+			continue
+		}
 		if i+1 >= len(args) {
 			return store.ScheduledTask{}, fmt.Errorf("missing value for --%s", name)
 		}
@@ -543,18 +694,32 @@ func parseScheduleAdd(args []string, defaultTZ string, now time.Time) (store.Sch
 	if err != nil {
 		return store.ScheduledTask{}, err
 	}
+	catchUpMax := schedule.DefaultCatchUpMaxMinutes
+	if rawCatchUp := strings.TrimSpace(flags["catch-up-max"]); rawCatchUp != "" {
+		v, convErr := strconv.Atoi(rawCatchUp)
+		if convErr != nil || v < 0 {
+			return store.ScheduledTask{}, fmt.Errorf("--catch-up-max must be a non-negative integer")
+		}
+		catchUpMax = v
+	}
 	return store.ScheduledTask{
-		ID:            schedule.NewID("sch"),
-		Name:          name,
-		Kind:          kind,
-		Payload:       payload,
-		ScheduleKind:  scheduleKind,
-		ScheduleSpec:  scheduleSpec,
-		Timezone:      tz,
-		NextRunAt:     nextUTC.UTC().Format(time.RFC3339Nano),
-		Enabled:       true,
-		MisfirePolicy: misfire,
-		OverlapPolicy: "skip",
+		ID:                schedule.NewID("sch"),
+		Name:              name,
+		Kind:              kind,
+		Payload:           payload,
+		ScheduleKind:      scheduleKind,
+		ScheduleSpec:      scheduleSpec,
+		Timezone:          tz,
+		NextRunAt:         nextUTC.UTC().Format(time.RFC3339Nano),
+		Enabled:           true,
+		MisfirePolicy:     misfire,
+		OverlapPolicy:     "skip",
+		Model:             strings.TrimSpace(flags["model"]),
+		PrecheckCmd:       strings.TrimSpace(flags["precheck"]),
+		SilentIfEmpty:     strings.EqualFold(flags["silent-if-empty"], "true"),
+		IsolatedSession:   !strings.EqualFold(flags["no-isolate"], "true"),
+		RememberLastRun:   strings.EqualFold(flags["remember-last-run"], "true"),
+		CatchUpMaxMinutes: catchUpMax,
 	}, nil
 }
 

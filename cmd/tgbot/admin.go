@@ -29,6 +29,7 @@ type options struct {
 	telegram                         bool
 	phone                            bool
 	disableManager                   bool
+	disableAutoMemory                bool
 	changed                          map[string]bool
 	profile                          config.BotConfig
 }
@@ -98,8 +99,10 @@ func parse(command string, args []string) (options, error) {
 		f.StringVar(&o.profile.TurnTimeout, "turn-timeout", "", "max duration per provider turn (e.g. 30m)")
 		f.StringVar(&o.profile.ID, "bot", "", "local project ID")
 		f.BoolVar(&o.profile.Manager, "manager", false, "enable Bot management tools")
+		f.BoolVar(&o.profile.AutoMemory, "auto-memory", false, "enable automatic durable memory capture")
 		if command == "update" {
 			f.BoolVar(&o.disableManager, "no-manager", false, "disable Bot management tools")
+			f.BoolVar(&o.disableAutoMemory, "no-auto-memory", false, "disable automatic durable memory capture")
 		}
 	case "list":
 	case "show":
@@ -122,6 +125,9 @@ func parse(command string, args []string) (options, error) {
 	}
 	if o.profile.Manager && o.disableManager {
 		return o, errors.New("--manager and --no-manager cannot be used together")
+	}
+	if o.profile.AutoMemory && o.disableAutoMemory {
+		return o, errors.New("--auto-memory and --no-auto-memory cannot be used together")
 	}
 	if command == "create" || command == "update" {
 		name := provider.CanonicalName(o.profile.Provider)
@@ -323,7 +329,7 @@ func reportProjects(projects []config.Project, cfg config.Config, command, id st
 			if project.Profile.ID != id {
 				continue
 			}
-			fmt.Printf("ID: %s\nName: %s\nTelegram: @%s (%d)\nProvider: %s\nModel: %s\nWorkspace: %s\nManager Bot: %t\nManager ID: %d\nSoul: %s\n", project.Profile.ID, project.Profile.Name, project.Username, project.Profile.TelegramID, project.Profile.Provider, project.Profile.Model, project.Profile.Workspace, project.Profile.Manager, project.ManagerID, project.Profile.Soul)
+			fmt.Printf("ID: %s\nName: %s\nTelegram: @%s (%d)\nProvider: %s\nModel: %s\nWorkspace: %s\nManager Bot: %t\nAuto Memory: %t\nManager ID: %d\nSoul: %s\n", project.Profile.ID, project.Profile.Name, project.Username, project.Profile.TelegramID, project.Profile.Provider, project.Profile.Model, project.Profile.Workspace, project.Profile.Manager, project.Profile.AutoMemory, project.ManagerID, project.Profile.Soul)
 			return nil
 		}
 		return fmt.Errorf("unknown project bot %q", id)
@@ -350,7 +356,7 @@ func reportProjects(projects []config.Project, cfg config.Config, command, id st
 }
 
 func (o options) hasUpdateFields() bool {
-	for _, name := range []string{"name", "soul", "provider", "model", "workspace", "timezone", "turn-timeout", "telegram-name", "about", "description", "manager", "no-manager"} {
+	for _, name := range []string{"name", "soul", "provider", "model", "workspace", "timezone", "turn-timeout", "telegram-name", "about", "description", "manager", "no-manager", "auto-memory", "no-auto-memory"} {
 		if o.changed[name] {
 			return true
 		}
@@ -378,6 +384,12 @@ func (o options) update(ctx context.Context, v *credentials.Vault, cfg config.Co
 	}
 	if o.changed["no-manager"] {
 		project.Profile.Manager = false
+	}
+	if o.changed["auto-memory"] {
+		project.Profile.AutoMemory = true
+	}
+	if o.changed["no-auto-memory"] {
+		project.Profile.AutoMemory = false
 	}
 	if o.changed["provider"] && project.Profile.Provider != o.profile.Provider {
 		project.Profile.Provider = o.profile.Provider

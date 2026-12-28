@@ -237,6 +237,7 @@ func OccurrenceKeyFor(scheduleKind, spec, tzName string, scheduledAt time.Time) 
 // MisfirePlan describes how to execute or advance a due task at `now`.
 type MisfirePlan struct {
 	ShouldRun     bool
+	Missed        bool
 	OccurrenceKey string
 	ScheduledAt   time.Time
 	NextRunAt     string
@@ -244,11 +245,18 @@ type MisfirePlan struct {
 	IsMisfire     bool
 }
 
+const DefaultCatchUpMaxMinutes = 720
+
 // PlanDueTask computes the occurrence to fire (if any) and the next next_run_at
-// for a task whose scheduled next_run_at <= now.
-// For run_once, multiple missed cycles collapse to the single latest due occurrence.
-// For skip, all past occurrences are dropped and the task advances past now.
+// for a task whose scheduled next_run_at <= now, using the default 12h catch-up window.
 func PlanDueTask(scheduleKind, spec, tzName, misfirePolicy string, dueAt, now time.Time) (MisfirePlan, error) {
+	return PlanDueTaskWithWindow(scheduleKind, spec, tzName, misfirePolicy, dueAt, now, DefaultCatchUpMaxMinutes)
+}
+
+// PlanDueTaskWithWindow computes the occurrence to fire (if any) and the next next_run_at
+// using catchUpMaxMinutes (<= 0 disables the window limit; otherwise overdue occurrences
+// older than the window are marked Missed).
+func PlanDueTaskWithWindow(scheduleKind, spec, tzName, misfirePolicy string, dueAt, now time.Time, catchUpMaxMinutes int) (MisfirePlan, error) {
 	if dueAt.After(now) {
 		return MisfirePlan{}, nil
 	}
@@ -270,7 +278,13 @@ func PlanDueTask(scheduleKind, spec, tzName, misfirePolicy string, dueAt, now ti
 
 	chosen := dueAt
 	// For run_once, collapse multiple missed cycles to the latest due occurrence <= now.
-	if scheduleKind != "once" && isMisfire {
+	if scheduleKind == "interval" && isMisfire {
+		d, parseErr := time.ParseDuration(strings.TrimSpace(spec))
+		if parseErr == nil && d >= time.Minute {
+			steps := now.Sub(dueAt) / d
+			chosen = dueAt.Add(steps * d)
+		}
+	} else if scheduleKind != "once" && isMisfire {
 		cursor := dueAt
 		for step := 0; step < 10000; step++ {
 			nextCandidate, _, ok, nextErr := NextOccurrence(scheduleKind, spec, tzName, cursor)
@@ -280,6 +294,17 @@ func PlanDueTask(scheduleKind, spec, tzName, misfirePolicy string, dueAt, now ti
 			chosen = nextCandidate
 			cursor = nextCandidate
 		}
+	}
+	if isMisfire && catchUpMaxMinutes > 0 && now.Sub(chosen) > time.Duration(catchUpMaxMinutes)*time.Minute {
+		return MisfirePlan{
+			ShouldRun:     false,
+			Missed:        true,
+			OccurrenceKey: OccurrenceKeyFor(scheduleKind, spec, tzName, chosen),
+			ScheduledAt:   chosen.UTC(),
+			NextRunAt:     nextStr,
+			DisableAfter:  disableAfter,
+			IsMisfire:     true,
+		}, nil
 	}
 	return MisfirePlan{
 		ShouldRun:     true,

@@ -3,6 +3,7 @@ package claude
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 
@@ -27,6 +29,7 @@ type StreamCLI struct {
 	PermissionArgs   []string
 	SystemPromptArgs []string
 	TurnUsageKey     string // Metadata key for CLIs whose result.usage spans the whole session.
+	SupportsImages   bool
 
 	mu     sync.Mutex
 	cancel context.CancelFunc
@@ -46,6 +49,7 @@ func New() *Provider {
 		DisplayName:      "Claude Code",
 		PermissionArgs:   []string{"--permission-mode", "bypassPermissions"},
 		SystemPromptArgs: []string{"--system-prompt-snapshot", "off"},
+		SupportsImages:   true,
 	}}
 }
 
@@ -106,7 +110,7 @@ func (p *StreamCLI) Turn(ctx context.Context, in provider.TurnInput, onEvent pro
 	}()
 
 	var session string
-	if len(in.Cursor) > 0 {
+	if !in.Ephemeral && len(in.Cursor) > 0 {
 		_ = json.Unmarshal(in.Cursor, &session)
 	}
 	result, err := p.run(ctx, in, session, onEvent)
@@ -128,7 +132,7 @@ func (p *StreamCLI) run(ctx context.Context, in provider.TurnInput, session stri
 	args = append(args, p.PermissionArgs...)
 	if session != "" {
 		args = append(args, "--resume", session)
-	} else if in.History != "" {
+	} else if in.History != "" && !in.Ephemeral {
 		prompt = "Conversation so far:\n" + in.History + "\n\nCurrent message:\n" + prompt
 	}
 	if in.System != "" {
@@ -179,7 +183,8 @@ func (p *StreamCLI) run(ctx context.Context, in provider.TurnInput, session stri
 		}
 		p.mu.Unlock()
 	}()
-	initial, err := json.Marshal(map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": []map[string]string{{"type": "text", "text": prompt}}}})
+	content := buildUserContent(prompt, in.Images, p.SupportsImages)
+	initial, err := json.Marshal(map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": content}})
 	if err != nil {
 		_ = provider.KillCommand(cmd)
 		_ = cmd.Wait()
@@ -199,6 +204,7 @@ func (p *StreamCLI) run(ctx context.Context, in provider.TurnInput, session stri
 	var turnUsage *tokenUsage
 	var final *frame
 	var started bool
+	var refusal *provider.ProviderError
 	turns := 0
 	toolNames := make(map[string]string)
 	toolIDsByIndex := make(map[int]string)
@@ -213,7 +219,7 @@ scanLoop:
 			continue
 		}
 		nested := event.ParentToolUseID != ""
-		if event.SessionID != "" && !nested {
+		if event.SessionID != "" && !nested && !in.Ephemeral {
 			session = event.SessionID
 			cursor, _ := json.Marshal(session)
 			in.CheckpointCursor(cursor)
@@ -223,8 +229,17 @@ scanLoop:
 				turnUsage = snapshot
 			}
 		}
+		if !nested && isPreambleFrame(event) {
+			continue
+		}
 		switch event.Type {
 		case "assistant":
+			if !nested {
+				if syn := detectSyntheticRefusal(event, !started); syn != nil {
+					refusal = syn
+					continue
+				}
+			}
 			started = true
 			if !nested {
 				// Some CLIs emit multiple blocks with the same message ID. The
@@ -389,6 +404,15 @@ scanLoop:
 		if onEvent != nil {
 			onEvent(provider.Event{Kind: "error", Text: message})
 		}
+		if refusal != nil {
+			if refusal.Message == "" {
+				refusal.Message = message
+			}
+			return provider.TurnResult{}, refusal
+		}
+		if classified := classifyClaudeFailure(message, !started); classified != nil {
+			return provider.TurnResult{}, classified
+		}
 		return provider.TurnResult{}, fmt.Errorf("%s failed: %s", p.DisplayName, message)
 	}
 	text := final.Result
@@ -413,7 +437,10 @@ scanLoop:
 		}
 		usage.Cost, usage.Currency = *final.Cost, "USD"
 	}
-	cursor, _ := json.Marshal(session)
+	var cursor json.RawMessage
+	if !in.Ephemeral {
+		cursor, _ = json.Marshal(session)
+	}
 	return provider.TurnResult{Text: text, Cursor: cursor, Usage: usage}, nil
 }
 
@@ -466,19 +493,24 @@ func writeMCPConfig(servers []provider.MCPServer) (string, func(), error) {
 }
 
 type frame struct {
-	Type            string
-	Subtype         string
-	Event           json.RawMessage `json:"event"`
-	SessionID       string          `json:"session_id"`
-	ParentToolUseID string          `json:"parent_tool_use_id"`
-	IsError         bool            `json:"is_error"`
-	Errors          []string
-	Result          string
-	Cost            *float64 `json:"total_cost_usd"`
-	Usage           *tokenUsage
-	Meta            map[string]json.RawMessage `json:"_meta"`
-	Message         struct {
+	Type              string
+	Subtype           string
+	Error             string                     `json:"error"`
+	APIError          string                     `json:"api_error"`
+	IsAPIErrorMessage bool                       `json:"is_api_error_message"`
+	IsReplay          bool                       `json:"isReplay"`
+	Event             json.RawMessage            `json:"event"`
+	SessionID         string                     `json:"session_id"`
+	ParentToolUseID   string                     `json:"parent_tool_use_id"`
+	IsError           bool                       `json:"is_error"`
+	Errors            []string
+	Result            string
+	Cost              *float64 `json:"total_cost_usd"`
+	Usage             *tokenUsage
+	Meta              map[string]json.RawMessage `json:"_meta"`
+	Message           struct {
 		ID      string
+		Model   string
 		Content []claudeContentBlock
 		Usage   *tokenUsage
 	}
@@ -559,6 +591,107 @@ func addUsage(total *provider.Usage, u *tokenUsage) *provider.Usage {
 	}
 	total.CacheWriteTokens += writeTokens
 	return total
+}
+
+var (
+	claudeOAuthExpiredPattern = regexp.MustCompile(`(?i)\boauth\b.{0,40}\b(?:expired|revoked)\b`)
+	claudeUsageLimitPattern   = regexp.MustCompile(`(?i)(?:usage[\s_-]*limit|rate[\s_-]*limit|hit your limit|quota exceeded|too many requests)`)
+)
+
+func isPreambleFrame(f frame) bool {
+	if f.Type == "system" && (f.Subtype == "init" || f.Subtype == "status") {
+		return true
+	}
+	if f.Type == "user" && f.IsReplay {
+		return true
+	}
+	if f.Type == "rate_limit_event" {
+		return true
+	}
+	return false
+}
+
+func detectSyntheticRefusal(f frame, preActivity bool) *provider.ProviderError {
+	if f.Type != "assistant" || f.Message.Model != "<synthetic>" || !f.IsAPIErrorMessage || len(f.Message.Content) == 0 {
+		return nil
+	}
+	var text strings.Builder
+	for _, block := range f.Message.Content {
+		if block.Type != "text" {
+			return nil
+		}
+		text.WriteString(block.Text)
+	}
+	msg := strings.TrimSpace(text.String())
+	if f.Error == "authentication_failed" || claudeOAuthExpiredPattern.MatchString(msg) {
+		return &provider.ProviderError{
+			Kind:        provider.ErrorAuth,
+			Scope:       "engine",
+			PreActivity: preActivity,
+			Message:     msg,
+		}
+	}
+	if f.APIError == "usage_limit_reached" || (f.Error == "rate_limit" && claudeUsageLimitPattern.MatchString(msg)) {
+		return &provider.ProviderError{
+			Kind:        provider.ErrorUsageLimit,
+			Scope:       "engine",
+			PreActivity: preActivity,
+			Message:     msg,
+		}
+	}
+	return nil
+}
+
+func classifyClaudeFailure(message string, preActivity bool) *provider.ProviderError {
+	lower := strings.ToLower(message)
+	if strings.Contains(lower, "authentication_failed") || strings.Contains(lower, "not logged in") ||
+		strings.Contains(lower, "please run /login") || claudeOAuthExpiredPattern.MatchString(message) {
+		return &provider.ProviderError{
+			Kind:        provider.ErrorAuth,
+			Scope:       "engine",
+			PreActivity: preActivity,
+			Message:     message,
+		}
+	}
+	if strings.Contains(lower, "usage_limit_reached") || claudeUsageLimitPattern.MatchString(message) {
+		return &provider.ProviderError{
+			Kind:        provider.ErrorUsageLimit,
+			Scope:       "engine",
+			PreActivity: preActivity,
+			Message:     message,
+		}
+	}
+	return nil
+}
+
+func buildUserContent(prompt string, images []provider.ImageAttachment, includeImages bool) []map[string]any {
+	blocks := []map[string]any{{"type": "text", "text": prompt}}
+	if !includeImages || len(images) == 0 {
+		return blocks
+	}
+	const maxImageBytes = 10 * 1024 * 1024
+	for _, img := range images {
+		if img.Path == "" || img.MimeType == "" {
+			continue
+		}
+		info, err := os.Stat(img.Path)
+		if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxImageBytes {
+			continue
+		}
+		data, err := os.ReadFile(img.Path)
+		if err != nil {
+			continue
+		}
+		blocks = append(blocks, map[string]any{
+			"type": "image",
+			"source": map[string]string{
+				"type":       "base64",
+				"media_type": img.MimeType,
+				"data":       base64.StdEncoding.EncodeToString(data),
+			},
+		})
+	}
+	return blocks
 }
 
 func sessionUnavailable(message string) bool {

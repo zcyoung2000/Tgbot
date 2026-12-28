@@ -187,6 +187,60 @@ const I18N = {
     "confirm.deleteSchedule": "Delete schedule {name}?",
     "confirm.deleteSkill": "Delete private skill {name}?",
     "confirm.deleteGlobalSkill": "Delete global skill {name}?",
+    "btn.searchHistory": "Search History",
+    "btn.search": "Search",
+    "btn.runNow": "Run Now",
+    "btn.history": "History",
+    "btn.revert": "Revert",
+    "btn.previewPrompt": "Preview System Prompt",
+    "btn.test": "Test",
+    "btn.enable": "Enable",
+    "btn.disable": "Disable",
+    "btn.on": "On",
+    "btn.off": "Off",
+    "section.webhooks": "Webhooks",
+    "section.usageCaps": "Usage Caps",
+    "sheet.searchHistory": "Search History",
+    "sheet.history": "Revision History",
+    "sheet.promptPreview": "System Prompt",
+    "sheet.newWebhook": "New Webhook",
+    "label.modelOverride": "Model Override (optional)",
+    "label.precheckCmd": "Precheck Command (0-token shell filter)",
+    "label.promptTemplate": "Prompt Template",
+    "opt.isolated": "Run in isolated session",
+    "opt.silentIfEmpty": "Silent if nothing new ([SILENT])",
+    "opt.rememberLastRun": "Include previous run summary",
+    "setting.autoMemory": "Auto Memory Capture",
+    "setting.autoMemorySub": "Extract durable preferences after chats",
+    "setting.voiceReply": "Voice Replies (TTS)",
+    "setting.voiceReplySub": "Send optional voice notes with replies",
+    "setting.ttsUnavailable": "Set TGBOT_TTS_PROVIDER to enable TTS",
+    "ph.searchMessages": "Search messages",
+    "badge.isolated": "Isolated",
+    "badge.precheck": "Precheck",
+    "badge.silent": "Silent",
+    "badge.backoff": "Backoff ({n} fails)",
+    "badge.disabled": "Disabled",
+    "badge.risk": "Risk: {n}",
+    "badge.healthy": "Healthy",
+    "badge.unhealthy": "Unhealthy",
+    "badge.timeout": "Timeout",
+    "badge.unchecked": "Unchecked",
+    "empty.search": "No matching messages.",
+    "empty.history": "No revisions saved yet.",
+    "empty.webhooks": "No webhooks configured.",
+    "toast.runTriggered": "Task run triggered",
+    "toast.reverted": "Reverted",
+    "toast.webhookCreated": "Webhook created (copy secret now)",
+    "toast.mcpTested": "MCP health: {status}",
+    "toast.saved": "Saved",
+    "cap.dailyUsd": "Daily USD",
+    "cap.monthlyUsd": "Monthly USD",
+    "cap.dailyTokens": "Daily Tokens",
+    "cap.monthlyTokens": "Monthly Tokens",
+    "cap.stops": "Stops: {mode}",
+    "confirm.deleteWebhook": "Delete webhook {name}?",
+    "confirm.revert": "Revert to this revision?",
   },
   zh: {
     "app.title": "Tgbot 控制台",
@@ -371,6 +425,60 @@ const I18N = {
     "confirm.deleteSchedule": "确定删除定时任务 {name} 吗？",
     "confirm.deleteSkill": "确定删除私有 Skill {name} 吗？",
     "confirm.deleteGlobalSkill": "确定删除全局 Skill {name} 吗？",
+    "btn.searchHistory": "搜索历史",
+    "btn.search": "搜索",
+    "btn.runNow": "立即执行",
+    "btn.history": "历史版本",
+    "btn.revert": "回滚",
+    "btn.previewPrompt": "预览完整 Prompt",
+    "btn.test": "测试",
+    "btn.enable": "启用",
+    "btn.disable": "禁用",
+    "btn.on": "已开启",
+    "btn.off": "已关闭",
+    "section.webhooks": "Webhooks",
+    "section.usageCaps": "费用与 Token 上限",
+    "sheet.searchHistory": "搜索历史记录",
+    "sheet.history": "历史版本",
+    "sheet.promptPreview": "完整 System Prompt",
+    "sheet.newWebhook": "新建 Webhook",
+    "label.modelOverride": "指定模型（可选）",
+    "label.precheckCmd": "前置检查命令（0 Token 过滤）",
+    "label.promptTemplate": "提示词模板",
+    "opt.isolated": "使用独立会话执行",
+    "opt.silentIfEmpty": "无新内容时静默（[SILENT]）",
+    "opt.rememberLastRun": "附带上次运行摘要",
+    "setting.autoMemory": "自动记忆提炼",
+    "setting.autoMemorySub": "对话结束后自动提取偏好与关键决策",
+    "setting.voiceReply": "语音回复（TTS）",
+    "setting.voiceReplySub": "回复时附带发送语音消息",
+    "setting.ttsUnavailable": "请先配置 TGBOT_TTS_PROVIDER",
+    "ph.searchMessages": "输入关键词搜索",
+    "badge.isolated": "独立会话",
+    "badge.precheck": "前置检查",
+    "badge.silent": "可静默",
+    "badge.backoff": "退避中（失败 {n} 次）",
+    "badge.disabled": "已禁用",
+    "badge.risk": "风险: {n}",
+    "badge.healthy": "正常",
+    "badge.unhealthy": "异常",
+    "badge.timeout": "超时",
+    "badge.unchecked": "未检测",
+    "empty.search": "未找到匹配消息。",
+    "empty.history": "暂无历史版本。",
+    "empty.webhooks": "暂无 Webhook。",
+    "toast.runTriggered": "已触发立即执行",
+    "toast.reverted": "已回滚",
+    "toast.webhookCreated": "已创建 Webhook，请保存密钥",
+    "toast.mcpTested": "MCP 状态：{status}",
+    "toast.saved": "已保存",
+    "cap.dailyUsd": "每日费用 (USD)",
+    "cap.monthlyUsd": "每月费用 (USD)",
+    "cap.dailyTokens": "每日 Tokens",
+    "cap.monthlyTokens": "每月 Tokens",
+    "cap.stops": "拦截范围：{mode}",
+    "confirm.deleteWebhook": "确定删除 Webhook {name} 吗？",
+    "confirm.revert": "确定回滚到此版本吗？",
   },
 };
 
@@ -761,6 +869,10 @@ function initMotionControllers() {
   sheets.file = createBottomSheet("sheet-file");
   sheets.skill = createBottomSheet("sheet-skill");
   sheets.globalSkill = createBottomSheet("sheet-global-skill");
+  sheets.search = createBottomSheet("sheet-search");
+  sheets.history = createBottomSheet("sheet-history");
+  sheets.prompt = createBottomSheet("sheet-prompt");
+  sheets.webhook = createBottomSheet("sheet-webhook");
 
   document.getElementById("sheet-backdrop").addEventListener("click", () => {
     if (activeSheet) activeSheet.close();
@@ -789,11 +901,6 @@ function initMotionControllers() {
     }
   );
   toastSpring.snap(0);
-
-  const topbar = document.getElementById("topbar");
-  window.addEventListener("scroll", () => {
-    topbar.classList.toggle("scrolled", window.scrollY > 4);
-  }, { passive: true });
 }
 
 /* ---------- DOM Helpers ---------- */
@@ -892,6 +999,8 @@ function syncSchFields() {
   document.getElementById("sch-once-field").classList.toggle("hidden", tp !== "once");
   document.getElementById("sch-interval-field").classList.toggle("hidden", tp !== "interval");
   document.getElementById("sch-payload-label").textContent = kindNode.value === "reminder" ? t("label.reminderText") : t("label.agentPrompt");
+  const agentOpts = document.getElementById("sch-agent-options");
+  if (agentOpts) agentOpts.classList.toggle("hidden", kindNode.value !== "agent_turn");
 }
 
 function applyI18n() {
@@ -1066,6 +1175,24 @@ function renderOverview() {
   document.getElementById("ov-timeout").textContent = ov.turnTimeout || "-";
   document.getElementById("ov-timezone").textContent = ov.timezone || "UTC";
 
+  const autoBtn = document.getElementById("toggle-auto-memory-btn");
+  if (autoBtn) {
+    autoBtn.textContent = ov.autoMemory ? t("btn.on") : t("btn.off");
+    autoBtn.className = "btn btn-sm " + (ov.autoMemory ? "btn-primary" : "btn-ghost");
+  }
+  const voiceBtn = document.getElementById("toggle-voice-reply-btn");
+  const voiceSub = document.getElementById("voice-reply-sub");
+  if (voiceBtn) {
+    voiceBtn.disabled = !ov.ttsAvailable;
+    voiceBtn.textContent = ov.voiceReply ? t("btn.on") : t("btn.off");
+    voiceBtn.className = "btn btn-sm " + (ov.voiceReply ? "btn-primary" : "btn-ghost");
+  }
+  if (voiceSub) {
+    voiceSub.textContent = ov.ttsAvailable
+      ? t("setting.voiceReplySub") + (ov.ttsProvider ? " (" + ov.ttsProvider + ")" : "")
+      : t("setting.ttsUnavailable");
+  }
+
   const provList = document.getElementById("provider-list");
   clear(provList);
   for (const name of (ov.installedProviders || [])) {
@@ -1229,96 +1356,166 @@ async function refreshSchedules() {
     const list = data.schedules || [];
     if (list.length === 0) {
       box.appendChild(el("div", "empty", t("empty.schedules")));
+    } else {
+      for (const task of list) {
+        const id = task.id || task.ID;
+        const name = task.name || task.Name;
+        const kind = task.kind || task.Kind;
+        const enabled = task.enabled !== undefined ? task.enabled : task.Enabled;
+        const sKind = task.scheduleKind || task.ScheduleKind;
+        const sSpec = task.scheduleSpec || task.ScheduleSpec;
+        const tz = task.timezone || task.Timezone;
+        const nextRunAt = task.nextRunAt || task.NextRunAt;
+
+        const card = el("div", "list-item list-item-col");
+        const top = el("div", "row gap-sm");
+        const main = el("div", "list-item-main");
+        main.appendChild(el("div", "list-item-title", name));
+        main.appendChild(el("div", "list-item-sub mono", sKind + ": " + sSpec + " (" + tz + ")"));
+        top.appendChild(main);
+        top.appendChild(el("span", enabled ? "badge badge-ok" : "badge badge-muted", t(enabled ? "badge.active" : "badge.paused")));
+        card.appendChild(top);
+
+        const tags = el("div", "tag-row mt-sm");
+        if (task.model) tags.appendChild(el("span", "badge badge-muted mono", task.model));
+        if (task.isolatedSession) tags.appendChild(el("span", "badge badge-muted", t("badge.isolated")));
+        if (task.precheckCmd) tags.appendChild(el("span", "badge badge-muted", t("badge.precheck")));
+        if (task.silentIfEmpty) tags.appendChild(el("span", "badge badge-muted", t("badge.silent")));
+        if (task.consecutiveFailures >= 3) tags.appendChild(el("span", "badge badge-warn", t("badge.backoff", { n: task.consecutiveFailures })));
+        if (tags.childNodes.length > 0) card.appendChild(tags);
+
+        card.appendChild(el("div", "muted small mono mt-sm", t("sch.next", {
+          kind: t(kind === "reminder" ? "opt.reminder" : "opt.agentTask"),
+          time: fmtTime(nextRunAt),
+        })));
+        const actions = el("div", "row gap-sm mt-sm");
+        const runNowBtn = el("button", "btn btn-tinted btn-sm", t("btn.runNow"));
+        runNowBtn.type = "button";
+        runNowBtn.addEventListener("click", async () => {
+          hapticImpact("light");
+          try {
+            await api("POST", botPath("/schedules/" + encodeURIComponent(id) + "/run"));
+            hapticNotify("success");
+            toast(t("toast.runTriggered"));
+            refreshSchedules();
+            refreshOverview();
+          } catch (err) {
+            toast(err.message, true);
+          }
+        });
+        const toggleBtn = el("button", "btn btn-ghost btn-sm", t(enabled ? "btn.pause" : "btn.resume"));
+        toggleBtn.type = "button";
+        toggleBtn.addEventListener("click", async () => {
+          hapticImpact("light");
+          try {
+            await api("POST", botPath("/schedules/" + encodeURIComponent(id) + (enabled ? "/pause" : "/resume")));
+            toast(t(enabled ? "toast.paused" : "toast.resumed"));
+            refreshSchedules();
+            refreshOverview();
+          } catch (err) {
+            toast(err.message, true);
+          }
+        });
+
+        const runsWrap = el("div", "list inset-list mt-sm hidden");
+        const runsBtn = el("button", "btn btn-ghost btn-sm", t("btn.runs"));
+        runsBtn.type = "button";
+        runsBtn.addEventListener("click", async () => {
+          if (!runsWrap.classList.contains("hidden")) {
+            runsWrap.classList.add("hidden");
+            return;
+          }
+          try {
+            const res = await api("GET", botPath("/schedules/" + encodeURIComponent(id) + "/runs"));
+            clear(runsWrap);
+            const runs = res.runs || [];
+            if (runs.length === 0) {
+              runsWrap.appendChild(el("div", "empty", t("empty.runs")));
+            } else {
+              for (const run of runs.slice(0, 10)) {
+                const rStatus = run.status || run.Status;
+                const rSched = run.scheduledAt || run.ScheduledAt;
+                const rErr = run.error || run.Error;
+                const rId = run.id || run.ID;
+                const r = el("div", "list-item");
+                const info = el("span", "flex-1 mono small", rStatus + " - " + fmtTime(rSched) + (rErr ? " (" + rErr + ")" : ""));
+                r.appendChild(info);
+                if (rStatus === "queued" || rStatus === "running") {
+                  const cBtn = el("button", "btn btn-danger-outline btn-sm", t("btn.cancel"));
+                  cBtn.type = "button";
+                  cBtn.addEventListener("click", async () => {
+                    await api("POST", botPath("/schedules/runs/" + encodeURIComponent(rId) + "/cancel"));
+                    toast(t("toast.cancelRequested"));
+                    runsWrap.classList.add("hidden");
+                  });
+                  r.appendChild(cBtn);
+                }
+                runsWrap.appendChild(r);
+              }
+            }
+            runsWrap.classList.remove("hidden");
+          } catch (err) {
+            toast(err.message, true);
+          }
+        });
+
+        const delBtn = el("button", "btn btn-danger-outline btn-sm", t("btn.delete"));
+        delBtn.type = "button";
+        delBtn.addEventListener("click", async () => {
+          if (!confirm(t("confirm.deleteSchedule", { name }))) return;
+          hapticImpact("light");
+          try {
+            await api("DELETE", botPath("/schedules/" + encodeURIComponent(id)));
+            toast(t("toast.deleted"));
+            refreshSchedules();
+            refreshOverview();
+          } catch (err) {
+            toast(err.message, true);
+          }
+        });
+
+        actions.appendChild(runNowBtn);
+        actions.appendChild(toggleBtn);
+        actions.appendChild(runsBtn);
+        actions.appendChild(delBtn);
+        card.appendChild(actions);
+        card.appendChild(runsWrap);
+        box.appendChild(card);
+      }
+    }
+    await refreshWebhooks();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+async function refreshWebhooks() {
+  const box = document.getElementById("webhook-list");
+  if (!box) return;
+  try {
+    const data = await api("GET", botPath("/webhooks"));
+    clear(box);
+    const list = data.webhooks || [];
+    if (list.length === 0) {
+      box.appendChild(el("div", "empty", t("empty.webhooks")));
       return;
     }
-    for (const task of list) {
-      const card = el("div", "list-item list-item-col");
-      const top = el("div", "row gap-sm");
+    for (const hook of list) {
+      const row = el("div", "list-item");
       const main = el("div", "list-item-main");
-      main.appendChild(el("div", "list-item-title", task.Name));
-      main.appendChild(el("div", "list-item-sub mono", task.ScheduleKind + ": " + task.ScheduleSpec + " (" + task.Timezone + ")"));
-      top.appendChild(main);
-      top.appendChild(el("span", task.Enabled ? "badge badge-ok" : "badge badge-muted", t(task.Enabled ? "badge.active" : "badge.paused")));
-      card.appendChild(top);
-
-      card.appendChild(el("div", "muted small mono mt-sm", t("sch.next", {
-        kind: t(task.Kind === "reminder" ? "opt.reminder" : "opt.agentTask"),
-        time: fmtTime(task.NextRunAt),
-      })));
-      const actions = el("div", "row gap-sm mt-sm");
-      const toggleBtn = el("button", "btn btn-ghost btn-sm", t(task.Enabled ? "btn.pause" : "btn.resume"));
-      toggleBtn.type = "button";
-      toggleBtn.addEventListener("click", async () => {
-        hapticImpact("light");
-        try {
-          await api("POST", botPath("/schedules/" + encodeURIComponent(task.ID) + (task.Enabled ? "/pause" : "/resume")));
-          toast(t(task.Enabled ? "toast.paused" : "toast.resumed"));
-          refreshSchedules();
-          refreshOverview();
-        } catch (err) {
-          toast(err.message, true);
-        }
+      main.appendChild(el("div", "list-item-title", hook.name));
+      main.appendChild(el("div", "list-item-sub mono", "/api/webhooks/" + state.botId + "/" + hook.id + " (" + (hook.triggerCount || 0) + ")"));
+      const del = el("button", "btn btn-danger-outline btn-sm", t("btn.delete"));
+      del.type = "button";
+      del.addEventListener("click", async () => {
+        if (!confirm(t("confirm.deleteWebhook", { name: hook.name }))) return;
+        await api("DELETE", botPath("/webhooks/" + encodeURIComponent(hook.id)));
+        toast(t("toast.deleted"));
+        refreshWebhooks();
       });
-
-      const runsWrap = el("div", "list inset-list mt-sm hidden");
-      const runsBtn = el("button", "btn btn-tinted btn-sm", t("btn.runs"));
-      runsBtn.type = "button";
-      runsBtn.addEventListener("click", async () => {
-        if (!runsWrap.classList.contains("hidden")) {
-          runsWrap.classList.add("hidden");
-          return;
-        }
-        try {
-          const res = await api("GET", botPath("/schedules/" + encodeURIComponent(task.ID) + "/runs"));
-          clear(runsWrap);
-          const runs = res.runs || [];
-          if (runs.length === 0) {
-            runsWrap.appendChild(el("div", "empty", t("empty.runs")));
-          } else {
-            for (const run of runs.slice(0, 10)) {
-              const r = el("div", "list-item");
-              const info = el("span", "flex-1 mono small", run.Status + " - " + fmtTime(run.ScheduledAt) + (run.Error ? " (" + run.Error + ")" : ""));
-              r.appendChild(info);
-              if (run.Status === "queued" || run.Status === "running") {
-                const cBtn = el("button", "btn btn-danger-outline btn-sm", t("btn.cancel"));
-                cBtn.type = "button";
-                cBtn.addEventListener("click", async () => {
-                  await api("POST", botPath("/schedules/runs/" + encodeURIComponent(run.ID) + "/cancel"));
-                  toast(t("toast.cancelRequested"));
-                  runsWrap.classList.add("hidden");
-                });
-                r.appendChild(cBtn);
-              }
-              runsWrap.appendChild(r);
-            }
-          }
-          runsWrap.classList.remove("hidden");
-        } catch (err) {
-          toast(err.message, true);
-        }
-      });
-
-      const delBtn = el("button", "btn btn-danger-outline btn-sm", t("btn.delete"));
-      delBtn.type = "button";
-      delBtn.addEventListener("click", async () => {
-        if (!confirm(t("confirm.deleteSchedule", { name: task.Name }))) return;
-        hapticImpact("light");
-        try {
-          await api("DELETE", botPath("/schedules/" + encodeURIComponent(task.ID)));
-          toast(t("toast.deleted"));
-          refreshSchedules();
-          refreshOverview();
-        } catch (err) {
-          toast(err.message, true);
-        }
-      });
-
-      actions.appendChild(toggleBtn);
-      actions.appendChild(runsBtn);
-      actions.appendChild(delBtn);
-      card.appendChild(actions);
-      card.appendChild(runsWrap);
-      box.appendChild(card);
+      row.appendChild(main);
+      row.appendChild(del);
+      box.appendChild(row);
     }
   } catch (err) {
     toast(err.message, true);
@@ -1336,6 +1533,7 @@ async function refreshUsage() {
 
     state.usageDays = data.daily || [];
     renderUsageChart(state.usageDays);
+    renderUsageCaps(data.caps);
 
     const box = document.getElementById("usage-providers");
     clear(box);
@@ -1359,6 +1557,41 @@ async function refreshUsage() {
     }
   } catch (err) {
     toast(err.message, true);
+  }
+}
+
+function renderUsageCaps(caps) {
+  const card = document.getElementById("usage-caps-card");
+  const list = document.getElementById("usage-caps-list");
+  const badge = document.getElementById("caps-stops-badge");
+  if (!card || !list) return;
+  if (!caps || !caps.enabled) {
+    card.classList.add("hidden");
+    return;
+  }
+  card.classList.remove("hidden");
+  badge.textContent = t("cap.stops", { mode: caps.stops || "unattended" });
+  clear(list);
+  const items = [
+    { label: t("cap.dailyUsd"), used: caps.dailyUsd || 0, limit: caps.dailyUsdLimit || 0, fmt: (v) => "$" + Number(v).toFixed(4) },
+    { label: t("cap.monthlyUsd"), used: caps.monthlyUsd || 0, limit: caps.monthlyUsdLimit || 0, fmt: (v) => "$" + Number(v).toFixed(4) },
+    { label: t("cap.dailyTokens"), used: caps.dailyTokens || 0, limit: caps.dailyTokensLimit || 0, fmt: (v) => String(v) },
+    { label: t("cap.monthlyTokens"), used: caps.monthlyTokens || 0, limit: caps.monthlyTokensLimit || 0, fmt: (v) => String(v) },
+  ];
+  for (const it of items) {
+    if (!it.limit || it.limit <= 0) continue;
+    const pct = Math.min(100, (it.used / it.limit) * 100);
+    const wrap = el("div", "cap-item");
+    const head = el("div", "cap-head");
+    head.appendChild(el("span", "", it.label));
+    head.appendChild(el("span", "mono num", it.fmt(it.used) + " / " + it.fmt(it.limit)));
+    const track = el("div", "cap-track");
+    const fill = el("div", "cap-fill" + (pct >= 100 ? " danger" : pct >= 80 ? " warn" : ""));
+    fill.style.width = pct.toFixed(1) + "%";
+    track.appendChild(fill);
+    wrap.appendChild(head);
+    wrap.appendChild(track);
+    list.appendChild(wrap);
   }
 }
 
@@ -1496,9 +1729,29 @@ async function refreshConfigPane() {
         const main = el("div", "list-item-main");
         main.appendChild(el("div", "list-item-title mono", doc.name));
         main.appendChild(el("div", "list-item-sub", doc.description || ""));
+        const right = el("div", "row gap-xs");
+        if (doc.warnings?.length) {
+          right.appendChild(el("span", "badge badge-warn", t("badge.risk", { n: doc.warnings.length })));
+        }
+        if (doc.disabled) {
+          right.appendChild(el("span", "badge badge-muted", t("badge.disabled")));
+        }
+        right.appendChild(el("span", "badge badge-muted", sourceLabel(doc.source)));
+        const toggle = el("button", "btn btn-sm " + (doc.disabled ? "btn-tinted" : "btn-ghost"), t(doc.disabled ? "btn.enable" : "btn.disable"));
+        toggle.type = "button";
+        toggle.addEventListener("click", async (ev) => {
+          ev.stopPropagation();
+          hapticSelect();
+          try {
+            await api("PUT", botPath("/skills/" + encodeURIComponent(doc.name) + "/enabled"), { enabled: Boolean(doc.disabled) });
+            refreshConfigPane();
+          } catch (err) {
+            toast(err.message, true);
+          }
+        });
+        right.appendChild(toggle);
         row.appendChild(main);
-        row.appendChild(el("span", "badge badge-muted", sourceLabel(doc.source)));
-        row.appendChild(makeChevron());
+        row.appendChild(right);
         row.addEventListener("click", () => openSkillEditor(doc.name));
         box.appendChild(row);
       }
@@ -1512,11 +1765,36 @@ async function refreshConfigPane() {
       box.appendChild(el("div", "empty", t("empty.mcp")));
     } else {
       for (const srv of servers) {
-        const row = el("div", "list-item");
+        const row = el("div", "list-item list-item-col");
+        const top = el("div", "row gap-sm");
         const main = el("div", "list-item-main");
         main.appendChild(el("div", "list-item-title mono", srv.name));
         const envKeys = srv.env ? Object.keys(srv.env).join(", ") : "";
         main.appendChild(el("div", "list-item-sub mono", srv.command + (srv.args?.length ? " " + srv.args.join(" ") : "") + (envKeys ? t("mcp.envPrefix") + envKeys : "")));
+        const status = srv.health?.status || "unchecked";
+        const badgeCls = status === "healthy" ? "badge-ok" : status === "unchecked" ? "badge-muted" : "badge-fail";
+        top.appendChild(main);
+        top.appendChild(el("span", "badge " + badgeCls, t("badge." + status)));
+        row.appendChild(top);
+        if (srv.health?.error) {
+          row.appendChild(el("div", "muted small mono mt-sm", srv.health.error));
+        }
+        const actions = el("div", "row gap-sm mt-sm");
+        const testBtn = el("button", "btn btn-tinted btn-sm", t("btn.test"));
+        testBtn.type = "button";
+        testBtn.addEventListener("click", async () => {
+          hapticImpact("light");
+          testBtn.disabled = true;
+          try {
+            const entry = await api("POST", botPath("/mcp/" + encodeURIComponent(srv.name) + "/test"));
+            toast(t("toast.mcpTested", { status: entry.status || "unchecked" }), entry.status !== "healthy");
+            refreshConfigPane();
+          } catch (err) {
+            toast(err.message, true);
+          } finally {
+            testBtn.disabled = false;
+          }
+        });
         const del = el("button", "btn btn-danger-outline btn-sm", t("btn.delete"));
         del.type = "button";
         del.addEventListener("click", async () => {
@@ -1525,8 +1803,9 @@ async function refreshConfigPane() {
           toast(t("toast.deletedName", { name: srv.name }));
           refreshConfigPane();
         });
-        row.appendChild(main);
-        row.appendChild(del);
+        actions.appendChild(testBtn);
+        actions.appendChild(del);
+        row.appendChild(actions);
         box.appendChild(row);
       }
     }
@@ -1539,8 +1818,60 @@ async function openSkillEditor(name) {
     state.editingSkill = name;
     document.getElementById("skill-editor-title").textContent = name + " (" + sourceLabel(doc.source) + ")";
     document.getElementById("skill-editor").value = doc.content || "";
+    const warnBox = document.getElementById("skill-warnings");
+    if (warnBox) {
+      if (doc.warnings?.length) {
+        warnBox.textContent = doc.warnings.map((w) => "[" + w.code + "] " + w.message).join("\n");
+        warnBox.classList.remove("hidden");
+      } else {
+        warnBox.classList.add("hidden");
+      }
+    }
     document.getElementById("delete-skill-btn").classList.toggle("hidden", doc.source !== "bot");
     sheets.skill.open();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+async function openHistorySheet(kind) {
+  try {
+    const res = await api("GET", botPath("/" + kind + "/history"));
+    const box = document.getElementById("history-list");
+    clear(box);
+    const revs = res.revisions || [];
+    if (revs.length === 0) {
+      box.appendChild(el("div", "empty", t("empty.history")));
+    } else {
+      for (const rev of revs) {
+        const row = el("div", "list-item list-item-col");
+        const top = el("div", "row gap-sm");
+        const main = el("div", "list-item-main");
+        main.appendChild(el("div", "list-item-title mono", "#" + rev.id + " - " + (rev.actor || "system")));
+        main.appendChild(el("div", "list-item-sub mono", fmtTime(rev.createdAt)));
+        const btn = el("button", "btn btn-tinted btn-sm", t("btn.revert"));
+        btn.type = "button";
+        btn.addEventListener("click", async () => {
+          if (!confirm(t("confirm.revert"))) return;
+          try {
+            const out = await api("POST", botPath("/" + kind + "/revert"), { id: rev.id });
+            if (kind === "memory") document.getElementById("memory-editor").value = out.content || "";
+            else document.getElementById("soul-editor").value = out.soul || "";
+            hapticNotify("success");
+            toast(t("toast.reverted"));
+            sheets.history.close();
+          } catch (err) {
+            toast(err.message, true);
+          }
+        });
+        top.appendChild(main);
+        top.appendChild(btn);
+        row.appendChild(top);
+        row.appendChild(el("div", "muted small mono mt-sm", (rev.content || "").slice(0, 180)));
+        box.appendChild(row);
+      }
+    }
+    sheets.history.open();
   } catch (err) {
     toast(err.message, true);
   }
@@ -1871,6 +2202,11 @@ function bindUI() {
         scheduleSpec,
         timezone: document.getElementById("sch-tz").value.trim(),
         misfirePolicy: document.getElementById("sch-misfire").value,
+        model: document.getElementById("sch-model").value.trim(),
+        precheckCmd: document.getElementById("sch-precheck").value.trim(),
+        isolatedSession: document.getElementById("sch-isolated").checked,
+        silentIfEmpty: document.getElementById("sch-silent").checked,
+        rememberLastRun: document.getElementById("sch-remember").checked,
       });
       document.getElementById("sch-form").reset();
       syncSchFields();
@@ -2044,6 +2380,110 @@ function bindUI() {
   });
   document.getElementById("close-global-skill-btn").addEventListener("click", () => {
     sheets.globalSkill.close();
+  });
+
+  // Search history sheet
+  document.getElementById("open-search-btn").addEventListener("click", () => {
+    hapticImpact("light");
+    sheets.search.open();
+  });
+  document.getElementById("close-search-btn").addEventListener("click", () => sheets.search.close());
+  document.getElementById("search-form").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const q = document.getElementById("search-input").value.trim();
+    const box = document.getElementById("search-results");
+    clear(box);
+    if (!q) return;
+    try {
+      const res = await api("GET", botPath("/search?q=" + encodeURIComponent(q)));
+      const hits = res.results || [];
+      if (hits.length === 0) {
+        box.appendChild(el("div", "empty", t("empty.search")));
+        return;
+      }
+      for (const h of hits) {
+        const row = el("div", "list-item list-item-col");
+        row.appendChild(el("div", "list-item-sub mono", h.role + " - " + fmtTime(h.createdAt)));
+        row.appendChild(el("div", "list-item-title small", h.snippet || h.content));
+        box.appendChild(row);
+      }
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+
+  // Revision history & prompt preview & toggles
+  document.getElementById("memory-history-btn").addEventListener("click", () => openHistorySheet("memory"));
+  document.getElementById("soul-history-btn").addEventListener("click", () => openHistorySheet("soul"));
+  document.getElementById("close-history-btn").addEventListener("click", () => sheets.history.close());
+  document.getElementById("close-prompt-btn").addEventListener("click", () => sheets.prompt.close());
+  document.getElementById("preview-prompt-btn").addEventListener("click", async () => {
+    hapticImpact("light");
+    try {
+      const res = await api("GET", botPath("/prompt-preview"));
+      const meta = document.getElementById("prompt-meta");
+      clear(meta);
+      meta.appendChild(el("span", "badge badge-ok mono", fmtBytes(res.totalBytes || 0)));
+      for (const s of (res.sections || [])) {
+        meta.appendChild(el("span", "badge badge-muted mono", s.name + ": " + fmtBytes(s.bytes || 0)));
+      }
+      document.getElementById("prompt-preview-body").textContent = res.content || "";
+      sheets.prompt.open();
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+  document.getElementById("toggle-auto-memory-btn").addEventListener("click", async () => {
+    hapticSelect();
+    try {
+      const next = !Boolean(state.overview?.autoMemory);
+      const res = await api("PUT", botPath("/settings/auto-memory"), { enabled: next });
+      state.overview = res.overview;
+      renderOverview();
+      toast(t("toast.saved"));
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+  document.getElementById("toggle-voice-reply-btn").addEventListener("click", async () => {
+    if (!state.overview?.ttsAvailable) return;
+    hapticSelect();
+    try {
+      const next = !Boolean(state.overview?.voiceReply);
+      const res = await api("PUT", botPath("/settings/voice"), { enabled: next });
+      state.overview = res.overview;
+      renderOverview();
+      toast(t("toast.saved"));
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+
+  // Webhooks sheet
+  document.getElementById("open-webhook-btn").addEventListener("click", () => {
+    hapticImpact("light");
+    document.getElementById("webhook-created-box").classList.add("hidden");
+    sheets.webhook.open();
+  });
+  document.getElementById("close-webhook-btn").addEventListener("click", () => sheets.webhook.close());
+  document.getElementById("webhook-form").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    try {
+      const res = await api("POST", botPath("/webhooks"), {
+        name: document.getElementById("wh-name").value.trim(),
+        model: document.getElementById("wh-model").value.trim(),
+        promptTemplate: document.getElementById("wh-template").value.trim(),
+      });
+      const box = document.getElementById("webhook-created-box");
+      box.textContent = "URL: " + location.origin + res.path + "\nSecret: " + (res.webhook?.secret || "");
+      box.classList.remove("hidden");
+      document.getElementById("webhook-form").reset();
+      hapticNotify("success");
+      toast(t("toast.webhookCreated"));
+      refreshWebhooks();
+    } catch (err) {
+      toast(err.message, true);
+    }
   });
 }
 

@@ -260,9 +260,10 @@ func (p *Provider) appServerTurn(ctx context.Context, in provider.TurnInput, onE
 		mcpConfig = map[string]any{"mcp_servers": servers}
 	}
 	var previous string
-	if len(in.Cursor) > 0 {
+	if !in.Ephemeral && len(in.Cursor) > 0 {
 		_ = json.Unmarshal(in.Cursor, &previous)
 	}
+	var resumeErrClassified *provider.ProviderError
 	if previous != "" {
 		resumeParams := map[string]any{"threadId": previous, "cwd": in.CWD, "developerInstructions": in.System}
 		if in.Model != "" {
@@ -280,10 +281,19 @@ func (p *Provider) appServerTurn(ctx context.Context, in provider.TurnInput, onE
 			}
 			_ = json.Unmarshal(result, &response)
 			threadID = response.Thread.ID
+		} else {
+			errMsg, errInfo := extractCodexTurnError(json.RawMessage(resumeErr.Error()))
+			resumeErrClassified = classifyCodexError(errMsg, errInfo, true)
+			if resumeErrClassified != nil && resumeErrClassified.Kind == provider.ErrorThreadBusy && !in.RequireResume && onEvent != nil {
+				onEvent(provider.Event{Kind: "status", Text: "Codex thread busy; starting a fresh session"})
+			}
 		}
 	}
 	if threadID == "" && previous != "" && in.RequireResume {
 		stopProcess()
+		if resumeErrClassified != nil {
+			return provider.TurnResult{}, resumeErrClassified
+		}
 		return provider.TurnResult{}, fmt.Errorf("resume Codex app-server thread after restart failed%s", formatStderrSuffix(&stderr))
 	}
 	if threadID == "" {
@@ -291,7 +301,7 @@ func (p *Provider) appServerTurn(ctx context.Context, in provider.TurnInput, onE
 		if in.Model != "" {
 			params["model"] = in.Model
 		}
-		if in.History != "" {
+		if !in.Ephemeral && in.History != "" {
 			in.Prompt = "Conversation so far:\n" + in.History + "\n\nCurrent message:\n" + in.Prompt
 		}
 		if mcpConfig != nil {
@@ -300,6 +310,10 @@ func (p *Provider) appServerTurn(ctx context.Context, in provider.TurnInput, onE
 		result, startErr := server.call(ctx, "thread/start", params)
 		if startErr != nil {
 			stopProcess()
+			errMsg, errInfo := extractCodexTurnError(json.RawMessage(startErr.Error()))
+			if classified := classifyCodexError(errMsg+formatStderrSuffix(&stderr), errInfo, true); classified != nil {
+				return provider.TurnResult{}, classified
+			}
 			return provider.TurnResult{}, fmt.Errorf("start Codex thread%s: %w", formatStderrSuffix(&stderr), startErr)
 		}
 		var response struct {
@@ -313,16 +327,28 @@ func (p *Provider) appServerTurn(ctx context.Context, in provider.TurnInput, onE
 		}
 		threadID = response.Thread.ID
 	}
-	cursor, _ := json.Marshal(threadID)
-	in.CheckpointCursor(cursor)
+	var cursor json.RawMessage
+	if !in.Ephemeral {
+		cursor, _ = json.Marshal(threadID)
+		in.CheckpointCursor(cursor)
+	}
 	active := &activeAppTurn{server: server, threadID: threadID}
 	p.mu.Lock()
 	p.activeTurn = active
 	p.mu.Unlock()
 	turnInput := []map[string]string{{"type": "text", "text": in.Prompt}}
+	for _, img := range in.Images {
+		if img.Path != "" {
+			turnInput = append(turnInput, map[string]string{"type": "localImage", "path": img.Path})
+		}
+	}
 	turnResult, err := server.call(ctx, "turn/start", map[string]any{"threadId": threadID, "input": turnInput})
 	if err != nil {
 		stopProcess()
+		errMsg, errInfo := extractCodexTurnError(json.RawMessage(err.Error()))
+		if classified := classifyCodexError(errMsg+formatStderrSuffix(&stderr), errInfo, true); classified != nil {
+			return provider.TurnResult{}, classified
+		}
 		return provider.TurnResult{}, fmt.Errorf("start Codex turn%s: %w", formatStderrSuffix(&stderr), err)
 	}
 	var started struct {
@@ -488,6 +514,11 @@ func (p *Provider) appServerTurn(ctx context.Context, in provider.TurnInput, onE
 				}
 				if (len(turn.Error) > 0 && string(turn.Error) != "null") || (turn.Status != "completed" && turn.Status != "") {
 					stopProcess()
+					errMsg, errInfo := extractCodexTurnError(turn.Error)
+					preActivity := answer.Len() == 0 && len(startedTools) == 0
+					if classified := classifyCodexError(errMsg+formatStderrSuffix(&stderr), errInfo, preActivity); classified != nil {
+						return provider.TurnResult{}, classified
+					}
 					return provider.TurnResult{}, fmt.Errorf("Codex turn failed with status %q: %s%s", turn.Status, turn.Error, formatStderrSuffix(&stderr))
 				}
 				usage := (*provider.Usage)(nil)
