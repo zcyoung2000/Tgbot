@@ -11,14 +11,17 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"tgbot/internal/provider"
 )
 
 type Provider struct {
-	mu         sync.Mutex
-	current    *exec.Cmd
-	activeTurn *activeAppTurn
+	mu          sync.Mutex
+	current     *exec.Cmd
+	cancelTurn  context.CancelFunc
+	idleTimeout time.Duration
+	activeTurn  *activeAppTurn
 }
 
 type codexItem struct {
@@ -40,13 +43,21 @@ type codexItem struct {
 	ExitCode         *int            `json:"exit_code"`
 }
 
-func New() *Provider           { return &Provider{} }
+func New() *Provider           { return &Provider{idleTimeout: warmIdle} }
 func (*Provider) Name() string { return "codex" }
 
 func (p *Provider) Stop() error {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	return provider.KillCommand(p.current)
+	if p.cancelTurn != nil {
+		p.cancelTurn()
+	}
+	idle := p.takeWarm()
+	err := provider.KillCommand(p.current)
+	p.mu.Unlock()
+	if idle != nil {
+		idle.stop()
+	}
+	return err
 }
 
 func (p *Provider) turnExecLegacy(ctx context.Context, in provider.TurnInput, onEvent provider.EventHandler) (provider.TurnResult, error) {

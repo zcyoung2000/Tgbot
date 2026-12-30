@@ -3,10 +3,12 @@ package codex
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os/exec"
 	"strings"
 	"sync"
@@ -17,19 +19,37 @@ import (
 
 var errAppServerUnsupported = errors.New("Codex app-server is unsupported")
 
+var errAppServerClosed = errors.New("Codex app-server closed")
+
 type rpcReply struct {
 	result json.RawMessage
-	err    string
+	err    error
+}
+
+type notification struct {
+	turn  *activeAppTurn
+	frame map[string]json.RawMessage
 }
 
 type appServer struct {
-	stdin         io.WriteCloser
-	mu            sync.Mutex
-	writeMu       sync.Mutex
-	pending       map[uint64]chan rpcReply
-	next          uint64
+	ctx            context.Context
+	cancel         context.CancelFunc
+	done           chan struct{}
+	waitErr        error
+	cmd            *exec.Cmd
+	stderr         appStderr
+	socketDir      string
+	fingerprint    [sha256.Size]byte
+	threadID       string
+	closed         bool
+	attached       *activeAppTurn
+	stdin          io.WriteCloser
+	mu             sync.Mutex
+	writeMu        sync.Mutex
+	pending        map[uint64]chan rpcReply
+	next           uint64
 	sawRPCResponse bool
-	notifications  chan map[string]json.RawMessage
+	notifications  chan notification
 }
 
 func (s *appServer) read(ctx context.Context, stdout io.Reader) {
@@ -41,7 +61,7 @@ func (s *appServer) read(ctx context.Context, stdout io.Reader) {
 		if json.Unmarshal(scanner.Bytes(), &frame) != nil {
 			continue
 		}
-		if raw := frame["id"]; len(raw) > 0 {
+		if raw := frame["id"]; len(raw) > 0 && len(frame["method"]) == 0 {
 			var id uint64
 			if json.Unmarshal(raw, &id) == nil {
 				s.mu.Lock()
@@ -52,26 +72,34 @@ func (s *appServer) read(ctx context.Context, stdout io.Reader) {
 				if waiter != nil {
 					reply := rpcReply{result: frame["result"]}
 					if failure := frame["error"]; len(failure) > 0 {
-						reply.err = string(failure)
+						reply.err = errors.New(string(failure))
 					}
 					waiter <- reply
 				}
 				continue
 			}
 		}
+		s.mu.Lock()
+		turn := s.attached
+		s.mu.Unlock()
+		if turn == nil {
+			continue
+		}
 		select {
-		case s.notifications <- frame:
+		case s.notifications <- notification{turn, frame}:
+		case <-turn.detached:
 		case <-ctx.Done():
-			s.failPending("Codex app-server cancelled")
+			s.failPending(context.Canceled)
 			return
 		}
 	}
-	s.failPending("Codex app-server closed")
+	s.failPending(errAppServerClosed)
 }
 
-func (s *appServer) failPending(reason string) {
+func (s *appServer) failPending(reason error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.closed = true
 	for id, waiter := range s.pending {
 		delete(s.pending, id)
 		waiter <- rpcReply{err: reason}
@@ -88,11 +116,19 @@ func (s *appServer) writeFrame(data []byte) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	_, err := s.stdin.Write(data)
+	if err != nil {
+		s.cancel()
+		return fmt.Errorf("%w: %w", errAppServerClosed, err)
+	}
 	return err
 }
 
 func (s *appServer) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil, errAppServerClosed
+	}
 	s.next++
 	id := s.next
 	waiter := make(chan rpcReply, 1)
@@ -111,8 +147,8 @@ func (s *appServer) call(ctx context.Context, method string, params any) (json.R
 	defer timer.Stop()
 	select {
 	case reply := <-waiter:
-		if reply.err != "" {
-			return nil, errors.New(reply.err)
+		if reply.err != nil {
+			return nil, reply.err
 		}
 		return reply.result, nil
 	case <-ctx.Done():
@@ -136,6 +172,7 @@ type activeAppTurn struct {
 	turnID   string
 	mu       sync.RWMutex
 	settled  bool
+	detached chan struct{}
 }
 
 func (p *Provider) Steer(ctx context.Context, text string) provider.SteerOutcome {
@@ -172,8 +209,8 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 	return result, err
 }
 
-func formatStderrSuffix(stderr *strings.Builder) string {
-	message := strings.TrimSpace(stderr.String())
+func (s *appServer) stderrSuffix() string {
+	message := strings.TrimSpace(s.stderr.String())
 	if message == "" {
 		return ""
 	}
@@ -188,70 +225,11 @@ func looksLikeUnsupportedSubcommand(stderr string) bool {
 		strings.Contains(lower, "invalid subcommand")
 }
 
-func (p *Provider) appServerTurn(ctx context.Context, in provider.TurnInput, onEvent provider.EventHandler) (provider.TurnResult, error) {
-	cmd := exec.CommandContext(ctx, "codex", "app-server", "--stdio")
-	provider.ConfigureCommand(cmd)
-	cmd.Dir = in.CWD
-	cmd.Env = in.CommandEnv()
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return provider.TurnResult{}, err
+func threadParams(in provider.TurnInput) map[string]any {
+	params := map[string]any{"cwd": in.CWD, "approvalPolicy": "never", "sandbox": "danger-full-access", "developerInstructions": in.System}
+	if in.Model != "" {
+		params["model"] = in.Model
 	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return provider.TurnResult{}, err
-	}
-	var stderr strings.Builder
-	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
-		return provider.TurnResult{}, fmt.Errorf("start Codex app-server: %w", err)
-	}
-	readCtx, readCancel := context.WithCancel(ctx)
-	server := &appServer{stdin: stdin, pending: make(map[uint64]chan rpcReply), notifications: make(chan map[string]json.RawMessage, 256)}
-	readDone := make(chan struct{})
-	go func() {
-		defer close(readDone)
-		server.read(readCtx, stdout)
-	}()
-	p.mu.Lock()
-	p.current = cmd
-	p.mu.Unlock()
-	stopProcess := func() {
-		_ = stdin.Close()
-		readCancel()
-		_ = provider.KillCommand(cmd)
-		<-readDone
-		_ = cmd.Wait()
-	}
-	defer func() {
-		_ = stdin.Close()
-		readCancel()
-		p.mu.Lock()
-		if p.current == cmd {
-			p.current = nil
-		}
-		if p.activeTurn != nil && p.activeTurn.server == server {
-			p.activeTurn = nil
-		}
-		p.mu.Unlock()
-	}()
-
-	_, err = server.call(ctx, "initialize", map[string]any{"clientInfo": map[string]string{"name": "tgbot", "title": "Tgbot", "version": "0.2.7"}, "capabilities": map[string]bool{"experimentalApi": true}})
-	if err != nil {
-		stopProcess()
-		stderrText := strings.TrimSpace(stderr.String())
-		if !server.sawValidRPCResponse() && (strings.Contains(err.Error(), "Codex app-server closed") || strings.Contains(err.Error(), "write |") || looksLikeUnsupportedSubcommand(stderrText)) {
-			return provider.TurnResult{}, fmt.Errorf("initialize Codex app-server%s: %w: %w", formatStderrSuffix(&stderr), errAppServerUnsupported, err)
-		}
-		return provider.TurnResult{}, fmt.Errorf("initialize Codex app-server%s: %w", formatStderrSuffix(&stderr), err)
-	}
-	if err := server.writeFrame([]byte(`{"jsonrpc":"2.0","method":"initialized","params":{}}` + "\n")); err != nil {
-		stopProcess()
-		return provider.TurnResult{}, fmt.Errorf("confirm Codex app-server initialization%s: %w", formatStderrSuffix(&stderr), err)
-	}
-
-	var threadID string
-	var mcpConfig map[string]any
 	if len(in.MCPServers) > 0 {
 		servers := make(map[string]any, len(in.MCPServers))
 		for _, item := range in.MCPServers {
@@ -265,21 +243,96 @@ func (p *Provider) appServerTurn(ctx context.Context, in provider.TurnInput, onE
 			}
 			servers[item.Name] = map[string]any{"command": item.Command, "args": item.Args, "env": item.Env}
 		}
-		mcpConfig = map[string]any{"mcp_servers": servers}
+		params["config"] = map[string]any{"mcp_servers": servers}
 	}
+	return params
+}
+
+func (server *appServer) initialize(ctx context.Context) error {
+	_, err := server.call(ctx, "initialize", map[string]any{"clientInfo": map[string]string{"name": "tgbot", "title": "Tgbot", "version": "0.2.7"}, "capabilities": map[string]bool{"experimentalApi": true}})
+	if err != nil {
+		server.stop()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		stderrText := strings.TrimSpace(server.stderr.String())
+		if !server.sawValidRPCResponse() && (strings.Contains(err.Error(), "Codex app-server closed") || strings.Contains(err.Error(), "write |") || looksLikeUnsupportedSubcommand(stderrText)) {
+			return fmt.Errorf("initialize Codex app-server%s: %w: %w", server.stderrSuffix(), errAppServerUnsupported, err)
+		}
+		return fmt.Errorf("initialize Codex app-server%s: %w", server.stderrSuffix(), err)
+	}
+	if err := server.writeFrame([]byte(`{"jsonrpc":"2.0","method":"initialized","params":{}}` + "\n")); err != nil {
+		server.stop()
+		return fmt.Errorf("confirm Codex app-server initialization%s: %w", server.stderrSuffix(), err)
+	}
+
+	return nil
+}
+
+func (p *Provider) appServerTurn(ctx context.Context, in provider.TurnInput, onEvent provider.EventHandler) (provider.TurnResult, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	p.mu.Lock()
+	p.cancelTurn = cancel
+	server := p.takeWarm()
+	p.mu.Unlock()
+	var keep bool
+	defer func() {
+		p.mu.Lock()
+		p.activeTurn = nil
+		p.cancelTurn = nil
+		if keep && ctx.Err() == nil {
+			idle := p.idleTimeout
+			if idle <= 0 {
+				idle = warmIdle
+			}
+			p.keepWarm(server, idle)
+			server = nil
+		}
+		p.mu.Unlock()
+		cancel()
+		if server != nil {
+			server.stop()
+		}
+	}()
+	launch := launchFor(in)
 	var previous string
 	if !in.Ephemeral && len(in.Cursor) > 0 {
 		_ = json.Unmarshal(in.Cursor, &previous)
 	}
+	if server != nil {
+		if previous == server.threadID && server.fingerprint == launch.fingerprint && server.ctx.Err() == nil && server.bindSockets(launch.sockets) == nil {
+			server.stderr.reset()
+			stopCancel := context.AfterFunc(ctx, server.cancel)
+			result, err := p.runAppTurn(ctx, server, in, onEvent)
+			stopCancel()
+			if !errors.Is(err, errAppServerClosed) || ctx.Err() != nil {
+				keep = err == nil && server.unbindSockets(launch.sockets)
+				return result, err
+			}
+		}
+		server.stop()
+	}
+	if err := ctx.Err(); err != nil {
+		return provider.TurnResult{}, err
+	}
+	var err error
+	server, err = launch.start(in.CWD)
+	if err != nil {
+		return provider.TurnResult{}, err
+	}
+	stopCancel := context.AfterFunc(ctx, server.cancel)
+	defer stopCancel()
+	if err := server.initialize(ctx); err != nil {
+		return provider.TurnResult{}, err
+	}
+	params := launch.params
+	var threadID string
 	var resumeErrClassified *provider.ProviderError
 	if previous != "" {
-		resumeParams := map[string]any{"threadId": previous, "cwd": in.CWD, "developerInstructions": in.System}
-		if in.Model != "" {
-			resumeParams["model"] = in.Model
-		}
-		if mcpConfig != nil {
-			resumeParams["config"] = mcpConfig
-		}
+		resumeParams := maps.Clone(params)
+		delete(resumeParams, "approvalPolicy")
+		delete(resumeParams, "sandbox")
+		resumeParams["threadId"] = previous
 		result, resumeErr := server.call(ctx, "thread/resume", resumeParams)
 		if resumeErr == nil {
 			var response struct {
@@ -298,31 +351,24 @@ func (p *Provider) appServerTurn(ctx context.Context, in provider.TurnInput, onE
 		}
 	}
 	if threadID == "" && previous != "" && in.RequireResume {
-		stopProcess()
+		server.stop()
 		if resumeErrClassified != nil {
 			return provider.TurnResult{}, resumeErrClassified
 		}
-		return provider.TurnResult{}, fmt.Errorf("resume Codex app-server thread after restart failed%s", formatStderrSuffix(&stderr))
+		return provider.TurnResult{}, fmt.Errorf("resume Codex app-server thread after restart failed%s", server.stderrSuffix())
 	}
 	if threadID == "" {
-		params := map[string]any{"cwd": in.CWD, "approvalPolicy": "never", "sandbox": "danger-full-access", "developerInstructions": in.System}
-		if in.Model != "" {
-			params["model"] = in.Model
-		}
 		if !in.Ephemeral && in.History != "" {
 			in.Prompt = "Conversation so far:\n" + in.History + "\n\nCurrent message:\n" + in.Prompt
 		}
-		if mcpConfig != nil {
-			params["config"] = mcpConfig
-		}
 		result, startErr := server.call(ctx, "thread/start", params)
 		if startErr != nil {
-			stopProcess()
+			server.stop()
 			errMsg, errInfo := extractCodexTurnError(json.RawMessage(startErr.Error()))
-			if classified := classifyCodexError(errMsg+formatStderrSuffix(&stderr), errInfo, true); classified != nil {
+			if classified := classifyCodexError(errMsg+server.stderrSuffix(), errInfo, true); classified != nil {
 				return provider.TurnResult{}, classified
 			}
-			return provider.TurnResult{}, fmt.Errorf("start Codex thread%s: %w", formatStderrSuffix(&stderr), startErr)
+			return provider.TurnResult{}, fmt.Errorf("start Codex thread%s: %w", server.stderrSuffix(), startErr)
 		}
 		var response struct {
 			Thread struct {
@@ -330,17 +376,34 @@ func (p *Provider) appServerTurn(ctx context.Context, in provider.TurnInput, onE
 			} `json:"thread"`
 		}
 		if err := json.Unmarshal(result, &response); err != nil || response.Thread.ID == "" {
-			stopProcess()
-			return provider.TurnResult{}, fmt.Errorf("Codex app-server returned no thread id%s", formatStderrSuffix(&stderr))
+			server.stop()
+			return provider.TurnResult{}, fmt.Errorf("Codex app-server returned no thread id%s", server.stderrSuffix())
 		}
 		threadID = response.Thread.ID
 	}
+	server.threadID = threadID
+	result, err := p.runAppTurn(ctx, server, in, onEvent)
+	keep = err == nil && !in.Ephemeral && server.unbindSockets(launch.sockets)
+	return result, err
+}
+
+func (p *Provider) runAppTurn(ctx context.Context, server *appServer, in provider.TurnInput, onEvent provider.EventHandler) (provider.TurnResult, error) {
+	threadID := server.threadID
 	var cursor json.RawMessage
 	if !in.Ephemeral {
 		cursor, _ = json.Marshal(threadID)
 		in.CheckpointCursor(cursor)
 	}
-	active := &activeAppTurn{server: server, threadID: threadID}
+	active := &activeAppTurn{server: server, threadID: threadID, detached: make(chan struct{})}
+	server.mu.Lock()
+	server.attached = active
+	server.mu.Unlock()
+	defer func() {
+		server.mu.Lock()
+		server.attached = nil
+		close(active.detached)
+		server.mu.Unlock()
+	}()
 	p.mu.Lock()
 	p.activeTurn = active
 	p.mu.Unlock()
@@ -352,12 +415,18 @@ func (p *Provider) appServerTurn(ctx context.Context, in provider.TurnInput, onE
 	}
 	turnResult, err := server.call(ctx, "turn/start", map[string]any{"threadId": threadID, "input": turnInput})
 	if err != nil {
-		stopProcess()
+		if ctx.Err() != nil {
+			return provider.TurnResult{}, ctx.Err()
+		}
+		if errors.Is(err, errAppServerClosed) {
+			return provider.TurnResult{}, fmt.Errorf("%w: %w", errAppServerClosed, err)
+		}
+		server.stop()
 		errMsg, errInfo := extractCodexTurnError(json.RawMessage(err.Error()))
-		if classified := classifyCodexError(errMsg+formatStderrSuffix(&stderr), errInfo, true); classified != nil {
+		if classified := classifyCodexError(errMsg+server.stderrSuffix(), errInfo, true); classified != nil {
 			return provider.TurnResult{}, classified
 		}
-		return provider.TurnResult{}, fmt.Errorf("start Codex turn%s: %w", formatStderrSuffix(&stderr), err)
+		return provider.TurnResult{}, fmt.Errorf("start Codex turn%s: %w", server.stderrSuffix(), err)
 	}
 	var started struct {
 		Turn struct {
@@ -426,32 +495,46 @@ func (p *Provider) appServerTurn(ctx context.Context, in provider.TurnInput, onE
 	for {
 		select {
 		case <-ctx.Done():
-			stopProcess()
+			server.stop()
 			return provider.TurnResult{Text: answer.String(), Cursor: cursor}, ctx.Err()
-		case frame, ok := <-server.notifications:
+		case event, ok := <-server.notifications:
 			if !ok {
-				waitErr := cmd.Wait()
+				server.stop()
+				waitErr := server.waitErr
 				if ctx.Err() != nil {
 					return provider.TurnResult{Text: answer.String(), Cursor: cursor}, ctx.Err()
 				}
 				if waitErr != nil {
-					return provider.TurnResult{}, fmt.Errorf("Codex app-server exited unexpectedly: %w%s", waitErr, formatStderrSuffix(&stderr))
+					return provider.TurnResult{}, fmt.Errorf("Codex app-server exited unexpectedly: %w%s", waitErr, server.stderrSuffix())
 				}
-				return provider.TurnResult{}, fmt.Errorf("Codex app-server closed before completing the turn%s", formatStderrSuffix(&stderr))
+				return provider.TurnResult{}, fmt.Errorf("Codex app-server closed before completing the turn%s", server.stderrSuffix())
 			}
+			if event.turn != active {
+				continue
+			}
+			frame := event.frame
 			var method string
 			_ = json.Unmarshal(frame["method"], &method)
 			params := map[string]json.RawMessage{}
 			_ = json.Unmarshal(frame["params"], &params)
+			var eventThread, eventTurn string
+			_ = json.Unmarshal(params["threadId"], &eventThread)
+			_ = json.Unmarshal(params["turnId"], &eventTurn)
+			if raw := params["turn"]; len(raw) > 0 {
+				var turn struct{ ID string }
+				_ = json.Unmarshal(raw, &turn)
+				eventTurn = turn.ID
+			}
+			if (eventThread != "" && eventThread != threadID) || (eventTurn != "" && active.turnID != "" && eventTurn != active.turnID) {
+				continue
+			}
 			switch method {
 			case "turn/started":
-				var turn struct {
-					ID string `json:"id"`
+				if eventTurn != "" {
+					active.mu.Lock()
+					active.turnID = eventTurn
+					active.mu.Unlock()
 				}
-				_ = json.Unmarshal(params["turn"], &turn)
-				active.mu.Lock()
-				active.turnID = turn.ID
-				active.mu.Unlock()
 			case "item/agentMessage/delta", "item/agent_message/delta":
 				var delta string
 				_ = json.Unmarshal(params["delta"], &delta)
@@ -521,20 +604,19 @@ func (p *Provider) appServerTurn(ctx context.Context, in provider.TurnInput, onE
 					}
 				}
 				if (len(turn.Error) > 0 && string(turn.Error) != "null") || (turn.Status != "completed" && turn.Status != "") {
-					stopProcess()
+					server.stop()
 					errMsg, errInfo := extractCodexTurnError(turn.Error)
 					preActivity := answer.Len() == 0 && len(startedTools) == 0
-					if classified := classifyCodexError(errMsg+formatStderrSuffix(&stderr), errInfo, preActivity); classified != nil {
+					if classified := classifyCodexError(errMsg+server.stderrSuffix(), errInfo, preActivity); classified != nil {
 						return provider.TurnResult{}, classified
 					}
-					return provider.TurnResult{}, fmt.Errorf("Codex turn failed with status %q: %s%s", turn.Status, turn.Error, formatStderrSuffix(&stderr))
+					return provider.TurnResult{}, fmt.Errorf("Codex turn failed with status %q: %s%s", turn.Status, turn.Error, server.stderrSuffix())
 				}
 				usage := (*provider.Usage)(nil)
 				if len(turn.Usage) > 0 {
 					usage = &provider.Usage{InputTokens: int64(turn.Usage["input_tokens"]), CachedInputTokens: int64(turn.Usage["cached_input_tokens"]), OutputTokens: int64(turn.Usage["output_tokens"]), ReasoningTokens: int64(turn.Usage["reasoning_output_tokens"])}
 				}
-				stopProcess()
-				return provider.TurnResult{Text: answer.String(), Cursor: cursor, Usage: usage}, nil
+				return provider.TurnResult{Text: answer.String(), Cursor: cursor, Usage: usage}, ctx.Err()
 			}
 		}
 	}
