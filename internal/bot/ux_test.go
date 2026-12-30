@@ -20,7 +20,7 @@ import (
 	"tgbot/internal/store"
 )
 
-func TestTurnProgressCompactMarkdownDraftAndLocalization(t *testing.T) {
+func TestTurnProgressCompactMarkdownAndLocalization(t *testing.T) {
 	p := &turnProgress{startedAt: time.Now(), lang: "en", modelLabel: "gpt-5"}
 	p.observe(provider.Event{Kind: "tool", Tool: "read_file"})
 	p.observe(provider.Event{Kind: "tool_input", Tool: "read_file", Input: `{"path":"internal/bot/runtime.go"}`, Replace: true})
@@ -33,10 +33,13 @@ func TestTurnProgressCompactMarkdownDraftAndLocalization(t *testing.T) {
 	if strings.Contains(raw, "\n\n") || strings.HasSuffix(raw, "\n") {
 		t.Fatalf("expected compact progress without blank lines or trailing newline: %q", raw)
 	}
-	for _, want := range []string{"Working 12s · 2 steps · gpt-5", "✓ Reading files: internal/bot/runtime.go", "✗ Running command: go test ./... failed", "Checking results...\nAll tests parsed."} {
+	for _, want := range []string{"Working 12s · 2 steps · gpt-5", "✗ Running command: go test ./... failed"} {
 		if !strings.Contains(raw, want) {
 			t.Fatalf("progress %q missing %q", raw, want)
 		}
+	}
+	if strings.Contains(raw, "Reading files") || strings.Contains(raw, "Checking results") || strings.Count(raw, "\n") != 1 {
+		t.Fatalf("progress exposed earlier activity or draft text: %q", raw)
 	}
 
 	rt := &Runtime{config: config.BotConfig{}}

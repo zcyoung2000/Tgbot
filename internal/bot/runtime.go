@@ -2041,7 +2041,6 @@ type progressStep struct {
 const (
 	maxProgressTrail = 4
 	maxProgressDraft = 2000
-	draftPreviewCap  = 360
 )
 
 type turnProgress struct {
@@ -2164,8 +2163,11 @@ func (p *turnProgress) observe(event provider.Event) {
 func (p *turnProgress) message(elapsed time.Duration) string {
 	p.mu.RLock()
 	action, state := p.action, p.state
-	trail := append([]progressStep(nil), p.trail...)
-	draftRaw := p.draft.String()
+	var currentStep progressStep
+	hasStep := len(p.trail) > 0
+	if hasStep {
+		currentStep = p.trail[len(p.trail)-1]
+	}
 	lang, model := p.lang, p.modelLabel
 	p.mu.RUnlock()
 
@@ -2176,26 +2178,32 @@ func (p *turnProgress) message(elapsed time.Duration) string {
 		b.WriteString(shortLabel(model, 32))
 	}
 	failedWord := chatText(lang, "progress.failed")
-	if len(trail) > 0 {
-		for _, step := range trail {
-			b.WriteByte('\n')
-			switch step.state {
-			case "done":
-				b.WriteString("✓ ")
-			case "failed":
-				b.WriteString("✗ ")
-			default:
-				b.WriteString("• ")
-			}
-			b.WriteString(step.verb)
-			if step.detail != "" {
-				b.WriteString(": ")
-				b.WriteString(step.detail)
-			}
-			if step.state == "failed" {
+	if hasStep {
+		b.WriteByte('\n')
+		if action != "" && action != currentStep.verb && (state == "running" || state == "failed") {
+			b.WriteString(action)
+			if state == "failed" {
 				b.WriteByte(' ')
 				b.WriteString(failedWord)
 			}
+			b.WriteString(" · ")
+		}
+		switch currentStep.state {
+		case "done":
+			b.WriteString("✓ ")
+		case "failed":
+			b.WriteString("✗ ")
+		default:
+			b.WriteString("• ")
+		}
+		b.WriteString(currentStep.verb)
+		if currentStep.detail != "" {
+			b.WriteString(": ")
+			b.WriteString(currentStep.detail)
+		}
+		if currentStep.state == "failed" {
+			b.WriteByte(' ')
+			b.WriteString(failedWord)
 		}
 	} else if action != "" {
 		b.WriteByte('\n')
@@ -2203,20 +2211,6 @@ func (p *turnProgress) message(elapsed time.Duration) string {
 		if state == "failed" {
 			b.WriteByte(' ')
 			b.WriteString(failedWord)
-		}
-	}
-	if draft := strings.TrimSpace(draftRaw); draft != "" {
-		lines := strings.Split(draft, "\n")
-		var compact []string
-		for _, ln := range lines {
-			if t := strings.TrimSpace(ln); t != "" {
-				compact = append(compact, t)
-			}
-		}
-		if len(compact) > 0 {
-			joined := truncateProgressTail(strings.Join(compact, "\n"), draftPreviewCap)
-			b.WriteByte('\n')
-			b.WriteString(joined)
 		}
 	}
 	return strings.TrimRight(b.String(), "\n\r\t ")

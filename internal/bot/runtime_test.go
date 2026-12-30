@@ -598,6 +598,42 @@ func TestTurnProgressShowsOnlyNecessaryActivity(t *testing.T) {
 	}
 }
 
+func TestTurnProgressShowsOnlyCurrentStepAndCountsAllSteps(t *testing.T) {
+	progress := &turnProgress{lang: "en", modelLabel: "hy4.1-flash"}
+	for _, command := range []string{"first command", "second command", "third command"} {
+		progress.observe(provider.Event{Kind: "tool", Tool: "shell", Input: command})
+		progress.observe(provider.Event{Kind: "tool_done", Tool: "shell"})
+	}
+	progress.observe(provider.Event{Kind: "tool", Tool: "shell", Input: "current command"})
+
+	message := progress.message(25 * time.Second)
+	want := "Working 25s · 4 steps · hy4.1-flash\n• Running command: current command"
+	if message != want {
+		t.Fatalf("active progress = %q, want %q", message, want)
+	}
+	for _, previous := range []string{"first command", "second command", "third command"} {
+		if strings.Contains(message, previous) {
+			t.Errorf("progress included completed step %q: %q", previous, message)
+		}
+	}
+
+	progress.observe(provider.Event{Kind: "tool_done", Tool: "shell"})
+	message = progress.message(26 * time.Second)
+	if want := "Working 26s · 4 steps · hy4.1-flash\n✓ Running command: current command"; message != want {
+		t.Fatalf("completed progress = %q, want %q", message, want)
+	}
+
+	progress.observe(provider.Event{Kind: "tool", Tool: "shell", Input: "failing command"})
+	progress.observe(provider.Event{Kind: "tool_done", Tool: "shell", Failed: true})
+	message = progress.message(27 * time.Second)
+	if want := "Working 27s · 5 steps · hy4.1-flash\n✗ Running command: failing command failed"; message != want {
+		t.Fatalf("failed progress = %q, want %q", message, want)
+	}
+	if strings.Contains(message, "current command") {
+		t.Fatalf("failed progress retained a previous step: %q", message)
+	}
+}
+
 func TestTurnProgressIgnoresNonDisplayEventsAndTracksProviderErrors(t *testing.T) {
 	progress := &turnProgress{}
 	progress.observe(provider.Event{Kind: "thinking", Text: "private reasoning"})
@@ -613,6 +649,13 @@ func TestTurnProgressIgnoresNonDisplayEventsAndTracksProviderErrors(t *testing.T
 	progress.observe(provider.Event{Kind: "error", Text: "private provider error detail"})
 	if got := progress.message(time.Second); !strings.Contains(got, "Provider error failed") || strings.Contains(got, "private provider error detail") {
 		t.Fatalf("error progress = %q", got)
+	}
+	withLastStep := &turnProgress{}
+	withLastStep.observe(provider.Event{Kind: "tool", Tool: "shell", Input: "last command"})
+	withLastStep.observe(provider.Event{Kind: "tool_done", Tool: "shell"})
+	withLastStep.observe(provider.Event{Kind: "error", Text: "private provider error detail"})
+	if got := withLastStep.message(time.Second); got != "Working 1s · 1 step\nProvider error failed · ✓ Running command: last command" {
+		t.Fatalf("provider failure with last step = %q", got)
 	}
 }
 
