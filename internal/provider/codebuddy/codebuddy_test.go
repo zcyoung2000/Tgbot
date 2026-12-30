@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"tgbot/internal/provider"
+	"tgbot/internal/provider/warm"
 )
 
 func TestTurnParsesStreamUsageAndToolEvents(t *testing.T) {
@@ -156,5 +157,53 @@ func TestLiveAuthenticatedTurn(t *testing.T) {
 	}
 	if string(second.Cursor) != string(first.Cursor) || !strings.Contains(second.Text, codeword) {
 		t.Fatalf("native session did not resume: %q", second.Text)
+	}
+}
+
+func TestWarmCodeBuddyReusesStreamCLIProcess(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake CodeBuddy CLI uses a shell script")
+	}
+	warm.Shared.Clear()
+	defer warm.Shared.Clear()
+	binDir := t.TempDir()
+	spawnLog := filepath.Join(t.TempDir(), "spawns")
+	argsLog := filepath.Join(t.TempDir(), "args")
+	script := "#!/bin/sh\n" +
+		"echo spawn >> \"$TGBOT_TEST_CODEBUDDY_SPAWNS\"\n" +
+		"printf '%s\\n' \"$*\" >> \"$TGBOT_TEST_CODEBUDDY_ARGS\"\n" +
+		"while IFS= read -r line; do\n" +
+		" case \"$line\" in\n" +
+		"  *'\"type\":\"user\"'*) printf '%s\\n' '{\"type\":\"assistant\",\"session_id\":\"cb-session\",\"message\":{\"id\":\"message\",\"content\":[{\"type\":\"text\",\"text\":\"codebuddy answer\"}]}}' '{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"cb-session\",\"result\":\"codebuddy answer\"}' ;;\n" +
+		" esac\n" +
+		"done\n"
+	if err := os.WriteFile(filepath.Join(binDir, "codebuddy"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("TGBOT_TEST_CODEBUDDY_SPAWNS", spawnLog)
+	t.Setenv("TGBOT_TEST_CODEBUDDY_ARGS", argsLog)
+	instance := New()
+	input := provider.TurnInput{Model: "hy4.1-flash", System: "memory", CWD: os.TempDir()}
+	input.Prompt = "first"
+	first, err := instance.Turn(context.Background(), input, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input.Cursor = first.Cursor
+	input.Prompt = "second"
+	if _, err := instance.Turn(context.Background(), input, nil); err != nil {
+		t.Fatal(err)
+	}
+	spawns, err := os.ReadFile(spawnLog)
+	if err != nil || strings.Count(string(spawns), "spawn") != 1 {
+		t.Fatalf("CodeBuddy spawn log = %q, %v", spawns, err)
+	}
+	args, err := os.ReadFile(argsLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(args), "--resume") {
+		t.Fatalf("CodeBuddy warm reuse repeated --resume: %s", args)
 	}
 }

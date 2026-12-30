@@ -14,78 +14,22 @@ import (
 	"time"
 
 	"tgbot/internal/provider"
+	"tgbot/internal/provider/warm"
 )
 
-const (
-	warmLimit = 2
-	warmIdle  = 180 * time.Second
-)
-
-// Only idle connections are in the process-wide LRU, oldest first. A provider
-// belongs to one bot. A cursor alone must never grant access to another bot.
-var warmServers struct {
-	sync.Mutex
-	idle []*idleServer
-}
-
-type idleServer struct {
-	owner  *Provider
-	server *appServer
-	timer  *time.Timer
-}
-
-func removeIdleLocked(i int) *appServer {
-	entry := warmServers.idle[i]
-	entry.timer.Stop()
-	warmServers.idle = slices.Delete(warmServers.idle, i, i+1)
-	return entry.server
-}
+const warmIdle = warm.Idle
 
 func (p *Provider) takeWarm() *appServer {
-	warmServers.Lock()
-	defer warmServers.Unlock()
-	for i, entry := range warmServers.idle {
-		if entry.owner == p {
-			return removeIdleLocked(i)
-		}
-	}
-	return nil
+	server, _ := warm.Shared.Take(p).(*appServer)
+	return server
 }
 
 func (p *Provider) keepWarm(s *appServer, idle time.Duration) {
-	warmServers.Lock()
-	defer warmServers.Unlock()
-	if s.ctx.Err() != nil {
-		return
-	}
-	if len(warmServers.idle) == warmLimit {
-		victim := removeIdleLocked(0)
-		victim.cancel()
-		<-victim.done
-	}
-	entry := &idleServer{owner: p, server: s}
-	warmServers.idle = append(warmServers.idle, entry)
-	entry.timer = time.AfterFunc(idle, func() {
-		warmServers.Lock()
-		defer warmServers.Unlock()
-		// Stop may race a timer callback. Only expire this exact idle period.
-		if i := slices.Index(warmServers.idle, entry); i >= 0 {
-			server := removeIdleLocked(i)
-			server.cancel()
-			<-server.done
-		}
-	})
+	warm.Shared.PutFor(p, s, idle)
 }
 
 func (s *appServer) forgetWarm() {
-	warmServers.Lock()
-	defer warmServers.Unlock()
-	for i, entry := range warmServers.idle {
-		if entry.server == s {
-			removeIdleLocked(i)
-			return
-		}
-	}
+	warm.Shared.Forget(s)
 }
 
 // The runtime creates new tool sockets on every turn. Give the child stable
@@ -232,6 +176,20 @@ func (launch appLaunch) start(cwd string) (*appServer, error) {
 func (s *appServer) stop() {
 	s.cancel()
 	<-s.done
+}
+
+func (s *appServer) Stop() { s.stop() }
+
+func (s *appServer) Alive() bool {
+	if s.ctx.Err() != nil {
+		return false
+	}
+	select {
+	case <-s.done:
+		return false
+	default:
+		return true
+	}
 }
 
 // Keep only recent diagnostics, and reset them when reattaching a turn.

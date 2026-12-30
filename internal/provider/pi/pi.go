@@ -17,20 +17,26 @@ import (
 	"time"
 
 	"tgbot/internal/provider"
+	"tgbot/internal/provider/warm"
 )
 
 type Provider struct {
+	turnMu      sync.Mutex
 	mu          sync.Mutex
 	current     *exec.Cmd
+	process     *rpcProcess
 	active      *activeTurn
+	cancelTurn  context.CancelFunc
 	sessionFile string
 	agentDir    string
+	idleTimeout time.Duration
 }
 
 type activeTurn struct {
 	mu             sync.Mutex
 	writeMu        sync.Mutex
 	stdin          io.WriteCloser
+	promptID       string
 	promptAccepted bool
 	settled        bool
 	sequence       uint64
@@ -46,6 +52,7 @@ func New(dataDir string) *Provider {
 	return &Provider{
 		sessionFile: filepath.Join(dataDir, "sessions", "pi.jsonl"),
 		agentDir:    filepath.Join(dataDir, "pi-agent"),
+		idleTimeout: warm.Idle,
 	}
 }
 func (*Provider) Name() string { return "pi" }
@@ -126,103 +133,173 @@ func (t *activeTurn) finish() {
 
 func (p *Provider) Stop() error {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	return provider.KillCommand(p.current)
+	cancel := p.cancelTurn
+	process := p.process
+	current := p.current
+	p.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	idle := warm.Shared.Take(p)
+	if process != nil {
+		process.Stop()
+	} else if current != nil {
+		_ = provider.KillCommand(current)
+	}
+	if idle != nil {
+		idle.Stop()
+	}
+	return nil
 }
 
 func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent provider.EventHandler) (provider.TurnResult, error) {
+	p.turnMu.Lock()
+	defer p.turnMu.Unlock()
+	ctx, cancel := context.WithCancel(ctx)
+	p.mu.Lock()
+	p.cancelTurn = cancel
+	p.mu.Unlock()
+	defer func() {
+		cancel()
+		p.mu.Lock()
+		p.cancelTurn = nil
+		p.mu.Unlock()
+	}()
+
+	cached, _ := warm.Shared.Take(p).(*rpcProcess)
+	if in.Ephemeral || len(in.Cursor) == 0 {
+		if cached != nil {
+			cached.Stop()
+			cached = nil
+		}
+	}
 	freshSession := true
-	args := []string{"--mode", "rpc"}
-	if in.Ephemeral {
-		args = append(args, "--no-session")
-	} else {
+	if !in.Ephemeral {
 		if err := os.MkdirAll(filepath.Dir(p.sessionFile), 0o700); err != nil {
+			if cached != nil {
+				cached.Stop()
+			}
 			return provider.TurnResult{}, err
 		}
 		if len(in.Cursor) == 0 {
 			if err := os.Remove(p.sessionFile); err != nil && !os.IsNotExist(err) {
+				if cached != nil {
+					cached.Stop()
+				}
 				return provider.TurnResult{}, err
 			}
 		}
 		_, statErr := os.Stat(p.sessionFile)
 		if statErr != nil && !os.IsNotExist(statErr) {
+			if cached != nil {
+				cached.Stop()
+			}
 			return provider.TurnResult{}, statErr
 		}
 		freshSession = os.IsNotExist(statErr)
 		if freshSession && in.RequireResume {
+			if cached != nil {
+				cached.Stop()
+			}
 			return provider.TurnResult{}, errors.New("Pi session file is unavailable after restart")
 		}
-		args = append(args, "--session", p.sessionFile)
 	}
-	args = append(args, "--no-extensions")
-	if in.AgentDir == "" && len(in.MCPServers) > 0 {
-		tempAgentDir, cleanup, err := writeFallbackPiMCPDir(in.MCPServers)
-		if err != nil {
-			return provider.TurnResult{}, err
+	var session string
+	if len(in.Cursor) > 0 {
+		_ = json.Unmarshal(in.Cursor, &session)
+	}
+	sessionFile := ""
+	if !in.Ephemeral {
+		sessionFile = p.sessionFile
+	}
+	fingerprint := piFingerprint(in, sessionFile)
+	if cached != nil {
+		if !cached.Alive() || cached.fingerprint != fingerprint || cached.sessionFile != session {
+			cached.Stop()
+			cached = nil
 		}
-		defer cleanup()
-		in.AgentDir = tempAgentDir
 	}
-	if in.AgentDir != "" {
-		args = append(args, "--agent-dir", in.AgentDir)
+	if cached != nil {
+		result, err := p.runProcess(ctx, cached, in, freshSession, onEvent)
+		if err == nil && ctx.Err() == nil && cached.Alive() {
+			if p.keepWarm(ctx, cached) {
+				return result, nil
+			}
+		}
+		cached.Stop()
+		if ctx.Err() != nil {
+			return provider.TurnResult{}, ctx.Err()
+		}
 	}
-	if in.Model != "" {
-		args = append(args, "--model", in.Model)
+	if ctx.Err() != nil {
+		return provider.TurnResult{}, ctx.Err()
 	}
-	if in.System != "" {
-		args = append(args, "--append-system-prompt", in.System)
-	}
-	cmd := exec.CommandContext(ctx, "pi", args...)
-	provider.ConfigureCommand(cmd)
-	cmd.Dir = in.CWD
-	cmd.Env = in.CommandEnv()
-	stdin, err := cmd.StdinPipe()
+	process, err := p.startProcess(in, fingerprint)
 	if err != nil {
+		return provider.TurnResult{}, fmt.Errorf("start Pi RPC: %w", err)
+	}
+	result, err := p.runProcess(ctx, process, in, freshSession, onEvent)
+	if err != nil {
+		process.Stop()
 		return provider.TurnResult{}, err
 	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return provider.TurnResult{}, err
+	if !in.Ephemeral && ctx.Err() == nil && process.Alive() && p.keepWarm(ctx, process) {
+		return result, nil
 	}
-	var stderr strings.Builder
-	cmd.Stderr = &stderr
-	active := &activeTurn{stdin: stdin, waiters: make(map[string]chan steerReply)}
+	process.Stop()
+	return result, nil
+}
+
+func (p *Provider) keepWarm(ctx context.Context, process *rpcProcess) bool {
 	p.mu.Lock()
-	p.current = cmd
+	defer p.mu.Unlock()
+	if ctx.Err() != nil || !process.Alive() {
+		return false
+	}
+	idle := p.idleTimeout
+	if idle <= 0 {
+		idle = warm.Idle
+	}
+	warm.Shared.PutFor(p, process, idle)
+	return warm.Shared.Contains(process)
+}
+
+func (p *Provider) runProcess(ctx context.Context, process *rpcProcess, in provider.TurnInput, freshSession bool, onEvent provider.EventHandler) (provider.TurnResult, error) {
+	active := &activeTurn{stdin: process.stdin, promptID: process.nextID("turn"), waiters: make(map[string]chan steerReply)}
+	p.mu.Lock()
+	p.current = process.cmd
+	p.process = process
 	p.active = active
 	p.mu.Unlock()
 	defer func() {
 		active.finish()
 		p.mu.Lock()
-		if p.current == cmd {
+		if p.process == process {
 			p.current = nil
+			p.process = nil
 			p.active = nil
 		}
 		p.mu.Unlock()
 	}()
-	if err := cmd.Start(); err != nil {
-		return provider.TurnResult{}, fmt.Errorf("start Pi RPC: %w", err)
-	}
+	stopCancel := context.AfterFunc(ctx, process.Stop)
+	defer stopCancel()
+
 	prompt := in.Prompt
 	if in.History != "" && freshSession && !in.Ephemeral {
 		prompt = "Conversation so far:\n" + in.History + "\n\nCurrent message:\n" + prompt
 	}
-	promptFrame := map[string]any{"id": "turn-1", "type": "prompt", "message": prompt}
+	promptFrame := map[string]any{"id": active.promptID, "type": "prompt", "message": prompt}
 	if imgs := readPiPromptImages(in.Images); len(imgs) > 0 {
 		promptFrame["images"] = imgs
 	}
 	request, err := json.Marshal(promptFrame)
 	if err != nil {
-		_ = provider.KillCommand(cmd)
-		_ = cmd.Wait()
 		return provider.TurnResult{}, err
 	}
 	active.writeMu.Lock()
-	_, err = stdin.Write(append(request, '\n'))
+	_, err = process.stdin.Write(append(request, '\n'))
 	active.writeMu.Unlock()
 	if err != nil {
-		_ = provider.KillCommand(cmd)
-		_ = cmd.Wait()
 		return provider.TurnResult{}, fmt.Errorf("send Pi prompt: %w", err)
 	}
 	var answer bytes.Buffer
@@ -281,15 +358,15 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 			}
 		}
 	}
-	reader := bufio.NewReaderSize(stdout, 64*1024)
 	chunks := &piRPCChunks{}
 	var readErr error
 	for {
-		line, lineErr := readPiLine(reader, piMaxRPCFrameBytes)
+		line, lineErr := process.nextFrame(ctx)
 		if lineErr != nil {
-			if !errors.Is(lineErr, io.EOF) {
-				readErr = lineErr
+			if handled && errors.Is(lineErr, io.EOF) {
+				break
 			}
+			readErr = lineErr
 			break
 		}
 		if len(bytes.TrimSpace(line)) == 0 {
@@ -302,7 +379,7 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 		kind, _ := frame["type"].(string)
 		if kind == "response" {
 			id, _ := frame["id"].(string)
-			if id != "turn-1" {
+			if id != active.promptID {
 				success, _ := frame["success"].(bool)
 				message, _ := frame["error"].(string)
 				active.resolve(id, steerReply{success: success, err: message})
@@ -310,8 +387,6 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 			}
 			if success, _ := frame["success"].(bool); !success {
 				reportError(piResponseError(frame))
-				_ = provider.KillCommand(cmd)
-				_ = cmd.Wait()
 				return provider.TurnResult{}, fmt.Errorf("Pi rejected prompt: %s", lastError)
 			}
 			accepted = true
@@ -325,7 +400,7 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 			if data, ok := frame["data"].(map[string]any); ok {
 				if disposition, _ := data["disposition"].(string); disposition == "handled" {
 					handled = true
-					_ = stdin.Close()
+					process.closeInput()
 				}
 			}
 			continue
@@ -564,31 +639,11 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 		}
 	}
 	if readErr != nil {
-		_ = provider.KillCommand(cmd)
-		_ = cmd.Wait()
+		if ctx.Err() != nil {
+			return provider.TurnResult{}, ctx.Err()
+		}
 		return provider.TurnResult{}, readErr
 	}
-	_ = stdin.Close()
-	if settled {
-		drainDone := make(chan struct{})
-		go func() {
-			defer close(drainDone)
-			_, _ = io.Copy(io.Discard, stdout)
-		}()
-		drainTimer := time.NewTimer(5 * time.Second)
-		select {
-		case <-drainDone:
-			drainTimer.Stop()
-		case <-drainTimer.C:
-			_ = provider.KillCommand(cmd)
-			<-drainDone
-		case <-ctx.Done():
-			drainTimer.Stop()
-			_ = provider.KillCommand(cmd)
-			<-drainDone
-		}
-	}
-	waitErr := cmd.Wait()
 	if ctx.Err() != nil {
 		return provider.TurnResult{}, ctx.Err()
 	}
@@ -599,13 +654,13 @@ func (p *Provider) Turn(ctx context.Context, in provider.TurnInput, onEvent prov
 		return provider.TurnResult{}, fmt.Errorf("Pi turn failed: %s", lastError)
 	}
 	if !accepted {
-		return provider.TurnResult{}, fmt.Errorf("Pi exited before accepting prompt: %s", strings.TrimSpace(stderr.String()))
+		return provider.TurnResult{}, fmt.Errorf("Pi exited before accepting prompt: %s", strings.TrimSpace(process.stderr.String()))
 	}
 	if !settled && !handled {
-		return provider.TurnResult{}, fmt.Errorf("Pi exited before settling: %s (%w)", strings.TrimSpace(stderr.String()), errors.New("incomplete RPC turn"))
+		return provider.TurnResult{}, fmt.Errorf("Pi exited before settling: %s (%w)", strings.TrimSpace(process.stderr.String()), errors.New("incomplete RPC turn"))
 	}
-	if waitErr != nil {
-		return provider.TurnResult{}, fmt.Errorf("Pi exited: %w: %s", waitErr, strings.TrimSpace(stderr.String()))
+	if waitErr := process.exitError(); waitErr != nil {
+		return provider.TurnResult{}, fmt.Errorf("Pi exited: %w: %s", waitErr, strings.TrimSpace(process.stderr.String()))
 	}
 	if strings.TrimSpace(answer.String()) == "" {
 		return provider.TurnResult{}, errors.New("Pi returned no assistant text")

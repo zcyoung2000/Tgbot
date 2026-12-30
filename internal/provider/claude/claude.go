@@ -1,21 +1,22 @@
 package claude
 
 import (
-	"bufio"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 
 	"tgbot/internal/provider"
+	"tgbot/internal/provider/warm"
 )
 
 type Provider struct {
@@ -31,9 +32,12 @@ type StreamCLI struct {
 	TurnUsageKey     string // Metadata key for CLIs whose result.usage spans the whole session.
 	SupportsImages   bool
 
-	mu     sync.Mutex
-	cancel context.CancelFunc
-	active *streamTurn
+	turnMu      sync.Mutex
+	mu          sync.Mutex
+	cancelTurn  context.CancelFunc
+	process     *streamProcess
+	active      *streamTurn
+	idleTimeout time.Duration
 }
 
 type streamTurn struct {
@@ -50,6 +54,7 @@ func New() *Provider {
 		PermissionArgs:   []string{"--permission-mode", "bypassPermissions"},
 		SystemPromptArgs: []string{"--system-prompt-snapshot", "off"},
 		SupportsImages:   true,
+		idleTimeout:      warm.Idle,
 	}}
 }
 
@@ -57,9 +62,18 @@ func (p *StreamCLI) Name() string { return p.Command }
 
 func (p *StreamCLI) Stop() error {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.cancel != nil {
-		p.cancel()
+	cancel := p.cancelTurn
+	process := p.process
+	p.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	idle := warm.Shared.Take(p)
+	if process != nil {
+		process.Stop()
+	}
+	if idle != nil {
+		idle.Stop()
 	}
 	return nil
 }
@@ -98,14 +112,16 @@ func (p *StreamCLI) Steer(ctx context.Context, text string) provider.SteerOutcom
 }
 
 func (p *StreamCLI) Turn(ctx context.Context, in provider.TurnInput, onEvent provider.EventHandler) (provider.TurnResult, error) {
+	p.turnMu.Lock()
+	defer p.turnMu.Unlock()
 	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
 	p.mu.Lock()
-	p.cancel = cancel
+	p.cancelTurn = cancel
 	p.mu.Unlock()
 	defer func() {
+		cancel()
 		p.mu.Lock()
-		p.cancel = nil
+		p.cancelTurn = nil
 		p.mu.Unlock()
 	}()
 
@@ -113,86 +129,100 @@ func (p *StreamCLI) Turn(ctx context.Context, in provider.TurnInput, onEvent pro
 	if !in.Ephemeral && len(in.Cursor) > 0 {
 		_ = json.Unmarshal(in.Cursor, &session)
 	}
-	result, err := p.run(ctx, in, session, onEvent)
+	fingerprint := streamFingerprint(p, in)
+	cached, _ := warm.Shared.Take(p).(*streamProcess)
+	if cached != nil {
+		if in.Ephemeral || session == "" || !cached.Alive() || cached.session != session || cached.fingerprint != fingerprint {
+			cached.Stop()
+			cached = nil
+		}
+	}
+	if cached != nil {
+		result, err := p.runProcess(ctx, cached, in, onEvent)
+		if err == nil && ctx.Err() == nil && cached.Alive() && cached.session != "" {
+			if p.keepWarm(ctx, cached) {
+				return result, nil
+			}
+		}
+		cached.Stop()
+		if ctx.Err() != nil {
+			return provider.TurnResult{}, ctx.Err()
+		}
+	}
+	result, err := p.runCold(ctx, in, session, fingerprint, onEvent)
 	if errors.Is(err, errMissingSession) {
 		if in.RequireResume {
 			return provider.TurnResult{}, fmt.Errorf("resume %s session after restart: %w", p.DisplayName, err)
 		}
-		return p.run(ctx, in, "", onEvent)
+		return p.runCold(ctx, in, "", fingerprint, onEvent)
 	}
 	return result, err
 }
 
 var errMissingSession = errors.New("native session unavailable")
 
-func (p *StreamCLI) run(ctx context.Context, in provider.TurnInput, session string, onEvent provider.EventHandler) (provider.TurnResult, error) {
-	prompt := in.Prompt
-	resuming := session != ""
-	args := []string{"-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages"}
-	args = append(args, p.PermissionArgs...)
-	if session != "" {
-		args = append(args, "--resume", session)
-	} else if in.History != "" && !in.Ephemeral {
-		prompt = "Conversation so far:\n" + in.History + "\n\nCurrent message:\n" + prompt
+func (p *StreamCLI) keepWarm(ctx context.Context, process *streamProcess) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if ctx.Err() != nil || !process.Alive() {
+		return false
 	}
-	if in.System != "" {
-		// MEMORY.md can change between turns, including on a native resume.
-		args = append(args, "--append-system-prompt", in.System)
-		args = append(args, p.SystemPromptArgs...)
+	idle := p.idleTimeout
+	if idle <= 0 {
+		idle = warm.Idle
 	}
-	if len(in.MCPServers) > 0 {
-		configPath, cleanup, err := writeMCPConfig(in.MCPServers)
-		if err != nil {
-			return provider.TurnResult{}, err
-		}
-		defer cleanup()
-		args = append(args, "--mcp-config", configPath)
-	}
-	if in.Model != "" {
-		args = append(args, "--model", in.Model)
-	}
-	cmd := exec.CommandContext(ctx, p.Command, args...)
-	provider.ConfigureCommand(cmd)
-	cmd.Dir = in.CWD
-	cmd.Env = in.CommandEnv()
-	stdin, err := cmd.StdinPipe()
+	warm.Shared.PutFor(p, process, idle)
+	return warm.Shared.Contains(process)
+}
+
+func (p *StreamCLI) runCold(ctx context.Context, in provider.TurnInput, session string, fingerprint [sha256.Size]byte, onEvent provider.EventHandler) (provider.TurnResult, error) {
+	process, err := p.startProcess(in, session, fingerprint)
 	if err != nil {
-		return provider.TurnResult{}, err
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return provider.TurnResult{}, err
-	}
-	var stderr strings.Builder
-	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
 		return provider.TurnResult{}, fmt.Errorf("start %s: %w", p.DisplayName, err)
 	}
-	active := &streamTurn{stdin: stdin}
+	result, err := p.runProcess(ctx, process, in, onEvent)
+	if err != nil {
+		process.Stop()
+		return provider.TurnResult{}, err
+	}
+	if !in.Ephemeral && process.session != "" && ctx.Err() == nil && process.Alive() && p.keepWarm(ctx, process) {
+		return result, nil
+	}
+	process.Stop()
+	return result, nil
+}
+
+func (p *StreamCLI) runProcess(ctx context.Context, process *streamProcess, in provider.TurnInput, onEvent provider.EventHandler) (provider.TurnResult, error) {
+	prompt := in.Prompt
+	session := process.session
+	resuming := session != ""
+	if !resuming && in.History != "" && !in.Ephemeral {
+		prompt = "Conversation so far:\n" + in.History + "\n\nCurrent message:\n" + prompt
+	}
+	active := &streamTurn{stdin: process.stdin}
 	p.mu.Lock()
+	p.process = process
 	p.active = active
 	p.mu.Unlock()
 	defer func() {
 		active.mu.Lock()
 		active.settled = true
-		_ = stdin.Close()
 		active.mu.Unlock()
 		p.mu.Lock()
-		if p.active == active {
+		if p.active == active && p.process == process {
 			p.active = nil
+			p.process = nil
 		}
 		p.mu.Unlock()
 	}()
+	stopCancel := context.AfterFunc(ctx, process.Stop)
+	defer stopCancel()
 	content := buildUserContent(prompt, in.Images, p.SupportsImages)
 	initial, err := json.Marshal(map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": content}})
 	if err != nil {
-		_ = provider.KillCommand(cmd)
-		_ = cmd.Wait()
 		return provider.TurnResult{}, err
 	}
-	if _, err := stdin.Write(append(initial, '\n')); err != nil {
-		_ = provider.KillCommand(cmd)
-		_ = cmd.Wait()
+	if _, err := process.stdin.Write(append(initial, '\n')); err != nil {
 		return provider.TurnResult{}, fmt.Errorf("send %s prompt: %w", p.DisplayName, err)
 	}
 	active.mu.Lock()
@@ -210,12 +240,17 @@ func (p *StreamCLI) run(ctx context.Context, in provider.TurnInput, session stri
 	toolIDsByIndex := make(map[int]string)
 	var lastMessageID string
 	var streamedText bool
-	scanner := bufio.NewScanner(stdout)
-	scanner.Buffer(make([]byte, 32*1024), 8*1024*1024)
 scanLoop:
-	for scanner.Scan() {
+	for {
+		line, err := process.nextFrame(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return provider.TurnResult{}, ctx.Err()
+			}
+			break
+		}
 		var event frame
-		if err := json.Unmarshal(scanner.Bytes(), &event); err != nil {
+		if err := json.Unmarshal(line, &event); err != nil {
 			continue
 		}
 		nested := event.ParentToolUseID != ""
@@ -366,28 +401,17 @@ scanLoop:
 				final = &event
 				active.mu.Lock()
 				active.settled = true
-				_ = stdin.Close()
 				active.mu.Unlock()
-				if event.Subtype == "success" {
-					break scanLoop
-				}
+				break scanLoop
 			}
 		}
 	}
-	if err := scanner.Err(); err != nil {
-		_ = provider.KillCommand(cmd)
-		_ = cmd.Wait()
-		return provider.TurnResult{}, err
-	}
-	if final != nil && final.Subtype == "success" {
-		_, _ = io.Copy(io.Discard, stdout)
-	}
-	waitErr := cmd.Wait()
 	if ctx.Err() != nil {
 		return provider.TurnResult{}, ctx.Err()
 	}
+	waitErr := process.exitError()
 	if waitErr != nil || final == nil || final.IsError || (final.Subtype != "" && final.Subtype != "success") {
-		message := strings.TrimSpace(stderr.String())
+		message := strings.TrimSpace(process.stderr.String())
 		if final != nil {
 			message = strings.TrimSpace(strings.Join(final.Errors, "\n") + "\n" + final.Result + "\n" + message)
 			if message == "" {
@@ -439,6 +463,7 @@ scanLoop:
 	}
 	var cursor json.RawMessage
 	if !in.Ephemeral {
+		process.session = session
 		cursor, _ = json.Marshal(session)
 	}
 	return provider.TurnResult{Text: text, Cursor: cursor, Usage: usage}, nil
@@ -503,14 +528,14 @@ func writeMCPConfig(servers []provider.MCPServer) (string, func(), error) {
 type frame struct {
 	Type              string
 	Subtype           string
-	Error             string                     `json:"error"`
-	APIError          string                     `json:"api_error"`
-	IsAPIErrorMessage bool                       `json:"is_api_error_message"`
-	IsReplay          bool                       `json:"isReplay"`
-	Event             json.RawMessage            `json:"event"`
-	SessionID         string                     `json:"session_id"`
-	ParentToolUseID   string                     `json:"parent_tool_use_id"`
-	IsError           bool                       `json:"is_error"`
+	Error             string          `json:"error"`
+	APIError          string          `json:"api_error"`
+	IsAPIErrorMessage bool            `json:"is_api_error_message"`
+	IsReplay          bool            `json:"isReplay"`
+	Event             json.RawMessage `json:"event"`
+	SessionID         string          `json:"session_id"`
+	ParentToolUseID   string          `json:"parent_tool_use_id"`
+	IsError           bool            `json:"is_error"`
 	Errors            []string
 	Result            string
 	Cost              *float64 `json:"total_cost_usd"`

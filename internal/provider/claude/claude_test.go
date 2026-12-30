@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"tgbot/internal/provider"
+	"tgbot/internal/provider/warm"
 )
 
 func TestTurnParsesStreamJSONAndUsage(t *testing.T) {
@@ -403,5 +404,218 @@ func TestClaudeSyntheticRefusalsAndImageBlocks(t *testing.T) {
 	encoded, _ := json.Marshal(content)
 	if !strings.Contains(string(encoded), "image/jpeg") || !strings.Contains(string(encoded), base64.StdEncoding.EncodeToString([]byte("JPEG"))) {
 		t.Fatalf("expected base64 image block, got %s", encoded)
+	}
+}
+
+func installWarmStreamFake(t *testing.T) (string, string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("fake stream CLI uses a shell script")
+	}
+	warm.Shared.Clear()
+	binDir := t.TempDir()
+	spawnLog := filepath.Join(t.TempDir(), "spawns")
+	argsLog := filepath.Join(t.TempDir(), "args")
+	script := "#!/bin/sh\n" +
+		"echo spawn >> \"$TGBOT_TEST_STREAM_SPAWNS\"\n" +
+		"printf '%s\\n' \"$*\" >> \"$TGBOT_TEST_STREAM_ARGS\"\n" +
+		"while IFS= read -r line; do\n" +
+		" case \"$line\" in\n" +
+		"  *'\"type\":\"user\"'*)\n" +
+		"   case \"$line\" in\n" +
+		"    *'fail'*) printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"error\",\"is_error\":true,\"session_id\":\"stream-session\",\"errors\":[\"fake failure\"]}' ;;\n" +
+		"    *) printf '%s\\n' '{\"type\":\"assistant\",\"session_id\":\"stream-session\",\"message\":{\"id\":\"message\",\"content\":[{\"type\":\"text\",\"text\":\"warm answer\"}]}}' '{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"stream-session\",\"result\":\"warm answer\"}' ;;\n" +
+		"   esac\n" +
+		"   ;;\n" +
+		" esac\n" +
+		"done\n"
+	if err := os.WriteFile(filepath.Join(binDir, "claude"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("TGBOT_TEST_STREAM_SPAWNS", spawnLog)
+	t.Setenv("TGBOT_TEST_STREAM_ARGS", argsLog)
+	t.Cleanup(warm.Shared.Clear)
+	return spawnLog, argsLog
+}
+
+func runWarmStreamTurn(t *testing.T, instance *StreamCLI, cursor json.RawMessage, system, prompt string) (provider.TurnResult, error) {
+	t.Helper()
+	return instance.Turn(context.Background(), provider.TurnInput{
+		Prompt: prompt,
+		System: system,
+		Model:  "sonnet",
+		CWD:    os.TempDir(),
+		Cursor: cursor,
+	}, nil)
+}
+
+func streamSpawnCount(t *testing.T, path string) int {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	return strings.Count(string(data), "spawn")
+}
+
+func TestWarmStreamCLIReusesProcessAndDoesNotRepeatResume(t *testing.T) {
+	spawnLog, argsLog := installWarmStreamFake(t)
+	instance := New()
+	first, err := runWarmStreamTurn(t, &instance.StreamCLI, nil, "memory v1", "first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := runWarmStreamTurn(t, &instance.StreamCLI, first.Cursor, "memory v1", "second")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.Text != "warm answer" || string(second.Cursor) != string(first.Cursor) {
+		t.Fatalf("second warm turn = %+v", second)
+	}
+	if got := streamSpawnCount(t, spawnLog); got != 1 {
+		t.Fatalf("spawn count after second stream turn = %d, want 1", got)
+	}
+	args, err := os.ReadFile(argsLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(args), "--resume") {
+		t.Fatalf("warm reuse launched a second process with --resume: %s", args)
+	}
+}
+
+func TestWarmStreamCLIRestartsForFingerprintAndProcessChanges(t *testing.T) {
+	spawnLog, argsLog := installWarmStreamFake(t)
+	instance := New()
+	first, err := runWarmStreamTurn(t, &instance.StreamCLI, nil, "memory v1", "first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := runWarmStreamTurn(t, &instance.StreamCLI, first.Cursor, "memory v2", "memory changed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := streamSpawnCount(t, spawnLog); got != 2 {
+		t.Fatalf("spawn count after system prompt change = %d, want 2", got)
+	}
+	args, err := os.ReadFile(argsLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(args), "--resume stream-session") {
+		t.Fatalf("cold restart did not resume the existing session: %s", args)
+	}
+	process, ok := warm.Shared.Take(&instance.StreamCLI).(*streamProcess)
+	if !ok || process == nil {
+		t.Fatal("successful stream turn did not retain its process")
+	}
+	process.Stop()
+	if _, err := runWarmStreamTurn(t, &instance.StreamCLI, second.Cursor, "memory v2", "after process death"); err != nil {
+		t.Fatal(err)
+	}
+	if got := streamSpawnCount(t, spawnLog); got != 3 {
+		t.Fatalf("spawn count after stream process death = %d, want 3", got)
+	}
+}
+
+func TestWarmStreamCLIDoesNotRetainAbnormalTurnAndStopClearsIdle(t *testing.T) {
+	spawnLog, _ := installWarmStreamFake(t)
+	instance := New()
+	if _, err := runWarmStreamTurn(t, &instance.StreamCLI, nil, "memory", "fail"); err == nil || !strings.Contains(err.Error(), "fake failure") {
+		t.Fatalf("abnormal stream turn error = %v", err)
+	}
+	if warm.Shared.HasOwner(&instance.StreamCLI) {
+		t.Fatal("abnormal stream turn entered the warm pool")
+	}
+	result, err := runWarmStreamTurn(t, &instance.StreamCLI, nil, "memory", "success")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := instance.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if warm.Shared.HasOwner(&instance.StreamCLI) {
+		t.Fatal("Stop left the stream process in the warm pool")
+	}
+	if got := streamSpawnCount(t, spawnLog); got != 2 {
+		t.Fatalf("spawn count after abnormal turn and Stop = %d, want 2 (cursor %s)", got, result.Cursor)
+	}
+}
+
+func TestWarmStreamCLIExpiresIdleProcess(t *testing.T) {
+	spawnLog, _ := installWarmStreamFake(t)
+	instance := New()
+	instance.idleTimeout = 40 * time.Millisecond
+	first, err := runWarmStreamTurn(t, &instance.StreamCLI, nil, "memory", "first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for warm.Shared.HasOwner(&instance.StreamCLI) && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if warm.Shared.HasOwner(&instance.StreamCLI) {
+		t.Fatal("StreamCLI process remained warm past its idle timeout")
+	}
+	if _, err := runWarmStreamTurn(t, &instance.StreamCLI, first.Cursor, "memory", "after idle"); err != nil {
+		t.Fatal(err)
+	}
+	if got := streamSpawnCount(t, spawnLog); got != 2 {
+		t.Fatalf("spawn count after idle expiry = %d, want 2", got)
+	}
+}
+
+func TestWarmStreamCLIFailureFallsBackToColdResumeProcess(t *testing.T) {
+	spawnLog, _ := installWarmStreamFake(t)
+	instance := New()
+	first, err := runWarmStreamTurn(t, &instance.StreamCLI, nil, "memory", "first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runWarmStreamTurn(t, &instance.StreamCLI, first.Cursor, "memory", "fail"); err == nil || !strings.Contains(err.Error(), "fake failure") {
+		t.Fatalf("warm stream failure = %v", err)
+	}
+	if got := streamSpawnCount(t, spawnLog); got != 2 {
+		t.Fatalf("spawn count after warm failure fallback = %d, want 2", got)
+	}
+}
+
+func TestStreamFingerprintCoversLaunchConfiguration(t *testing.T) {
+	instance := New()
+	base := provider.TurnInput{
+		CWD:        "/workspace",
+		Model:      "model-a",
+		System:     "system-a",
+		MCPServers: []provider.MCPServer{{Name: "docs", Command: "mcp", Args: []string{"--safe"}}},
+		ToolPath:   "/tools-a",
+	}
+	fingerprint := streamFingerprint(&instance.StreamCLI, base)
+	cwdChanged := base
+	cwdChanged.CWD = "/workspace-b"
+	modelChanged := base
+	modelChanged.Model = "model-b"
+	systemChanged := base
+	systemChanged.System = "system-b"
+	mcpChanged := base
+	mcpChanged.MCPServers = []provider.MCPServer{{Name: "docs", Command: "mcp", Args: []string{"--changed"}}}
+	envChanged := base
+	envChanged.ToolPath = "/tools-b"
+	variations := []struct {
+		name  string
+		input provider.TurnInput
+	}{
+		{name: "cwd", input: cwdChanged},
+		{name: "model", input: modelChanged},
+		{name: "system", input: systemChanged},
+		{name: "mcp", input: mcpChanged},
+		{name: "env", input: envChanged},
+	}
+	for _, variation := range variations {
+		t.Run(variation.name, func(t *testing.T) {
+			if got := streamFingerprint(&instance.StreamCLI, variation.input); got == fingerprint {
+				t.Fatal("launch fingerprint did not change")
+			}
+		})
 	}
 }

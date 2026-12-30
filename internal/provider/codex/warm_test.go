@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"tgbot/internal/provider"
+	"tgbot/internal/provider/warm"
 )
 
 func installWarmFake(t *testing.T) string {
@@ -54,15 +55,7 @@ done
 }
 
 func clearWarmPool() {
-	warmServers.Lock()
-	servers := make([]*appServer, 0, len(warmServers.idle))
-	for len(warmServers.idle) > 0 {
-		servers = append(servers, removeIdleLocked(0))
-	}
-	warmServers.Unlock()
-	for _, server := range servers {
-		server.stop()
-	}
+	warm.Shared.Clear()
 }
 
 func warmSpawnCount(t *testing.T, path string) int {
@@ -176,10 +169,7 @@ func TestWarmAppServerExpiresAfterIdleTimeout(t *testing.T) {
 	}
 	deadline := time.Now().Add(time.Second)
 	for time.Now().Before(deadline) {
-		warmServers.Lock()
-		idle := len(warmServers.idle)
-		warmServers.Unlock()
-		if idle == 0 {
+		if warm.Shared.Size() == 0 {
 			return
 		}
 		time.Sleep(5 * time.Millisecond)
@@ -237,15 +227,8 @@ func TestWarmAppServerRestartsAfterCachedProcessDies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	warmServers.Lock()
-	var cached *appServer
-	for _, entry := range warmServers.idle {
-		if entry.owner == p {
-			cached = entry.server
-		}
-	}
-	warmServers.Unlock()
-	if cached == nil {
+	cached, ok := warm.Shared.Take(p).(*appServer)
+	if !ok || cached == nil {
 		t.Fatal("successful turn did not retain its process")
 	}
 	cached.cancel()
@@ -302,11 +285,7 @@ func TestWarmAppServerStopKillsActiveProcess(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("stopped turn did not exit")
 	}
-	warmServers.Lock()
-	defer warmServers.Unlock()
-	for _, entry := range warmServers.idle {
-		if entry.owner == p {
-			t.Fatal("stopped process remained in the warm pool")
-		}
+	if warm.Shared.HasOwner(p) {
+		t.Fatal("stopped process remained in the warm pool")
 	}
 }

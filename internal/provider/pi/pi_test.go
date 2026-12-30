@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"tgbot/internal/provider"
+	"tgbot/internal/provider/warm"
 )
 
 func TestTurnConsumesRPCTextAndPersistsSessionPath(t *testing.T) {
@@ -522,5 +523,210 @@ func TestPiTurnWiresFallbackMCPDirEphemeralAndImages(t *testing.T) {
 	reqData, _ := os.ReadFile(logReq)
 	if !strings.Contains(string(reqData), `"image/png"`) || !strings.Contains(string(reqData), base64.StdEncoding.EncodeToString([]byte("PNGDATA"))) {
 		t.Fatalf("prompt frame missing image attachment: %s", reqData)
+	}
+}
+
+func installWarmPiFake(t *testing.T) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("fake Pi RPC uses a shell script")
+	}
+	warm.Shared.Clear()
+	binDir := t.TempDir()
+	spawnLog := filepath.Join(t.TempDir(), "spawns")
+	argsLog := filepath.Join(t.TempDir(), "args")
+	script := "#!/bin/sh\n" +
+		"echo spawn >> \"$TGBOT_TEST_PI_SPAWNS\"\n" +
+		"printf '%s\\n' \"$*\" >> \"$TGBOT_TEST_PI_ARGS\"\n" +
+		"while IFS= read -r line; do\n" +
+		" case \"$line\" in\n" +
+		"  *'\"type\":\"prompt\"'*)\n" +
+		"   id=$(printf '%s\\n' \"$line\" | sed -E 's/.*\"id\":\"([^\"]+)\".*/\\1/')\n" +
+		"   printf '{\"id\":\"%s\",\"type\":\"response\",\"success\":true}\\n' \"$id\"\n" +
+		"   case \"$line\" in\n" +
+		"    *'\"message\":\"fail\"'*) printf '%s\\n' '{\"type\":\"agent_settled\",\"aborted\":true}' ;;\n" +
+		"    *) printf '%s\\n' '{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"text_delta\",\"delta\":\"warm answer\"}}' '{\"type\":\"agent_settled\",\"aborted\":false}' ;;\n" +
+		"   esac\n" +
+		"   ;;\n" +
+		"  *'\"type\":\"steer\"'*)\n" +
+		"   id=$(printf '%s\\n' \"$line\" | sed -E 's/.*\"id\":\"([^\"]+)\".*/\\1/')\n" +
+		"   printf '{\"id\":\"%s\",\"type\":\"response\",\"success\":true}\\n' \"$id\"\n" +
+		"   ;;\n" +
+		" esac\n" +
+		"done\n"
+	if err := os.WriteFile(filepath.Join(binDir, "pi"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("TGBOT_TEST_PI_SPAWNS", spawnLog)
+	t.Setenv("TGBOT_TEST_PI_ARGS", argsLog)
+	t.Cleanup(warm.Shared.Clear)
+	return spawnLog
+}
+
+func runWarmPiTurn(t *testing.T, instance *Provider, cursor json.RawMessage, model, system, prompt string) (provider.TurnResult, error) {
+	t.Helper()
+	return instance.Turn(context.Background(), provider.TurnInput{
+		Prompt: prompt,
+		Model:  model,
+		System: system,
+		CWD:    filepath.Dir(filepath.Dir(instance.sessionFile)),
+		Cursor: cursor,
+	}, nil)
+}
+
+func piSpawnCount(t *testing.T, path string) int {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	return strings.Count(string(data), "spawn")
+}
+
+func TestWarmPiReusesProcessAndExpiresIdle(t *testing.T) {
+	spawnLog := installWarmPiFake(t)
+	instance := New(t.TempDir())
+	instance.idleTimeout = 40 * time.Millisecond
+	first, err := runWarmPiTurn(t, instance, nil, "model-a", "system", "first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runWarmPiTurn(t, instance, first.Cursor, "model-a", "system", "second"); err != nil {
+		t.Fatal(err)
+	}
+	if got := piSpawnCount(t, spawnLog); got != 1 {
+		t.Fatalf("spawn count after second Pi turn = %d, want 1", got)
+	}
+	deadline := time.Now().Add(time.Second)
+	for warm.Shared.HasOwner(instance) && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if warm.Shared.HasOwner(instance) {
+		t.Fatal("Pi process remained in the warm pool past its idle timeout")
+	}
+	if _, err := runWarmPiTurn(t, instance, first.Cursor, "model-a", "system", "after idle"); err != nil {
+		t.Fatal(err)
+	}
+	if got := piSpawnCount(t, spawnLog); got != 2 {
+		t.Fatalf("spawn count after idle expiry = %d, want 2", got)
+	}
+}
+
+func TestWarmPiRestartsForFingerprintAndProcessChanges(t *testing.T) {
+	spawnLog := installWarmPiFake(t)
+	instance := New(t.TempDir())
+	first, err := runWarmPiTurn(t, instance, nil, "model-a", "system", "first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := runWarmPiTurn(t, instance, first.Cursor, "model-b", "system", "model changed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := piSpawnCount(t, spawnLog); got != 2 {
+		t.Fatalf("spawn count after fingerprint change = %d, want 2", got)
+	}
+	args, err := os.ReadFile(os.Getenv("TGBOT_TEST_PI_ARGS"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(args), "--session "+instance.sessionFile) {
+		t.Fatalf("cold Pi restart did not open the existing session file: %s", args)
+	}
+	process, ok := warm.Shared.Take(instance).(*rpcProcess)
+	if !ok || process == nil {
+		t.Fatal("successful Pi turn did not retain its process")
+	}
+	process.Stop()
+	if _, err := runWarmPiTurn(t, instance, second.Cursor, "model-b", "system", "after death"); err != nil {
+		t.Fatal(err)
+	}
+	if got := piSpawnCount(t, spawnLog); got != 3 {
+		t.Fatalf("spawn count after process death = %d, want 3", got)
+	}
+}
+
+func TestWarmPiDoesNotRetainAbnormalTurnAndStopClearsIdle(t *testing.T) {
+	spawnLog := installWarmPiFake(t)
+	instance := New(t.TempDir())
+	_, err := runWarmPiTurn(t, instance, nil, "model-a", "system", "fail")
+	if err == nil || !strings.Contains(err.Error(), "aborted") {
+		t.Fatalf("abnormal Pi turn error = %v", err)
+	}
+	if warm.Shared.HasOwner(instance) {
+		t.Fatal("abnormal Pi turn entered the warm pool")
+	}
+	result, err := runWarmPiTurn(t, instance, nil, "model-a", "system", "success")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := instance.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if warm.Shared.HasOwner(instance) {
+		t.Fatal("Stop left the Pi process in the warm pool")
+	}
+	if got := piSpawnCount(t, spawnLog); got != 2 {
+		t.Fatalf("spawn count after abnormal turn and Stop = %d, want 2 (cursor %s)", got, result.Cursor)
+	}
+}
+
+func TestWarmPiFailureFallsBackToColdResumeProcess(t *testing.T) {
+	spawnLog := installWarmPiFake(t)
+	instance := New(t.TempDir())
+	first, err := runWarmPiTurn(t, instance, nil, "model-a", "system", "first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runWarmPiTurn(t, instance, first.Cursor, "model-a", "system", "fail"); err == nil {
+		t.Fatal("warm Pi failure returned no error")
+	}
+	if got := piSpawnCount(t, spawnLog); got != 2 {
+		t.Fatalf("spawn count after warm failure fallback = %d, want 2", got)
+	}
+}
+
+func TestPiFingerprintCoversLaunchConfiguration(t *testing.T) {
+	base := provider.TurnInput{
+		CWD:        "/workspace",
+		Model:      "model-a",
+		System:     "system-a",
+		AgentDir:   "/agent",
+		MCPServers: []provider.MCPServer{{Name: "docs", Command: "mcp", Args: []string{"--safe"}}},
+		ToolPath:   "/tools-a",
+	}
+	fingerprint := piFingerprint(base, "/session-a")
+	cwdChanged := base
+	cwdChanged.CWD = "/workspace-b"
+	modelChanged := base
+	modelChanged.Model = "model-b"
+	systemChanged := base
+	systemChanged.System = "system-b"
+	agentDirChanged := base
+	agentDirChanged.AgentDir = "/agent-b"
+	mcpChanged := base
+	mcpChanged.MCPServers = []provider.MCPServer{{Name: "docs", Command: "mcp", Args: []string{"--changed"}}}
+	envChanged := base
+	envChanged.ToolPath = "/tools-b"
+	variations := []struct {
+		name  string
+		input provider.TurnInput
+		file  string
+	}{
+		{name: "cwd", input: cwdChanged, file: "/session-a"},
+		{name: "model", input: modelChanged, file: "/session-a"},
+		{name: "system", input: systemChanged, file: "/session-a"},
+		{name: "agent dir", input: agentDirChanged, file: "/session-a"},
+		{name: "mcp", input: mcpChanged, file: "/session-a"},
+		{name: "env", input: envChanged, file: "/session-a"},
+		{name: "session", input: base, file: "/session-b"},
+	}
+	for _, variation := range variations {
+		t.Run(variation.name, func(t *testing.T) {
+			if got := piFingerprint(variation.input, variation.file); got == fingerprint {
+				t.Fatal("launch fingerprint did not change")
+			}
+		})
 	}
 }
